@@ -178,12 +178,22 @@ The copy on betty is a Docker service in the compose project at `/home/azureuser
 - hardening: `read_only`, `cap_drop: ALL`
 - network: only Caddy can reach it
 
-Caddy's site `sites/net.aspl.net.caddy` routes requests two ways:
+Caddy's site `sites/net.aspl.net.caddy` routes requests like this:
 
 | Path | Gate |
 |---|---|
 | `/api/agent/sync`, `/api/agent/stream` | none in Caddy; serve requires the agent's bearer token |
-| everything else | Entra sign-in (`entra-auth`), then serve; edits also need the passcode |
+| `/.well-known/netinv-auth` | none: public sign-in settings for the phone app (issuer, client id) |
+| everything else | Entra sign-in through `oauth2-proxy-netinv`, then serve; edits also need the passcode |
+
+`oauth2-proxy-netinv` is net.aspl.net's own gate. It accepts the same browser
+session cookie as the proxy that gates betty's other sites, and also a bearer
+ID token from the phone app (the "netinventory mobile" app registration: a
+public client, PKCE, no secret). Only net.aspl.net uses it, so a phone's token
+opens nothing else. Caddy answers a refused token with a JSON 401 instead of
+the login redirect, and strips the token before the request reaches serve.
+The app signs in with the system browser sheet, keeps the refresh token in
+the Keychain, and refreshes the hour-long ID token on its own.
 
 The container's definition (the `netinventory` service and the `netinv_edge` network in
 `stack/compose.yml`) and the Caddy site (`stack/sites/net.aspl.net.caddy`) are kept in

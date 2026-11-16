@@ -10,10 +10,23 @@ class WriteResult {
   const WriteResult(this.status, this.body);
   bool get ok => status == 200;
 
+  /// The Entra gate in front of the agent wants a (new) sign-in.
+  bool get needsSignIn => status == 401 && body['error'] == signInAgain;
+
   /// The agent asked for the passcode (an edit from a device other than the
   /// Mac running `netinv serve --lan --allow-write`).
-  bool get needsPasscode => status == 401;
+  bool get needsPasscode => status == 401 && !needsSignIn;
   String get error => '${body['error'] ?? 'HTTP $status'}';
+}
+
+/// What the gate in front of net.aspl.net answers a bearer token it refuses.
+const signInAgain = 'sign in again';
+
+/// The agent sits behind Microsoft sign-in and there is no valid token.
+class SignInRequired implements Exception {
+  const SignInRequired();
+  @override
+  String toString() => 'Sign in with Microsoft to reach this agent';
 }
 
 /// A read the agent answered with something other than 200. [status] lets a
@@ -36,17 +49,39 @@ class Api {
 
   /// Called when a prompt supplies a passcode that works, so it can be saved.
   void Function(String)? onPasscode;
-  Api(this.base, {this.passcode = '', this.onPasscode});
+
+  /// For an agent behind Microsoft sign-in: a bearer token, or null when the
+  /// user must sign in. Unset for a LAN agent.
+  Future<String?> Function()? bearer;
+
+  /// Told when the gate refuses the token, so it can be dropped.
+  Future<void> Function()? onSignInRefused;
+  Api(this.base,
+      {this.passcode = '', this.onPasscode, this.bearer, this.onSignInRefused});
 
   void setPasscode(String p) {
     passcode = p;
     onPasscode?.call(p);
   }
 
+  Future<Map<String, String>> _auth() async {
+    if (bearer == null) return const {};
+    final t = await bearer!();
+    if (t == null) throw const SignInRequired();
+    return {'Authorization': 'Bearer $t'};
+  }
+
+  static bool _refused(http.Response r) =>
+      r.statusCode == 401 && r.body.contains('"$signInAgain"');
+
   Future<dynamic> _get(String path) async {
     final r = await http
-        .get(Uri.parse('$base$path'))
+        .get(Uri.parse('$base$path'), headers: await _auth())
         .timeout(const Duration(seconds: 6));
+    if (_refused(r)) {
+      await onSignInRefused?.call();
+      throw const SignInRequired();
+    }
     if (r.statusCode != 200) {
       throw ApiError(r.statusCode);
     }
@@ -60,9 +95,11 @@ class Api {
               headers: {
                 'Content-Type': 'application/json',
                 if (passcode.isNotEmpty) 'X-Netinv-Passcode': passcode,
+                ...await _auth(),
               },
               body: jsonEncode(body))
           .timeout(const Duration(seconds: 8));
+      if (_refused(r)) await onSignInRefused?.call();
       Map<String, dynamic> j = {};
       try {
         final d = jsonDecode(r.body);
@@ -71,6 +108,8 @@ class Api {
         // not JSON (a proxy's HTML error page): the status alone tells the caller
       }
       return WriteResult(r.statusCode, j);
+    } on SignInRequired {
+      return const WriteResult(401, {'error': signInAgain});
     } catch (_) {
       return const WriteResult(0, {'error': 'could not reach the agent'});
     }

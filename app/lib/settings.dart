@@ -128,12 +128,29 @@ class Settings {
     }
   }
 
-  /// Drop a host from the quick-switch list, and its passcode.
+  /// Where sign-in tokens are kept too.
+  SecretStore get secrets => _secrets;
+
+  /// The last sign-in settings a host published (public values, so plain
+  /// preferences), so the app knows to sign in even when the host can't be
+  /// asked right now. Null for a host without sign-in.
+  String? authConfig(String h) => _prefs.getString('authConfig:$h');
+  Future<void> setAuthConfig(String h, String? json) async {
+    if (json == null) {
+      await _prefs.remove('authConfig:$h');
+    } else {
+      await _prefs.setString('authConfig:$h', json);
+    }
+  }
+
+  /// Drop a host from the quick-switch list, with its passcode and sign-in.
   Future<void> forgetHost(String h) async {
     recent = recent.where((x) => x != h).toList();
     await _prefs.setStringList('recentHosts', recent);
+    await setAuthConfig(h, null);
     try {
       await _secrets.delete(_secretKey(h));
+      await _secrets.delete('auth:$h');
     } catch (_) {}
   }
 }

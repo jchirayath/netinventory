@@ -61,7 +61,9 @@ Future<String?> askPasscode(
   );
 }
 
-String explainWrite(WriteResult r) => r.status == 403
+String explainWrite(WriteResult r) => r.needsSignIn
+    ? 'Sign in with Microsoft again, then retry'
+    : r.status == 403
     ? 'Agent is read-only: restart it with netinv serve --allow-write'
     : r.status == 429
     ? 'Too many wrong passcodes; try again in a few minutes'

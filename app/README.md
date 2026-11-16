@@ -32,9 +32,19 @@ serve from a Raspberry Pi (`netinv serve` exposes
 
 The host is saved, and the last five hosts used are offered in the host dialog
 for a one-tap switch (the Pi at home, this Mac). Each host's passcode is kept
-in the Keychain (this device only, never synced), not in preferences. The app
-only reaches agents on the local network over plain HTTP for now; reaching it
-away from home is the next step.
+in the Keychain (this device only, never synced), not in preferences.
+
+**Away from home**, use `https://net.aspl.net`. It sits behind Microsoft
+(Entra ID) sign-in: the app reads the sign-in settings the host publishes at
+`/.well-known/netinv-auth`, shows **Sign in with Microsoft**, and signs in
+with the system browser sheet (AppAuth, authorization code + PKCE, no client
+secret, redirect `msauth.com.aspl.net.netinventory://auth`). It keeps the
+refresh token in the Keychain per host, refreshes the ID token before it
+expires, and sends it as a bearer token; betty's gate checks it and strips it
+before the request reaches the agent. Edits still need the passcode. Sign out
+from the host dialog. A LAN agent publishes no sign-in settings, so nothing
+changes there. The betty side (the `oauth2-proxy-netinv` gate) lives in the
+podcasthost repo; see `docs/architecture.md`.
 
 ## Run
 
@@ -109,6 +119,7 @@ lib/
 ├── main.dart      → view logic (group/sort/filter — unit-tested), screens
 ├── api.dart       → API client: host, passcode, reads and writes (WriteResult)
 ├── settings.dart  → saved host, recent hosts, per-host passcode in the Keychain
+├── auth.dart      → Microsoft sign-in: discovery, AppAuth, tokens in the Keychain, refresh
 ├── edit.dart      → passcode prompt and retry for writes, error wording
 ├── board.dart     → Rooms tab, its section/search logic, the device edit sheet
 ├── activity.dart  → Activity tab: alerts, monitors, events

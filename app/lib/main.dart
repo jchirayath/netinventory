@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 
 import 'activity.dart';
 import 'api.dart';
+import 'auth.dart';
 import 'batteries.dart';
 import 'board.dart';
 import 'edit.dart';
@@ -168,6 +169,8 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   Api _api = Api(defaultHost);
   Settings? _settings; // null until loaded, or when there's no storage
+  EntraSession? _auth; // the host is behind Microsoft sign-in
+  bool _needSignIn = false;
   Map<String, dynamic> _summary = {};
   List<dynamic> _devices = [];
   List<dynamic> _alerts = [];
@@ -205,7 +208,7 @@ class _HomePageState extends State<HomePage> {
       final s = await Settings.load();
       if (!mounted) return;
       _settings = s;
-      _api = _apiFor(s);
+      await _connect(s);
     } catch (_) {
       // no preferences store (tests): this session uses the default host
     }
@@ -213,8 +216,48 @@ class _HomePageState extends State<HomePage> {
     _timer = Timer.periodic(const Duration(seconds: 15), (_) => _refresh());
   }
 
-  Api _apiFor(Settings s) =>
-      Api(s.host, passcode: s.passcode, onPasscode: (p) => s.savePasscode(p));
+  /// Point the client at the saved host. A host that publishes sign-in
+  /// settings (net.aspl.net) gets a Microsoft session; when it can't be
+  /// asked, the settings it published last time are used.
+  Future<void> _connect(Settings s) async {
+    final host = s.host;
+    AuthConfig? cfg;
+    try {
+      cfg = await discoverAuth(host);
+      await s.setAuthConfig(
+          host, cfg == null ? null : jsonEncode(cfg.toJson()));
+    } catch (_) {
+      final cached = s.authConfig(host);
+      cfg = cached == null ? null : AuthConfig.fromJson(jsonDecode(cached));
+    }
+    EntraSession? auth;
+    if (cfg != null) {
+      auth = EntraSession(host, cfg, s.secrets);
+      await auth.load();
+    }
+    if (!mounted || s.host != host) return;
+    _auth = auth;
+    _needSignIn = false;
+    _api = Api(host,
+        passcode: s.passcode,
+        onPasscode: (p) => s.savePasscode(p),
+        bearer: auth?.token,
+        onSignInRefused: auth?.invalidate);
+  }
+
+  Future<void> _signIn() async {
+    final a = _auth;
+    if (a == null) return;
+    try {
+      await a.signIn();
+    } catch (e) {
+      if (mounted) say(context, 'Not signed in: ${'$e'.split('\n').first}');
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _needSignIn = false);
+    _refresh();
+  }
 
   @override
   void dispose() {
@@ -261,7 +304,15 @@ class _HomePageState extends State<HomePage> {
         _monitors = mons;
         _events = events;
         _error = null;
+        _needSignIn = false;
       });
+    } on SignInRequired {
+      if (mounted && api == _api) {
+        setState(() {
+          _needSignIn = true;
+          _error = null;
+        });
+      }
     } catch (e) {
       if (mounted && api == _api) setState(() => _error = '$e');
     } finally {
@@ -301,6 +352,26 @@ class _HomePageState extends State<HomePage> {
                             'Kept in the Keychain. Set on the agent with: netinv set-passcode',
                         helperMaxLines: 2),
                   ),
+                  if (_auth != null) ...[
+                    const SizedBox(height: 14),
+                    Row(children: [
+                      Icon(Icons.verified_user_rounded,
+                          size: 16,
+                          color: _auth!.signedIn ? Brand.good : Brand.offline),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                            _auth!.signedIn
+                                ? 'Signed in with Microsoft as ${_auth!.user}'
+                                : 'This host needs Microsoft sign-in',
+                            style: const TextStyle(fontSize: 12.5)),
+                      ),
+                      if (_auth!.signedIn)
+                        TextButton(
+                            onPressed: () => Navigator.pop(c, '!signout'),
+                            child: const Text('Sign out')),
+                    ]),
+                  ],
                   if (recent.length > 1) ...[
                     const SizedBox(height: 14),
                     Text('Recent',
@@ -337,13 +408,19 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (v == null || v.isEmpty) return;
+    if (v == '!signout') {
+      await _auth?.signOut();
+      if (!mounted) return;
+      setState(() => _needSignIn = true);
+      return;
+    }
     final pick = v.startsWith('@');
     final host = pick ? v.substring(1) : normalizeHost(v);
     final s = _settings;
     if (s != null) {
       await s.useHost(host, passcode: pick ? null : pass.text);
+      await _connect(s);
       if (!mounted) return;
-      _api = _apiFor(s);
     } else {
       _api = Api(host, passcode: pick ? '' : pass.text);
     }
@@ -368,7 +445,9 @@ class _HomePageState extends State<HomePage> {
           if (_error == null) _statStrip(),
           const Divider(),
           Expanded(
-            child: _error != null
+            child: _needSignIn
+                ? _signInView()
+                : _error != null
                 ? _errorView()
                 : switch (_tab) {
                     0 => _deviceList(),
@@ -566,6 +645,31 @@ class _HomePageState extends State<HomePage> {
       ),
     );
   }
+
+  Widget _signInView() => Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Icon(Icons.lock_person_rounded, size: 38, color: Brand.teal),
+            const SizedBox(height: 12),
+            Text(
+                '${_api.base.replaceFirst(RegExp(r'^https?://'), '')} '
+                'is behind Microsoft sign-in',
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 15)),
+            const SizedBox(height: 6),
+            Text('Sign in with your work account. The app stays signed in '
+                'on this device until you sign out.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, color: Brand.offline)),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+                onPressed: _signIn,
+                icon: const Icon(Icons.login_rounded, size: 18),
+                label: const Text('Sign in with Microsoft')),
+          ]),
+        ),
+      );
 
   Widget _errorView() => Center(
         child: Padding(
