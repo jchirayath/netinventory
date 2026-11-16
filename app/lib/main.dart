@@ -1,12 +1,17 @@
 // netinventory — macOS/iOS companion. Reads the JSON API served by
 // `netinv serve` (default http://127.0.0.1:8787). On iPhone, point Host at the
 // agent's LAN IP (`netinv serve --lan`); edits from there need its passcode.
+// The host and passcode are remembered (settings.dart).
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 
+import 'activity.dart';
 import 'api.dart';
 import 'batteries.dart';
+import 'board.dart';
+import 'edit.dart';
+import 'settings.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -161,16 +166,22 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  Api _api = Api('http://127.0.0.1:8787');
+  Api _api = Api(defaultHost);
+  Settings? _settings; // null until loaded, or when there's no storage
   Map<String, dynamic> _summary = {};
   List<dynamic> _devices = [];
   List<dynamic> _alerts = [];
   Map<String, dynamic> _batteries = {};
   String? _batteryError; // batteries failed to load (not just absent)
+  Map<String, dynamic> _board = {};
+  String? _boardError;
+  List<dynamic> _monitors = [];
+  List<dynamic> _events = [];
   String _filter = '';
   String? _error;
   bool _loading = false;
-  int _tab = 0;
+  // --dart-define=NETINV_TAB=n opens on tab n (screenshots)
+  int _tab = const int.fromEnvironment('NETINV_TAB');
   Timer? _timer;
 
   // Devices-table view state (group / sort / quick filters)
@@ -186,9 +197,24 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _start();
+  }
+
+  Future<void> _start() async {
+    try {
+      final s = await Settings.load();
+      if (!mounted) return;
+      _settings = s;
+      _api = _apiFor(s);
+    } catch (_) {
+      // no preferences store (tests): this session uses the default host
+    }
     _refresh();
     _timer = Timer.periodic(const Duration(seconds: 15), (_) => _refresh());
   }
+
+  Api _apiFor(Settings s) =>
+      Api(s.host, passcode: s.passcode, onPasscode: (p) => s.savePasscode(p));
 
   @override
   void dispose() {
@@ -196,32 +222,48 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
-  Future<void> _refresh() async {
-    setState(() => _loading = true);
+  /// An endpoint an older agent may not have: absent (404) is an empty
+  /// value, any other failure is an error to show in its tab.
+  Future<(T, String?)> _optional<T>(Future<T> Function() get, T empty) async {
     try {
-      final s = await _api.summary();
-      final d = await _api.devices();
-      final a = await _api.alerts();
-      Map<String, dynamic> b = {};
-      String? batteryError;
-      try {
-        b = await _api.batteries();
-      } on ApiError catch (e) {
-        // only an older agent without /api/batteries means an empty tab
-        if (!e.notFound) batteryError = '$e';
-      } catch (e) {
-        batteryError = '$e';
-      }
+      return (await get(), null);
+    } on ApiError catch (e) {
+      return (empty, e.notFound ? null : '$e');
+    } catch (e) {
+      return (empty, '$e');
+    }
+  }
+
+  Future<void> _refresh() async {
+    if (!mounted) return;
+    setState(() => _loading = true);
+    final api = _api;
+    try {
+      final core =
+          await Future.wait([api.summary(), api.devices(), api.alerts()]);
+      final b = _optional(api.batteries, <String, dynamic>{});
+      final bd = _optional(api.board, <String, dynamic>{});
+      final m = _optional(api.monitors, <dynamic>[]);
+      final ev = _optional(api.events, <dynamic>[]);
+      final (bat, batErr) = await b;
+      final (board, boardErr) = await bd;
+      final (mons, _) = await m;
+      final (events, _) = await ev;
+      if (!mounted || api != _api) return; // the host changed meanwhile
       setState(() {
-        _summary = s;
-        _devices = d;
-        _alerts = a;
-        _batteries = b;
-        _batteryError = batteryError;
+        _summary = core[0] as Map<String, dynamic>;
+        _devices = core[1] as List<dynamic>;
+        _alerts = core[2] as List<dynamic>;
+        _batteries = bat;
+        _batteryError = batErr;
+        _board = board;
+        _boardError = boardErr;
+        _monitors = mons;
+        _events = events;
         _error = null;
       });
     } catch (e) {
-      setState(() => _error = '$e');
+      if (mounted && api == _api) setState(() => _error = '$e');
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -230,39 +272,88 @@ class _HomePageState extends State<HomePage> {
   Future<void> _editHost() async {
     final ctrl = TextEditingController(text: _api.base);
     final pass = TextEditingController(text: _api.passcode);
+    final recent = [...?_settings?.recent];
     final v = await showDialog<String>(
       context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('Agent host'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          TextField(
-            controller: ctrl,
-            decoration: const InputDecoration(
-                helperText:
-                    'e.g. http://127.0.0.1:8787 (this Mac), or the agent\'s LAN IP'),
+      builder: (c) => StatefulBuilder(
+        builder: (c, set) => AlertDialog(
+          title: const Text('Agent host'),
+          content: SingleChildScrollView(
+            child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: ctrl,
+                    keyboardType: TextInputType.url,
+                    autocorrect: false,
+                    decoration: const InputDecoration(
+                        helperText:
+                            'e.g. http://192.168.1.10:8787 (the agent on your LAN)'),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: pass,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                        labelText: 'Passcode (for edits from this device)',
+                        helperText:
+                            'Kept in the Keychain. Set on the agent with: netinv set-passcode',
+                        helperMaxLines: 2),
+                  ),
+                  if (recent.length > 1) ...[
+                    const SizedBox(height: 14),
+                    Text('Recent',
+                        style: TextStyle(fontSize: 12, color: Brand.offline)),
+                    const SizedBox(height: 4),
+                    Wrap(spacing: 6, runSpacing: 6, children: [
+                      for (final h in recent)
+                        InputChip(
+                          label:
+                              Text(h.replaceFirst(RegExp(r'^https?://'), '')),
+                          // '@host': a tap on a recent host, which keeps its
+                          // saved passcode
+                          onPressed: () => Navigator.pop(c, '@$h'),
+                          onDeleted: h == _api.base
+                              ? null
+                              : () async {
+                                  await _settings?.forgetHost(h);
+                                  set(() => recent.remove(h));
+                                },
+                        ),
+                    ]),
+                  ],
+                ]),
           ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: pass,
-            obscureText: true,
-            decoration: const InputDecoration(
-                labelText: 'Passcode (for edits from this device)',
-                helperText: 'Set on the agent with: netinv set-passcode'),
-          ),
-        ]),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(c, ctrl.text.trim()),
-              child: const Text('Save')),
-        ],
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(c),
+                child: const Text('Cancel')),
+            FilledButton(
+                onPressed: () => Navigator.pop(c, ctrl.text.trim()),
+                child: const Text('Save')),
+          ],
+        ),
       ),
     );
-    if (v != null && v.isNotEmpty) {
-      setState(() => _api = Api(v, passcode: pass.text));
-      _refresh();
+    if (v == null || v.isEmpty) return;
+    final pick = v.startsWith('@');
+    final host = pick ? v.substring(1) : normalizeHost(v);
+    final s = _settings;
+    if (s != null) {
+      await s.useHost(host, passcode: pick ? null : pass.text);
+      if (!mounted) return;
+      _api = _apiFor(s);
+    } else {
+      _api = Api(host, passcode: pick ? '' : pass.text);
     }
+    setState(() {
+      _error = null;
+      _board = {};
+      _monitors = [];
+      _events = [];
+    });
+    _refresh();
   }
 
   int get _weakCount =>
@@ -279,15 +370,24 @@ class _HomePageState extends State<HomePage> {
           Expanded(
             child: _error != null
                 ? _errorView()
-                : _tab == 0
-                    ? _deviceList()
-                    : _tab == 1
-                        ? _alertList()
-                        : BatteriesTab(
-                            api: _api,
-                            data: _batteries,
-                            error: _batteryError,
-                            onChanged: _refresh),
+                : switch (_tab) {
+                    0 => _deviceList(),
+                    1 => RoomsTab(
+                        api: _api,
+                        board: _board,
+                        error: _boardError,
+                        onChanged: _refresh),
+                    2 => BatteriesTab(
+                        api: _api,
+                        data: _batteries,
+                        error: _batteryError,
+                        onChanged: _refresh),
+                    _ => ActivityTab(
+                        alerts: _alerts,
+                        monitors: _monitors,
+                        events: _events,
+                        onRefresh: _refresh),
+                  },
           ),
         ]),
       ),
@@ -372,7 +472,9 @@ class _HomePageState extends State<HomePage> {
   Widget _statStrip() {
     final s = _summary;
     if (s.isEmpty) return const SizedBox(height: 4);
-    return Padding(
+    // scrolls sideways where four pills don't fit (a phone)
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
       child: Row(children: [
         StatPill(
@@ -404,38 +506,43 @@ class _HomePageState extends State<HomePage> {
 
   Widget _bottomBar() {
     final cs = Theme.of(context).colorScheme;
-    final high = _alerts.where((a) => a['severity'] == 'high').length;
+    final attention = _alerts.where((a) => a['severity'] == 'high').length +
+        _monitors.where((m) => (m as Map)['alerting'] == true).length;
     Widget item(int i, IconData icon, String label, {int badge = 0}) {
       final on = _tab == i;
       return Expanded(
         child: InkWell(
           onTap: () => setState(() => _tab = i),
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 9),
-            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Icon(icon,
-                  size: 18,
-                  color: on ? cs.primary : cs.onSurface.withValues(alpha: .5)),
-              const SizedBox(width: 7),
+            padding: const EdgeInsets.symmetric(vertical: 7),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(icon,
+                    size: 21,
+                    color: on ? cs.primary : cs.onSurface.withValues(alpha: .5)),
+                if (badge > 0) ...[
+                  const SizedBox(width: 3),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                    decoration: BoxDecoration(
+                        color: Brand.weak,
+                        borderRadius: BorderRadius.circular(20)),
+                    child: Text('$badge',
+                        style: const TextStyle(
+                            fontSize: 10,
+                            color: Colors.white,
+                            fontWeight: FontWeight.w700)),
+                  ),
+                ],
+              ]),
+              const SizedBox(height: 3),
               Text(label,
                   style: TextStyle(
-                      fontSize: 12.5,
+                      fontSize: 11,
                       fontWeight: on ? FontWeight.w600 : FontWeight.w400,
-                      color: on ? cs.primary : cs.onSurface.withValues(alpha: .6))),
-              if (badge > 0) ...[
-                const SizedBox(width: 6),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                  decoration: BoxDecoration(
-                      color: Brand.weak, borderRadius: BorderRadius.circular(20)),
-                  child: Text('$badge',
-                      style: const TextStyle(
-                          fontSize: 10,
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700)),
-                ),
-              ],
+                      color:
+                          on ? cs.primary : cs.onSurface.withValues(alpha: .6))),
             ]),
           ),
         ),
@@ -451,9 +558,10 @@ class _HomePageState extends State<HomePage> {
         top: false,
         child: Row(children: [
           item(0, Icons.lan_rounded, 'Devices'),
-          item(1, Icons.notifications_rounded, 'Alerts', badge: high),
+          item(1, Icons.meeting_room_rounded, 'Rooms'),
           item(2, Icons.battery_std_rounded, 'Batteries',
               badge: lowBatteryCount((_batteries['devices'] as List?) ?? const [])),
+          item(3, Icons.notifications_rounded, 'Activity', badge: attention),
         ]),
       ),
     );
@@ -469,7 +577,8 @@ class _HomePageState extends State<HomePage> {
                 textAlign: TextAlign.center),
             const SizedBox(height: 8),
             Text(
-                'Run `netinv serve` on your Mac, then set the host in the header.',
+                'Check the agent is running (netinv serve --lan) and this device is '
+                'on the same network, or tap the host above to change it.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12, color: Brand.offline)),
             const SizedBox(height: 14),
@@ -497,9 +606,12 @@ class _HomePageState extends State<HomePage> {
     final rssi = d['rssi'];
     final sig = '${d['signal']}';
     final ctrl = TextEditingController(text: '${d['Device'] ?? ''}');
+    // On the rooms board too: room, type and app can be edited with the name.
+    final b = boardDeviceForMac(_board, '${d['MAC']}');
     showDialog(
       context: context,
       builder: (c) => AlertDialog(
+        scrollable: true,
         title: Row(children: [
           CategoryBadge(category: '${d['category']}'),
           const SizedBox(width: 10),
@@ -518,6 +630,11 @@ class _HomePageState extends State<HomePage> {
               _kv('Category', '${d['category']}'),
               _kv('Link', '${d['band']}'),
               _kv('Status', '${d['Status']}'),
+              if (b != null) ...[
+                _kv('Room', '${b['room'] ?? ''}'),
+                _kv('Type', typeLabel('${b['type'] ?? ''}')),
+                _kv('App', appLabel(_board, '${b['app'] ?? ''}')),
+              ],
               const Divider(height: 20),
               if (rssi != null) ...[
                 Row(children: [
@@ -534,24 +651,36 @@ class _HomePageState extends State<HomePage> {
               ] else
                 Text('No Wi-Fi signal reported (wired, or off the gateway).',
                     style: TextStyle(fontSize: 12.5, color: Brand.offline)),
-              const Divider(height: 20),
-              TextField(
-                controller: ctrl,
-                decoration: const InputDecoration(
-                  labelText: 'Device name',
-                  hintText: 'e.g. Living Room TV',
+              if (b == null) ...[
+                const Divider(height: 20),
+                TextField(
+                  controller: ctrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Device name',
+                    hintText: 'e.g. Living Room TV',
+                  ),
+                  onSubmitted: (v) => _rename(c, d, v),
                 ),
-                onSubmitted: (v) => _rename(c, d, v),
-              ),
+              ],
             ],
           ),
         ),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(c), child: const Text('Close')),
-          FilledButton(
-              onPressed: () => _rename(c, d, ctrl.text),
-              child: const Text('Save name')),
+          if (b != null)
+            FilledButton(
+                onPressed: () async {
+                  Navigator.pop(c);
+                  if (await editBoardDevice(context, _api, _board, b)) {
+                    _refresh();
+                  }
+                },
+                child: const Text('Edit'))
+          else
+            FilledButton(
+                onPressed: () => _rename(c, d, ctrl.text),
+                child: const Text('Save name')),
         ],
       ),
     );
@@ -560,22 +689,20 @@ class _HomePageState extends State<HomePage> {
   Future<void> _rename(BuildContext dialogCtx, Map<String, dynamic> d,
       String name) async {
     Navigator.pop(dialogCtx);
-    final code = await _api.setName('${d['MAC']}', name.trim());
+    final r = await writeWithPasscode(
+        context, _api, () => _api.setName('${d['MAC']}', name.trim()));
     if (!mounted) return;
-    String msg;
-    if (code == 200) {
+    if (r.ok) {
       setState(() => d['Device'] = name.trim()); // optimistic
       _refresh(); // authoritative refresh (also updates summary/unnamed count)
-      msg = name.trim().isEmpty ? 'Name cleared' : 'Renamed to "${name.trim()}"';
-    } else if (code == 403) {
-      msg = 'Agent is read-only — restart it with: netinv serve --allow-write';
-    } else if (code == 0) {
-      msg = 'Could not reach the agent';
-    } else {
-      msg = 'Rename failed (HTTP $code)';
     }
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    say(
+        context,
+        r.ok
+            ? (name.trim().isEmpty
+                ? 'Name cleared'
+                : 'Renamed to "${name.trim()}"')
+            : 'Rename failed: ${explainWrite(r)}');
   }
 
   Widget _kv(String k, String v) => Padding(
@@ -866,78 +993,4 @@ class _HomePageState extends State<HomePage> {
           onChanged: (v) => onChanged(v ?? value),
         ),
       ]);
-
-  // ── alerts tab ────────────────────────────────────────────────────────────
-
-  Widget _alertList() {
-    if (_alerts.isEmpty) {
-      return Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Icon(Icons.check_circle_rounded, size: 32, color: Brand.good),
-          const SizedBox(height: 10),
-          const Text('No alerts', style: TextStyle(fontSize: 14)),
-          const SizedBox(height: 4),
-          Text('Every device is behaving.',
-              style: TextStyle(fontSize: 12, color: Brand.offline)),
-        ]),
-      );
-    }
-    IconData ic(String s) => s == 'high'
-        ? Icons.error_rounded
-        : (s == 'med' ? Icons.warning_rounded : Icons.info_rounded);
-    Color cl(String s) =>
-        s == 'high' ? Brand.weak : (s == 'med' ? Brand.fair : Brand.offline);
-    final cs = Theme.of(context).colorScheme;
-    return ListView.separated(
-      padding: EdgeInsets.zero,
-      itemCount: _alerts.length,
-      separatorBuilder: (context, i) => const Divider(),
-      itemBuilder: (c, i) {
-        final a = _alerts[i] as Map<String, dynamic>;
-        final sev = '${a['severity']}';
-        final rssi = a['rssi'] != null ? '  ·  ${a['rssi']} dBm' : '';
-        return Container(
-          height: Brand.rowH,
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          decoration: BoxDecoration(
-            border: Border(left: BorderSide(color: cl(sev), width: 2.5)),
-          ),
-          child: Row(children: [
-            Container(
-              width: 30,
-              height: 30,
-              decoration: BoxDecoration(
-                  color: cl(sev).withValues(alpha: .14),
-                  borderRadius: BorderRadius.circular(8)),
-              child: Icon(ic(sev), size: 17, color: cl(sev)),
-            ),
-            const SizedBox(width: 11),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('${a['desc']}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 13.5, height: 1.2, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 2),
-                  Text('${a['device']}  ·  ${a['ip']}  ·  ${a['mac']}$rssi',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          fontSize: 11.5,
-                          height: 1.2,
-                          color: cs.onSurface.withValues(alpha: .45))),
-                ],
-              ),
-            ),
-            const SizedBox(width: 10),
-            _tag('${a['rule']}', cl(sev)),
-          ]),
-        );
-      },
-    );
-  }
 }

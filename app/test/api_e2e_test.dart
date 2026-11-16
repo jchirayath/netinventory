@@ -40,4 +40,28 @@ void main() {
     final after = await api.batteries();
     expect((after['log'] as List).any((e) => e['Id'] == id), isFalse);
   }, skip: skip);
+
+  test('reads board, monitors and events; moves a device and puts it back', () async {
+    final api = Api(base, passcode: pass);
+    final board = await api.board();
+    expect(await api.monitors(), isA<List>());
+    expect(await api.events(), isA<List>());
+    final rooms = (board['rooms'] as List).cast<String>();
+    final d = (board['devices'] as List).cast<Map>().firstWhere((d) => rooms.contains(d['room']));
+    final id = '${d['id']}', home = '${d['room']}';
+    final other = rooms.firstWhere((r) => r != home);
+
+    expect((await api.setRoom(id, other)).ok, isTrue);
+    Map moved = ((await api.board())['devices'] as List).cast<Map>().firstWhere((x) => x['id'] == id);
+    expect(moved['room'], other);
+    expect((await api.setRoom(id, 'No Such Room')).status, 400);
+
+    final renamed = await api.renameBoard(id, '${d['name']} Test');
+    expect(renamed.ok, isTrue, reason: renamed.error);
+    final newId = '${renamed.body['id']}';
+    expect((await api.renameBoard(newId, '${d['name']}')).ok, isTrue);
+    expect((await api.setRoom(id, home)).ok, isTrue);
+    moved = ((await api.board())['devices'] as List).cast<Map>().firstWhere((x) => x['id'] == id);
+    expect(moved['room'], home);
+  }, skip: skip);
 }

@@ -33,7 +33,15 @@ class Api {
   /// Sent with every write; the agent only checks it for requests that don't
   /// come from its own machine. Set with `netinv set-passcode` on the agent.
   String passcode;
-  Api(this.base, {this.passcode = ''});
+
+  /// Called when a prompt supplies a passcode that works, so it can be saved.
+  void Function(String)? onPasscode;
+  Api(this.base, {this.passcode = '', this.onPasscode});
+
+  void setPasscode(String p) {
+    passcode = p;
+    onPasscode?.call(p);
+  }
 
   Future<dynamic> _get(String path) async {
     final r = await http
@@ -84,10 +92,37 @@ class Api {
       (await _get('/api/battery?device=${Uri.encodeQueryComponent(device)}'))
           as Map<String, dynamic>;
 
-  /// Rename a device. Returns the HTTP status (200 ok, 401 passcode needed,
-  /// 403 read-only, 404 unknown MAC), or 0 if the agent was unreachable.
-  Future<int> setName(String mac, String name) async =>
-      (await _post('/api/name', {'mac': mac, 'name': name})).status;
+  /// {rooms, types, platforms, apps, devices, room_info, infra}: where every
+  /// device lives, for the rooms board.
+  Future<Map<String, dynamic>> board() async =>
+      (await _get('/api/board')) as Map<String, dynamic>;
+
+  /// Watched devices with their state (up, battery, alerting).
+  Future<List<dynamic>> monitors() async =>
+      (await _get('/api/monitors')) as List<dynamic>;
+
+  /// Joins, departures and other changes, oldest first.
+  Future<List<dynamic>> events() async =>
+      (await _get('/api/events')) as List<dynamic>;
+
+  /// Board edits, keyed by the board's device id. An empty room or type
+  /// clears it; an empty app says the device is in no app.
+  Future<WriteResult> setRoom(String id, String room) =>
+      _post('/api/room', {'id': id, 'room': room});
+  Future<WriteResult> setType(String id, String type) =>
+      _post('/api/type', {'id': id, 'type': type});
+  Future<WriteResult> setApp(String id, String app) =>
+      _post('/api/app', {'id': id, 'app': app.isEmpty ? 'none' : app});
+
+  /// One friendly name everywhere; the answer carries the new id and any
+  /// naming-rule warnings.
+  Future<WriteResult> renameBoard(String id, String name) =>
+      _post('/api/rename', {'id': id, 'name': name});
+
+  /// Rename a scanned device by MAC (401 passcode needed, 403 read-only,
+  /// 404 unknown MAC, 0 the agent was unreachable).
+  Future<WriteResult> setName(String mac, String name) =>
+      _post('/api/name', {'mac': mac, 'name': name});
 
   /// Log a battery change: device, event, date, battery, level, notes.
   Future<WriteResult> logBattery(Map<String, dynamic> entry) =>

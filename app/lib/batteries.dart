@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'edit.dart';
 import 'theme.dart';
 
 // --- Pure view logic (unit-tested without a running app) -------------------
@@ -187,45 +188,10 @@ class _BatteriesTabState extends State<BatteriesTab> {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
 
   /// Run a write; when the agent wants the passcode, ask once and retry.
-  Future<WriteResult> _write(Future<WriteResult> Function() send) async {
-    var r = await send();
-    for (var i = 0; i < 2 && r.needsPasscode && mounted; i++) {
-      final p = await _askPasscode(retry: i > 0);
-      if (p == null) break;
-      widget.api.passcode = p;
-      r = await send();
-    }
-    return r;
-  }
+  Future<WriteResult> _write(Future<WriteResult> Function() send) =>
+      writeWithPasscode(context, widget.api, send);
 
-  Future<String?> _askPasscode({bool retry = false}) {
-    final ctrl = TextEditingController(text: widget.api.passcode);
-    return showDialog<String>(
-      context: context,
-      builder: (c) => AlertDialog(
-        title: Text(retry ? 'Wrong passcode' : 'Passcode'),
-        content: TextField(
-          controller: ctrl,
-          obscureText: true,
-          autofocus: true,
-          decoration: const InputDecoration(
-              helperText: 'Set on the agent with: netinv set-passcode'),
-          onSubmitted: (v) => Navigator.pop(c, v),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(c, ctrl.text), child: const Text('OK')),
-        ],
-      ),
-    );
-  }
-
-  String _explain(WriteResult r) => r.status == 403
-      ? 'Agent is read-only: restart it with netinv serve --allow-write'
-      : r.status == 429
-          ? 'Too many wrong passcodes; try again in a few minutes'
-          : r.error;
+  String _explain(WriteResult r) => explainWrite(r);
 
   Future<void> _openForm({String device = '', Map? entry}) async {
     final s = _devices.cast<Map>().where((x) => x['device'] == device);

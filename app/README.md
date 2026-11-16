@@ -7,9 +7,12 @@
 macOS + iOS companion for [netinventory](https://github.com/jchirayath/netinventory).
 Flutter app over the JSON API served by `netinv serve`. It shows your network
 inventory (a searchable device list you can group, sort and filter by status,
-band, category and signal), a rollup summary, alerts, and a **Batteries** tab
-for levels and battery changes. Renames and battery entries are written back
-when the agent allows edits.
+band, category and signal), a rollup summary, a **Rooms** tab (every device by
+room, as on the web rooms board), a **Batteries** tab for levels and battery
+changes, and an **Activity** tab with alerts, monitors and the event history.
+Names, rooms, types, apps and battery entries are written back when the agent
+allows edits. The app remembers its agent and keeps each agent's passcode in
+the Keychain.
 
 <p align="center">
   <img src="../assets/screenshots/app-devices.png" alt="Device list" width="820">
@@ -19,12 +22,19 @@ when the agent allows edits.
 
 The Python engine (netinventory) is the **agent**: it scans on a Mac and can
 serve from a Raspberry Pi (`netinv serve` exposes
-`/api/devices|summary|alerts|events|batteries`). This app is the **viewer**:
+`/api/devices|summary|alerts|events|monitors|batteries|board`). This app is the
+**viewer**:
 
 - **macOS**: talks to the local agent at `http://127.0.0.1:8787`.
 - **iOS**: can't scan (sandbox); tap the host chip in the header and point it at
   the agent's address: the Mac's LAN IP, or the Pi behind a proxy
   (`http://<pi>/netinv`; a path prefix works).
+
+The host is saved, and the last five hosts used are offered in the host dialog
+for a one-tap switch (the Pi at home, this Mac). Each host's passcode is kept
+in the Keychain (this device only, never synced), not in preferences. The app
+only reaches agents on the local network over plain HTTP for now; reaching it
+away from home is the next step.
 
 ## Run
 
@@ -52,6 +62,18 @@ a chart of its level over time, every level reading, and its change log
 check or note. **Edit details** sets a device's name, room and type (for a
 Flume sensor or a Govee Bluetooth thermometer nothing names) or stops
 tracking a plugged-in device.
+
+The **Rooms** tab lists devices under each room (with its floor and an online
+count), devices with no known room last, and searches names, types, apps, IPs
+and MACs. Tap a device to change its name, room, type and app; each change is
+the same write the web rooms board makes (`/api/rename`, `/api/room`,
+`/api/type`, `/api/app`). The device sheet on the Devices tab shows the room,
+type and app too, with the same **Edit**.
+
+The **Activity** tab has three segments: **Alerts** (`/api/alerts`),
+**Monitors** (each watched device's state, alerting ones first; they are set
+up with `netinv monitor`) and **Events** (joins, departures and changes,
+newest first). Its badge counts high-severity alerts plus alerting monitors.
 
 ## The interface
 
@@ -86,6 +108,10 @@ the signal ("Weak — likely cause of drops & failed DHCP"), and inline rename.
 lib/
 ├── main.dart      → view logic (group/sort/filter — unit-tested), screens
 ├── api.dart       → API client: host, passcode, reads and writes (WriteResult)
+├── settings.dart  → saved host, recent hosts, per-host passcode in the Keychain
+├── edit.dart      → passcode prompt and retry for writes, error wording
+├── board.dart     → Rooms tab, its section/search logic, the device edit sheet
+├── activity.dart  → Activity tab: alerts, monitors, events
 ├── batteries.dart → Batteries tab, its grouping/filtering logic, log and details forms
 ├── theme.dart     → brand tokens, light/dark themes, category → icon/tint
 └── widgets.dart   → BrandMark, SignalBars, StatPill, CategoryBadge
@@ -139,10 +165,17 @@ NETINV_HOME=/tmp/demo python3 ../engine/netinv.py serve
 
 `screencapture` cannot grab the native macOS window without Screen Recording
 permission; `flutter build web` in a scratch copy and shooting that in a browser
-is the reliable route.
+is the reliable route. For iPhone shots, build for the simulator against the
+demo agent and open on a given tab (0 Devices, 1 Rooms, 2 Batteries,
+3 Activity), then `xcrun simctl io booted screenshot shot.png`:
+
+```bash
+flutter build ios --simulator --debug \
+  --dart-define=NETINV_HOST=http://127.0.0.1:8799 --dart-define=NETINV_TAB=1
+```
 
 ## Requirements
 
 - Flutter 3.41+
 - macOS entitlements: `app-sandbox` + `network.client`
-- iOS: `NSAllowsLocalNetworking` + Local Network usage (set in Info.plist)
+- iOS 15+: `NSAllowsLocalNetworking` + Local Network usage (set in Info.plist)
