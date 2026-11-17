@@ -2,14 +2,17 @@
 //
 // An agent that needs it says so at /.well-known/netinv-auth: the issuer, the
 // app's public client id, its redirect URI and the scopes. The app signs in
-// with the system browser sheet (AppAuth: authorization code + PKCE, no
+// with the system browser sheet (authorization code + PKCE, no
 // secret), keeps the refresh token in the Keychain per host, and sends the ID
 // token as a bearer token. The gate in front of the agent checks it; the
 // agent itself never sees it. A LAN agent has no such file (404), so nothing
 // changes there.
 import 'dart:convert';
+import 'dart:math';
 
-import 'package:flutter_appauth/flutter_appauth.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import 'package:http/http.dart' as http;
 
 import 'settings.dart';
@@ -126,43 +129,140 @@ class Tokens {
   }
 }
 
-/// Where tokens come from: AppAuth in the app, a fake in tests.
+/// Where tokens come from: the system sign-in sheet in the app, a fake in
+/// tests.
 abstract class TokenSource {
   Future<Tokens> signIn(AuthConfig c);
   Future<Tokens> refresh(AuthConfig c, String refreshToken);
 }
 
-class AppAuthSource implements TokenSource {
-  static const _appAuth = FlutterAppAuth();
+class SignInError implements Exception {
+  final String message;
+  const SignInError(this.message);
+  @override
+  String toString() => message;
+}
+
+/// One sign-in attempt's secrets: PKCE verifier, state and nonce.
+class Pkce {
+  final String verifier, state, nonce;
+  Pkce(this.verifier, this.state, this.nonce);
+  factory Pkce.random() => Pkce(_rand(64), _rand(24), _rand(24));
+
+  String get challenge =>
+      base64Url.encode(sha256.convert(ascii.encode(verifier)).bytes).replaceAll('=', '');
+
+  static String _rand(int n) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+    final r = Random.secure();
+    return List.generate(n, (_) => chars[r.nextInt(chars.length)]).join();
+  }
+}
+
+/// The issuer's endpoints, from its OpenID configuration.
+Future<(Uri, Uri)> oidcEndpoints(String issuer, http.Client c) async {
+  final r = await c
+      .get(Uri.parse('$issuer/.well-known/openid-configuration'))
+      .timeout(const Duration(seconds: 10));
+  if (r.statusCode != 200) {
+    throw SignInError('sign-in settings unavailable (${r.statusCode})');
+  }
+  final j = jsonDecode(r.body) as Map;
+  return (Uri.parse('${j['authorization_endpoint']}'), Uri.parse('${j['token_endpoint']}'));
+}
+
+Uri authorizeUrl(Uri endpoint, AuthConfig c, Pkce p) => endpoint.replace(queryParameters: {
+      'client_id': c.clientId,
+      'response_type': 'code',
+      'redirect_uri': c.redirectUri,
+      'scope': c.scopes.join(' '),
+      'state': p.state,
+      'nonce': p.nonce,
+      'code_challenge': p.challenge,
+      'code_challenge_method': 'S256',
+      'prompt': 'select_account',
+    });
+
+/// The authorization code from the redirect back to the app; throws on a
+/// refusal (with Microsoft's AADSTS text) or a state that isn't ours.
+String codeFromCallback(String callback, Pkce p) {
+  final u = Uri.parse(callback);
+  // Entra puts the answer in the query; take the fragment too, just in case.
+  final q = {...Uri.splitQueryString(u.fragment), ...u.queryParameters};
+  if (q['error'] != null) {
+    throw SignInError('${q['error']}: ${q['error_description'] ?? ''}');
+  }
+  if (q['state'] != p.state) throw const SignInError('sign-in answer had the wrong state');
+  final code = q['code'];
+  if (code == null || code.isEmpty) throw const SignInError('no code in the sign-in answer');
+  return code;
+}
+
+/// POST to the token endpoint; Tokens, or SignInError with Microsoft's text.
+Future<Tokens> tokenRequest(Uri endpoint, Map<String, String> form, http.Client c,
+    {String? oldRefresh, String? nonce}) async {
+  final r = await c.post(endpoint, body: form).timeout(const Duration(seconds: 20));
+  Map j;
+  try {
+    j = jsonDecode(r.body) as Map;
+  } catch (_) {
+    throw SignInError('token endpoint answered ${r.statusCode}');
+  }
+  if (r.statusCode != 200 || j['id_token'] == null) {
+    throw SignInError('${j['error'] ?? r.statusCode}: ${j['error_description'] ?? ''}');
+  }
+  final id = '${j['id_token']}';
+  if (nonce != null && jwtClaims(id)?['nonce'] != nonce) {
+    throw const SignInError('ID token nonce mismatch');
+  }
+  return Tokens(id, '${j['refresh_token'] ?? oldRefresh ?? ''}');
+}
+
+/// Authorization code + PKCE in the system sign-in sheet
+/// (ASWebAuthenticationSession), then the code exchange here, so every
+/// failure comes back as an error instead of a sheet that closes silently.
+class WebAuthSource implements TokenSource {
+  final http.Client Function() _client;
+  WebAuthSource({http.Client Function()? client}) : _client = client ?? http.Client.new;
 
   @override
   Future<Tokens> signIn(AuthConfig c) async {
-    final r = await _appAuth.authorizeAndExchangeCode(AuthorizationTokenRequest(
-      c.clientId,
-      c.redirectUri,
-      issuer: c.issuer,
-      scopes: c.scopes,
-      promptValues: const ['select_account'],
-    ));
-    return _tokens(r, null);
+    final h = _client();
+    try {
+      final (auth, token) = await oidcEndpoints(c.issuer, h);
+      final p = Pkce.random();
+      final callback = await FlutterWebAuth2.authenticate(
+        url: authorizeUrl(auth, c, p).toString(),
+        callbackUrlScheme: Uri.parse(c.redirectUri).scheme,
+      );
+      final code = codeFromCallback(callback, p);
+      return await tokenRequest(token, {
+        'grant_type': 'authorization_code',
+        'client_id': c.clientId,
+        'code': code,
+        'redirect_uri': c.redirectUri,
+        'code_verifier': p.verifier,
+        'scope': c.scopes.join(' '),
+      }, h, nonce: p.nonce);
+    } finally {
+      h.close();
+    }
   }
 
   @override
   Future<Tokens> refresh(AuthConfig c, String refreshToken) async {
-    final r = await _appAuth.token(TokenRequest(
-      c.clientId,
-      c.redirectUri,
-      issuer: c.issuer,
-      scopes: c.scopes,
-      refreshToken: refreshToken,
-    ));
-    return _tokens(r, refreshToken);
-  }
-
-  Tokens _tokens(TokenResponse r, String? oldRefresh) {
-    final id = r.idToken;
-    if (id == null || id.isEmpty) throw StateError('no ID token in the answer');
-    return Tokens(id, r.refreshToken ?? oldRefresh ?? '');
+    final h = _client();
+    try {
+      final (_, token) = await oidcEndpoints(c.issuer, h);
+      return await tokenRequest(token, {
+        'grant_type': 'refresh_token',
+        'client_id': c.clientId,
+        'refresh_token': refreshToken,
+        'scope': c.scopes.join(' '),
+      }, h, oldRefresh: refreshToken);
+    } finally {
+      h.close();
+    }
   }
 }
 
@@ -177,7 +277,7 @@ class EntraSession {
   Future<String?>? _refreshing; // one refresh at a time
 
   EntraSession(this.host, this.config, this.store, {TokenSource? source})
-      : source = source ?? AppAuthSource();
+      : source = source ?? WebAuthSource();
 
   String get _key => 'auth:$host';
   bool get signedIn => _t != null;
@@ -216,8 +316,14 @@ class EntraSession {
         final n = await source.refresh(config, t.refreshToken);
         await _save(n);
         return n.idToken;
-      } catch (_) {
-        await _save(null); // revoked or expired: sign in again
+      } on SignInError catch (e) {
+        // Microsoft refused the refresh token (revoked, expired): sign in again.
+        debugPrint('netinv-auth: refresh refused: $e');
+        await _save(null);
+        return null;
+      } catch (e) {
+        // No network or a timeout: keep the refresh token and try again later.
+        debugPrint('netinv-auth: refresh failed, will retry: ${'$e'.split('\n').first}');
         return null;
       } finally {
         _refreshing = null;

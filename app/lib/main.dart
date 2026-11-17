@@ -252,6 +252,7 @@ class _HomePageState extends State<HomePage> {
     try {
       await a.signIn();
     } catch (e) {
+      debugPrint('netinv-auth: sign-in failed: ${'$e'.split('\n').first}');
       if (mounted) setState(() => _signInError = signInErrorText(e));
       return;
     }

@@ -22,7 +22,7 @@ String idToken(DateTime exp, {String user = 'pat@example.com'}) =>
 
 class FakeSource implements TokenSource {
   int signIns = 0, refreshes = 0;
-  bool failRefresh = false;
+  bool failRefresh = false, offline = false;
   DateTime exp = DateTime.now().add(const Duration(hours: 1));
   @override
   Future<Tokens> signIn(AuthConfig c) async {
@@ -33,7 +33,8 @@ class FakeSource implements TokenSource {
   @override
   Future<Tokens> refresh(AuthConfig c, String refreshToken) async {
     refreshes++;
-    if (failRefresh) throw Exception('invalid_grant');
+    if (failRefresh) throw const SignInError('invalid_grant: AADSTS70008');
+    if (offline) throw Exception('no route to host');
     return Tokens(idToken(exp), 'refresh-r$refreshes');
   }
 }
@@ -98,7 +99,19 @@ void main() {
       expect(src.refreshes, 1, reason: 'concurrent callers share one refresh');
     });
 
-    test('a failed refresh signs out', () async {
+    test('no network keeps the sign-in for a later retry', () async {
+      final store = MemoryStore(), src = FakeSource();
+      final s = EntraSession('h', cfg, store, source: src);
+      await s.signIn();
+      src.offline = true;
+      final later = DateTime.now().add(const Duration(hours: 2));
+      expect(await s.token(now: later), isNull);
+      expect(s.signedIn, isTrue);
+      src.offline = false;
+      expect(await s.token(now: later), isNotNull);
+    });
+
+    test('a refused refresh signs out', () async {
       final store = MemoryStore(), src = FakeSource();
       final s = EntraSession('h', cfg, store, source: src);
       await s.signIn();
@@ -106,6 +119,52 @@ void main() {
       expect(await s.token(now: DateTime.now().add(const Duration(hours: 2))), isNull);
       expect(s.signedIn, isFalse);
       expect(store.data, isEmpty);
+    });
+  });
+
+  group('pkce flow', () {
+    final p = Pkce('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk', 'st-1', 'n-1');
+
+    test('challenge is the RFC 7636 example', () {
+      expect(p.challenge, 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM');
+      expect(Pkce.random().verifier.length, 64);
+    });
+
+    test('authorize URL carries the request', () {
+      final u = authorizeUrl(Uri.parse('https://login.example.com/authorize'), cfg, p);
+      expect(u.queryParameters['code_challenge'], p.challenge);
+      expect(u.queryParameters['redirect_uri'], 'msauth.example://auth');
+      expect(u.queryParameters['scope'], 'openid offline_access');
+      expect(u.queryParameters['state'], 'st-1');
+    });
+
+    test('callback: code, refusal, wrong state; any path or slash', () {
+      expect(codeFromCallback('msauth.example://auth?code=abc&state=st-1', p), 'abc');
+      expect(codeFromCallback('msauth.example://auth/?code=abc&state=st-1', p), 'abc');
+      expect(() => codeFromCallback('msauth.example://auth?code=abc&state=other', p),
+          throwsA(isA<SignInError>()));
+      expect(
+          () => codeFromCallback(
+              'msauth.example://auth?error=consent_required&error_description=AADSTS65001%3A+no+consent&state=st-1',
+              p),
+          throwsA(predicate((Object e) => signInErrorText(e).contains('Grant admin consent'))));
+    });
+
+    test('token request: tokens, nonce check, error text', () async {
+      final idt = jwt({'exp': 9999999999, 'nonce': 'n-1'});
+      final c = MockClient((r) async => r.bodyFields['code'] == 'good'
+          ? http.Response(jsonEncode({'id_token': idt, 'refresh_token': 'r1'}), 200)
+          : http.Response(jsonEncode({'error': 'invalid_grant', 'error_description': 'AADSTS70008: expired'}), 400));
+      final ep = Uri.parse('https://login.example.com/token');
+      final t = await tokenRequest(ep, {'code': 'good'}, c, nonce: 'n-1');
+      expect(t.refreshToken, 'r1');
+      expect(tokenRequest(ep, {'code': 'good'}, c, nonce: 'other'), throwsA(isA<SignInError>()));
+      expect(tokenRequest(ep, {'code': 'bad'}, c),
+          throwsA(predicate((e) => '$e'.contains('AADSTS70008'))));
+      final kept = await tokenRequest(ep, {'code': 'good'},
+          MockClient((r) async => http.Response(jsonEncode({'id_token': idt}), 200)),
+          oldRefresh: 'old');
+      expect(kept.refreshToken, 'old');
     });
   });
 

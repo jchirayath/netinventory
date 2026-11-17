@@ -37,11 +37,18 @@ in the Keychain (this device only, never synced), not in preferences.
 **Away from home**, use `https://net.aspl.net`. It sits behind Microsoft
 (Entra ID) sign-in: the app reads the sign-in settings the host publishes at
 `/.well-known/netinv-auth`, shows **Sign in with Microsoft**, and signs in
-with the system browser sheet (AppAuth, authorization code + PKCE, no client
-secret, redirect `msauth.com.aspl.net.netinventory://auth`). It keeps the
-refresh token in the Keychain per host, refreshes the ID token before it
-expires, and sends it as a bearer token; betty's gate checks it and strips it
-before the request reaches the agent. Edits still need the passcode. Sign out
+with the system browser sheet (`ASWebAuthenticationSession` via
+flutter_web_auth_2; authorization code + PKCE, no client secret, redirect
+`msauth.com.aspl.net.netinventory://auth`). The code exchange is done in
+`auth.dart` rather than by AppAuth: Entra answers on `…://auth/` (trailing
+slash), which AppAuth's exact redirect match silently drops, so the sign-in
+never finished. It keeps the refresh token in the Keychain per host,
+refreshes the ID token before it expires (a refresh that fails for want of
+network keeps the sign-in; one Microsoft refuses asks you to sign in again),
+and sends it as a bearer token; betty's gate checks it and strips it before
+the request reaches the agent. The first sign-in needs the app consented in
+Entra once (Enterprise applications → netinventory mobile → Grant admin
+consent); without it Microsoft returns AADSTS65001 and the app says so. Edits still need the passcode. Sign out
 from the host dialog. A LAN agent publishes no sign-in settings, so nothing
 changes there. The betty side (the `oauth2-proxy-netinv` gate) lives in the
 podcasthost repo; see `docs/architecture.md`.

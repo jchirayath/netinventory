@@ -37,7 +37,8 @@ dependencies:
   http: ^1.2.0
   shared_preferences: ^2.5.6
   flutter_secure_storage: ^11.2.0
-  flutter_appauth: ^12.1.0
+  flutter_web_auth_2: ^5.1.0
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:
