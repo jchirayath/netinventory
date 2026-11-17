@@ -159,6 +159,28 @@ ad-hoc-signs from the CLI; for a team-signed + notarized build, open
 `macos/Runner.xcworkspace` (or `ios/Runner.xcworkspace`) in Xcode once so
 automatic signing registers the App ID.
 
+## TestFlight
+
+The App Store build defaults to `https://net.aspl.net`, so it works away
+from home on first launch. Signing is manual: the team's Apple Distribution
+certificate (in the Keychain) and the `netinventory App Store` profile,
+which the App Store Connect API key can recreate (the key may not use
+Apple's cloud-managed certificates, so automatic export fails). The key
+comes from the environment (`ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_FILE`)
+and is never committed. Bump the build number each upload.
+
+```bash
+flutter build ipa --release --dart-define=NETINV_HOST=https://net.aspl.net --build-number=N
+xcodebuild -exportArchive -archivePath build/ios/archive/Runner.xcarchive \
+  -exportPath build/ios/ipa -exportOptionsPlist ios/ExportOptions.plist
+cd ios && fastlane beta
+```
+
+(`flutter build ipa` archives fine and then fails its own export for want
+of an Xcode account; the `xcodebuild -exportArchive` step is the one that
+signs.) `Info.plist` declares `ITSAppUsesNonExemptEncryption = false`
+(HTTPS only), so builds don't wait on the export-compliance question.
+
 ## Tests
 
 ```bash

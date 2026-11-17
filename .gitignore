@@ -39,6 +39,10 @@ router_cookies.txt
 .netinv.env
 *.env
 secrets*
+# App Store Connect API keys and fastlane output
+*.p8
+app/ios/fastlane/report.xml
+app/ios/fastlane/README.md
 
 # Python
 __pycache__/
