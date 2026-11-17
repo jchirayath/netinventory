@@ -62,6 +62,24 @@ Future<AuthConfig?> discoverAuth(String base, {http.Client? client}) async {
   }
 }
 
+/// A sign-in failure in words. Microsoft's errors carry an AADSTS code; the
+/// common ones get a plain reading, the rest keep the code to look up.
+String signInErrorText(Object e) {
+  final s = '$e';
+  final code = RegExp(r'AADSTS(\d+)').firstMatch(s)?.group(1);
+  if (code == '65001' || s.contains('consent_required')) {
+    return 'Microsoft has no consent for this app yet. A tenant admin '
+        'grants it once (Enterprise applications → netinventory mobile → '
+        'Permissions → Grant admin consent), then sign in again.';
+  }
+  if (code == '50105' || code == '50020') {
+    return 'This account isn\'t allowed into this app (AADSTS$code).';
+  }
+  if (s.toLowerCase().contains('cancel')) return 'Sign-in was cancelled.';
+  if (code != null) return 'Microsoft refused the sign-in (AADSTS$code).';
+  return s.split('\n').first;
+}
+
 /// The claims of a JWT, unverified (the gate verifies; the app only reads
 /// the expiry and the user's name). Null if it isn't a JWT.
 Map<String, dynamic>? jwtClaims(String token) {

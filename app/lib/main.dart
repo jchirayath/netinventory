@@ -171,6 +171,7 @@ class _HomePageState extends State<HomePage> {
   Settings? _settings; // null until loaded, or when there's no storage
   EntraSession? _auth; // the host is behind Microsoft sign-in
   bool _needSignIn = false;
+  String? _signInError; // why the last sign-in failed, kept on screen
   Map<String, dynamic> _summary = {};
   List<dynamic> _devices = [];
   List<dynamic> _alerts = [];
@@ -251,11 +252,14 @@ class _HomePageState extends State<HomePage> {
     try {
       await a.signIn();
     } catch (e) {
-      if (mounted) say(context, 'Not signed in: ${'$e'.split('\n').first}');
+      if (mounted) setState(() => _signInError = signInErrorText(e));
       return;
     }
     if (!mounted) return;
-    setState(() => _needSignIn = false);
+    setState(() {
+      _needSignIn = false;
+      _signInError = null;
+    });
     _refresh();
   }
 
@@ -667,6 +671,12 @@ class _HomePageState extends State<HomePage> {
                 onPressed: _signIn,
                 icon: const Icon(Icons.login_rounded, size: 18),
                 label: const Text('Sign in with Microsoft')),
+            if (_signInError != null) ...[
+              const SizedBox(height: 14),
+              Text(_signInError!,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 12, color: Brand.weak)),
+            ],
           ]),
         ),
       );

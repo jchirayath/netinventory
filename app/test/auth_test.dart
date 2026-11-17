@@ -109,6 +109,14 @@ void main() {
     });
   });
 
+  test('sign-in errors in words', () {
+    expect(signInErrorText(Exception('invalid_grant: AADSTS65001: The user or administrator has not consented')),
+        contains('Grant admin consent'));
+    expect(signInErrorText(Exception('AADSTS50076: MFA')), contains('AADSTS50076'));
+    expect(signInErrorText(Exception('User cancelled flow')), 'Sign-in was cancelled.');
+    expect(signInErrorText('line one\nline two'), 'line one');
+  });
+
   group('api with a bearer', () {
     test('sends the token; the gate refusing it means sign in again', () async {
       final seen = <String?>[];
