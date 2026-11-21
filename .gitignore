@@ -14,12 +14,15 @@ monitors.csv
 monitor_state.json
 battery_log.csv
 battery_history.csv
+traffic.json
 audit.csv
 audit.csv.1
 .sync/
 
 # Cached/scraped pages and any raw captures
 *.html
+*.pcap
+*.pcapng
 router_devices_raw.html
 # ...except the project website, which is written by hand and has no data
 !site/*.html

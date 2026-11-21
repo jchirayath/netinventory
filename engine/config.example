@@ -21,5 +21,8 @@ monitor_cloud_every = 1h
 # ssh key for it, and whether this copy is the scanner the other only displays
 # sync_key = ~/.ssh/homehub_ed25519
 # sync_scanner = yes
+# Where `netinv traffic` listens by default: a LAN machine with passwordless sudo
+# and python3 (the ssh key falls back to sync_key); 'local' or unset = here
+# traffic_via = pi@192.168.1.50
 # Extra names `serve --lan` answers to, besides its LAN IP and hostname
 # serve_hosts = mac-studio.lan

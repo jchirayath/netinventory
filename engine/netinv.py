@@ -3484,6 +3484,64 @@ def cmd_blink_locate(args):
         write_reports(master)
 
 
+TRAFFIC_JSON = os.path.join(DATA_DIR, "traffic.json")      # last `traffic` run
+# `netinv traffic` captures here by default (e.g. the Pi, which hears the LAN
+# without sudo prompts); the ssh key falls back to sync_key.
+TRAFFIC_VIA = _cfg("traffic_via", "NETINV_TRAFFIC_VIA", "")
+
+
+def cmd_traffic(args):
+    """Sample the wire: services by bandwidth, top broadcast senders, and
+    misconfigurations visible in broadcast traffic (traffic.py)."""
+    import traffic
+    via = args.via if args.via is not None else TRAFFIC_VIA
+    if via in ("", "local", "-"):
+        via = ""
+    try:
+        if args.pcap:
+            with open(args.pcap, "rb") as f:
+                stats = traffic.analyze(traffic.read_pcap(f), subnet=SUBNET, iface=args.pcap)
+        elif via:
+            key = args.key or SYNC_KEY
+            iface = args.iface or "auto"
+            print(f"  capturing {args.seconds}s on {via} ({iface}) …", flush=True)
+            cmd = (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+                   + (["-i", os.path.expanduser(key)] if key else [])
+                   + [via, f"sudo -n python3 - --capture {iface} {int(args.seconds)} "
+                           f"--subnet {SUBNET}"])
+            with open(traffic.__file__, "rb") as src:     # sent as the remote script
+                r = subprocess.run(cmd, stdin=src, capture_output=True,
+                                   timeout=args.seconds + 60)
+            if r.returncode != 0:
+                sys.exit(f"  capture on {via} failed: "
+                         f"{r.stderr.decode(errors='replace').strip()[-400:]}\n"
+                         f"  it needs passwordless sudo and python3 there")
+            stats = json.loads(r.stdout)
+        else:
+            iface = args.iface or traffic.default_iface()
+            print(f"  capturing {args.seconds}s on {iface} …", flush=True)
+            stats = traffic.analyze(traffic.live(iface, args.seconds),
+                                    traffic.iface_mac(iface), SUBNET, iface)
+    except PermissionError as e:
+        sys.exit(f"  can't capture here without root ({str(e).splitlines()[0]}).\n"
+                 f"  run it with sudo, or capture on a LAN machine that can: "
+                 f"--via user@host (or traffic_via in ~/.netinv/config)")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        sys.exit(f"  traffic: {e}")
+    if via:
+        stats["via"] = via
+    master = load_master()
+    traffic.refine(stats, {m: r["IP"] for m, r in master.items()
+                           if r["Status"] == "online" and is_lan_ip(r["IP"])})
+    store.write_text(TRAFFIC_JSON, json.dumps(stats, indent=1))
+    if args.json:
+        print(json.dumps(stats, indent=1))
+        return
+    names = {m: (r["Device"] or r["Hostname"]) for m, r in master.items()
+             if r["Device"] or r["Hostname"]}
+    print(traffic.render(stats, names, top=args.top))
+
+
 def cmd_cloud(args):
     import connectors
     providers = args.providers or [p for p in connectors.configured_providers()
@@ -5438,6 +5496,18 @@ def main():
                                   "sudo + nmap there), e.g. the Raspberry Pi")
     bk.add_argument("--key", help="ssh key for --via")
     bk.set_defaults(func=cmd_blink_locate)
+
+    tr = sub.add_parser("traffic", help="sample the network: services by bandwidth, top "
+                                        "broadcast senders, broadcast misconfigurations")
+    tr.add_argument("--seconds", type=int, default=120, help="how long to listen (default 120)")
+    tr.add_argument("--iface", help="interface (default: the one with the default route)")
+    tr.add_argument("--via", help="user@host to capture on (passwordless sudo + python3), "
+                                  "e.g. the Pi; 'local' overrides traffic_via in the config")
+    tr.add_argument("--key", help="ssh key for --via (default: sync_key)")
+    tr.add_argument("--pcap", help="analyse a saved pcap (tcpdump -w) instead of listening")
+    tr.add_argument("--top", type=int, default=12, help="rows per table (default 12)")
+    tr.add_argument("--json", action="store_true", help="print the raw stats as JSON")
+    tr.set_defaults(func=cmd_traffic)
 
     s = sub.add_parser("show", help="print current inventory")
     s.add_argument("query", nargs="?")

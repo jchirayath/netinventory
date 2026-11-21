@@ -41,7 +41,7 @@ netinv = "netinv:main"
 [tool.setuptools]
 # Every engine module: the installed `netinv` script can import only these
 # (tests/test_netinv.py checks the list against engine/*.py).
-py-modules = ["netinv", "connectors", "home", "monitor", "battery", "sync", "store"]
+py-modules = ["netinv", "connectors", "home", "monitor", "battery", "sync", "store", "traffic"]
 
 # Ship the bundled OUI database alongside the modules.
 [tool.setuptools.package-data]

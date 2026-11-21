@@ -111,6 +111,9 @@ overwrites a name you set.
 
 # Monitors and batteries
 ./netinv.py monitor [list|on|off|check|suggest|batteries]        # offline / low-battery alerts
+
+# Traffic
+./netinv.py traffic [--seconds 120] [--via user@pi] [--pcap F]   # bandwidth, broadcasts, issues
 ./netinv.py battery [list|log|history|edit|delete]               # battery changes + levels
 
 # Dashboard, sync and deploy
@@ -131,6 +134,45 @@ overwrites a name you set.
 
 `sync-export` / `sync-import` also exist; `sync` runs them on the other copy
 over ssh, so you don't call them yourself.
+
+## Traffic: bandwidth, broadcasts and misconfigurations
+
+`netinv traffic` listens to the network for a while (2 minutes by default) and reports:
+
+1. **Services by bandwidth.** Broadcast/multicast traffic by service (mDNS, SSDP, Tuya
+   and Kasa discovery, MLD, …) for every device on the LAN, then this machine's own
+   traffic by service.
+2. **Top broadcast/multicast senders**, by friendly name, each with its main services.
+3. **Issues**, each with a fix: duplicate IPs, devices using a static IP from another
+   subnet, 169.254 fallbacks (no DHCP lease), a second DHCP server, more than one IPv6
+   default router, failing DHCP, ARP/mDNS/SSDP storms, high broadcast load, flooded
+   multicast streams (no IGMP snooping), unicast flooding, legacy LLMNR/NetBIOS, and
+   Wi-Fi repeaters that re-send every broadcast.
+
+```bash
+./netinv.py traffic --via pi@192.168.1.50       # capture on a Pi (sudo + python3 there)
+sudo ./netinv.py traffic                        # capture here (macOS needs root for tcpdump)
+./netinv.py traffic --pcap capture.pcap         # analyse a saved tcpdump/Wireshark capture
+```
+
+Set `traffic_via = user@host` in `~/.netinv/config` to make `--via` the default. The
+script is piped over ssh, so nothing is installed on the other machine. The ssh key
+falls back to `sync_key`. The last run is saved to `traffic.json`.
+
+**What one machine can see.** On a switched or Wi-Fi network, any machine hears every
+broadcast and multicast packet, so questions 2 and 3 are answered for the whole LAN. It
+only hears unicast to and from itself. One device's streaming or cloud uploads never
+reach it; only the gateway sees those. The Xfinity gateway doesn't report per-device
+usage. Unicast for other devices that *does* arrive is reported as an issue: a switch
+is flooding.
+
+Two Wi-Fi quirks are handled:
+
+- **Multicast converted to unicast.** Access points often convert multicast to unicast
+  per client. Such packets are counted by their IP destination, as group traffic.
+- **Repeaters.** A repeater re-sends other devices' packets under its own MAC. A packet
+  heard twice is credited once, to the device the IPv6 address names. The repeater's
+  ARP and IPv4 on behalf of the devices behind it aren't flagged as conflicts.
 
 ## Wired vs wireless, and dual-NIC devices
 
