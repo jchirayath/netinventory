@@ -28,5 +28,9 @@ monitor_cloud_every = 1h
 # listening this many seconds each time
 # traffic_every = 1h
 # traffic_seconds = 120
+# With traffic_via set, watch also keeps a listener there for DHCP/ARP broadcasts,
+# so a device online for a minute or two between polls (a sensor waking to upload)
+# still counts as seen. 'no' turns it off.
+# listen = yes
 # Extra names `serve --lan` answers to, besides its LAN IP and hostname
 # serve_hosts = mac-studio.lan

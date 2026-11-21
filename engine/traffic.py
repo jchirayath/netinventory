@@ -190,6 +190,8 @@ def _dhcp(f, off, p):
             p["dhcp_server"] = socket.inet_ntoa(val)
         elif code == 3 and ln >= 4:
             p["dhcp_router"] = socket.inet_ntoa(val[:4])
+        elif code == 50 and ln == 4:
+            p["dhcp_requested"] = socket.inet_ntoa(val)
         i += 2 + ln
 
 
@@ -269,7 +271,8 @@ def live_tcpdump(iface, seconds, sudo=True):
         cmd = ["sudo", "-n"] + cmd
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     killer = __import__("threading").Timer(seconds, proc.terminate)
-    killer.start()
+    if seconds != float("inf"):          # --listen 0 runs until stopped
+        killer.start()
     try:
         got = False
         for item in read_pcap(proc.stdout):
@@ -978,6 +981,71 @@ def render(stats, names=None, top=12):
 # --------------------------------------------------------------------------- #
 # standalone use (and the remote end of `netinv traffic --via`)
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# joins: who announced themselves on the LAN
+# --------------------------------------------------------------------------- #
+# A sleepy device (a pool sensor that wakes for two minutes to upload) can come
+# and go between two polls, and a poll can't see what's gone. Joining the LAN
+# isn't quiet though: DHCP and ARP are broadcast, so a listener hears every
+# arrival the moment it happens.
+DHCP_CLIENT_TYPES = ("DISCOVER", "REQUEST", "INFORM", "DECLINE", "RELEASE")
+
+
+def _wanted(frame):
+    """Cheap pre-check before parse(): ARP, or IPv4 UDP to/from port 67/68."""
+    if len(frame) < 14:
+        return False
+    et, off = frame[12:14], 14
+    if et in (b"\x81\x00", b"\x88\xa8") and len(frame) >= 18:
+        et, off = frame[16:18], 18
+    if et == b"\x08\x06":
+        return True
+    if et != b"\x08\x00" or len(frame) < off + 24 or frame[off + 9] != 17:
+        return False
+    l4 = off + (frame[off] & 0x0F) * 4
+    ports = frame[l4:l4 + 4]
+    return len(ports) == 4 and (ports[0:2] in (b"\x00\x43", b"\x00\x44")
+                                or ports[2:4] in (b"\x00\x43", b"\x00\x44"))
+
+
+def heard(frame):
+    """(mac, ip, how) for a frame in which a device speaks for itself — a DHCP
+    client message or an ARP request/reply — else None. ip may be ''."""
+    if not _wanted(frame):
+        return None
+    p = parse(frame)
+    if p.get("service") == "ARP":
+        mac, ip = p.get("arp_sha", ""), p.get("arp_spa", "")
+        how = "arp"
+    elif p.get("dhcp_type") in DHCP_CLIENT_TYPES and p.get("dhcp_chaddr"):
+        mac = p["dhcp_chaddr"]
+        ip = p.get("dhcp_requested") or p.get("ip_src", "")
+        how = "dhcp"
+    else:
+        return None
+    if not mac or mac in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF") or int(mac[:2], 16) & 1:
+        return None
+    if ip.startswith("0.") or ip in ("255.255.255.255",):
+        ip = ""
+    return mac, ip, how
+
+
+def listen(frames, out=sys.stdout, quiet=60):
+    """Print one JSON line per device heard, at most once per `quiet` seconds
+    each (ARP is chatty; the caller only needs to know a device was there)."""
+    last = {}
+    for ts, frame in frames:
+        h = heard(frame)
+        if not h:
+            continue
+        mac, ip, how = h
+        if how != "dhcp" and mac in last and ts - last[mac] < quiet:
+            continue
+        last[mac] = ts
+        out.write(json.dumps({"mac": mac, "ip": ip, "how": how, "ts": ts}) + "\n")
+        out.flush()
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
@@ -986,7 +1054,17 @@ def main(argv=None):
     ap.add_argument("--pcap", help="analyse a pcap file instead ('-' for stdin)")
     ap.add_argument("--subnet", default="192.168.1.0/24")
     ap.add_argument("--json", action="store_true", help="print JSON, not the report")
+    ap.add_argument("--listen", nargs=2, metavar=("IFACE", "SECONDS"),
+                    help="print a JSON line per device heard on DHCP/ARP (0 = forever)")
     a = ap.parse_args(argv)
+    if a.listen:
+        iface, secs = a.listen
+        iface = iface if iface != "auto" else default_iface()
+        try:
+            listen(live(iface, float(secs) or float("inf")))
+        except (KeyboardInterrupt, BrokenPipeError):
+            pass
+        return
     if a.pcap:
         stream = sys.stdin.buffer if a.pcap == "-" else open(a.pcap, "rb")
         stats = analyze(read_pcap(stream), subnet=a.subnet, iface=a.pcap)

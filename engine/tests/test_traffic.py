@@ -460,5 +460,53 @@ class TestRunTrafficLock(unittest.TestCase):
         self.assertNotIn("setInterval(load", page)
 
 
+def dhcp_client(client, msgtype, requested=None):
+    """A client's DHCP broadcast from 0.0.0.0 (DISCOVER=1, REQUEST=3)."""
+    bootp = bytes([1, 1, 6, 0]) + b"\x00" * 24 + mac(client) + b"\x00" * 202
+    opts = bytes([53, 1, msgtype])
+    if requested:
+        opts += bytes([50, 4]) + socket.inet_aton(requested)
+    return udp4(BC, client, "0.0.0.0", "255.255.255.255", 68, 67,
+                bootp + b"\x63\x82\x53\x63" + opts + b"\xff")
+
+
+class TestJoins(unittest.TestCase):
+    def test_dhcp_request_names_the_client_and_its_address(self):
+        self.assertEqual(traffic.heard(dhcp_client(A, 3, "192.168.1.20")),
+                         (A, "192.168.1.20", "dhcp"))
+
+    def test_dhcp_discover_without_an_address(self):
+        self.assertEqual(traffic.heard(dhcp_client(A, 1)), (A, "", "dhcp"))
+
+    def test_arp_sender(self):
+        self.assertEqual(traffic.heard(arp(A, 1, "192.168.1.10", "192.168.1.1")),
+                         (A, "192.168.1.10", "arp"))
+
+    def test_arp_probe_has_no_address(self):
+        self.assertEqual(traffic.heard(arp(A, 1, "0.0.0.0", "192.168.1.10")), (A, "", "arp"))
+
+    def test_server_replies_and_other_traffic_are_not_joins(self):
+        self.assertIsNone(traffic.heard(dhcp(GW, "192.168.1.1", A, 2)))      # OFFER
+        self.assertIsNone(traffic.heard(udp4(BC, A, "192.168.1.10", "255.255.255.255",
+                                             5000, 5001)))
+        self.assertIsNone(traffic.heard(mdns6("33:33:00:00:00:FB", A, ll6(A))))
+        self.assertIsNone(traffic.heard(b"\x00" * 10))
+
+    def test_truncated_arp_does_not_raise(self):
+        self.assertIsNone(traffic.heard(arp(A, 1, "192.168.1.10", "192.168.1.1")[:20]))
+
+    def test_listen_prints_a_line_per_device_and_quiets_arp_repeats(self):
+        out = io.StringIO()
+        frames = [(0.0, arp(A, 1, "192.168.1.10", "192.168.1.1")),
+                  (5.0, arp(A, 1, "192.168.1.10", "192.168.1.1")),     # repeat: quiet
+                  (6.0, dhcp_client(B, 3, "192.168.1.11")),
+                  (7.0, dhcp_client(B, 3, "192.168.1.11")),            # DHCP always
+                  (90.0, arp(A, 1, "192.168.1.10", "192.168.1.1"))]
+        traffic.listen(frames, out=out)
+        lines = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual([(l["mac"], l["how"]) for l in lines],
+                         [(A, "arp"), (B, "dhcp"), (B, "dhcp"), (A, "arp")])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -124,7 +124,7 @@ Writes are atomic, so a crash never leaves a half-written file.
 | How it connects | Sources |
 |---|---|
 | Smart-home apps, through their APIs | Home Assistant · Blink · Flume · Tuya / Smart Life · Govee (developer API) · Govee app account · SmartThings · Wyze · Apple (iCloud) |
-| On your own network | Kasa (no account) · nmap sweep and ARP · SSDP / UPnP · mDNS / Bonjour · Spotify Connect · Xfinity gateway's device list · OUI vendor lookup and port fingerprinting |
+| On your own network | Kasa (no account) · nmap sweep and ARP · SSDP / UPnP · mDNS / Bonjour · Spotify Connect · Xfinity gateway's device list · OUI vendor lookup and port fingerprinting · a DHCP/ARP listener on `traffic_via` that catches sensors awake for only a minute or two |
 | Over Bluetooth | Govee thermometers (battery) · any device you match, for presence |
 
 A network scan sees an address and a vendor. Your smart-home apps know far

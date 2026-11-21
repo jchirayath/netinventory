@@ -2,6 +2,7 @@
 All fixtures are synthetic (AA:BB:CC / 00:11:22 MACs, 10.x IPs) — no real
 network data. AA-prefixed MACs are locally-administered; 00/08-prefixed are
 treated as global-OUI for the addressing-bit tests."""
+import io
 import json
 import os
 import sys
@@ -548,6 +549,39 @@ class TestPresence(unittest.TestCase):
         self.assertEqual(changes, {"A": {"IP": ("10.0.0.1", "10.0.0.9")},
                                    "C": {"Hostname": ("", "Roku")}})
         self.assertEqual(log.call_args.kwargs["kind"], "update")
+
+    def test_heard_join_counts_even_when_router_says_offline(self):
+        # A pool sensor wakes for two minutes between polls: the listener
+        # heard its DHCP, and by poll time the router lists it offline again.
+        mac = "AA:BB:CC:00:00:40"
+        master = {mac: self.row(mac, "offline", LastSeen="2026-11-12")}
+        seen = netinv.merge(master, [
+            {"mac": mac, "ip": "10.0.0.20", "vendor": "", "hostname": "sensor",
+             "source": "router", "online": False},
+            {"mac": mac, "ip": "10.0.0.31", "vendor": "", "hostname": "",
+             "source": "listen", "online": True}])
+        self.assertEqual(seen, {mac})
+        self.assertEqual(master[mac]["Status"], "online")
+        self.assertEqual(master[mac]["IP"], "10.0.0.31")
+
+    def test_listener_drain_hands_over_once(self):
+        lst = netinv.JoinListener("pi")
+        lst.heard = {"AA:BB:CC:00:00:40": {"ip": "10.0.0.31", "how": "dhcp", "ts": 1},
+                     "AA:BB:CC:00:00:09": {"ip": "8.8.8.8", "how": "arp", "ts": 2}}
+        with mock.patch.object(netinv, "SUBNET", "10.0.0.0/24"):
+            got = {s["mac"]: s for s in lst.drain()}
+        self.assertEqual(got["AA:BB:CC:00:00:40"]["source"], "listen")
+        self.assertEqual(got["AA:BB:CC:00:00:40"]["ip"], "10.0.0.31")
+        self.assertEqual(got["AA:BB:CC:00:00:09"]["ip"], "")        # not a LAN address
+        self.assertEqual(lst.drain(), [])
+
+    def test_listener_reads_remote_lines(self):
+        lst = netinv.JoinListener("pi")
+        proc = mock.Mock(stdout=io.BytesIO(
+            b'{"mac": "aa:bb:cc:00:00:40", "ip": "10.0.0.31", "how": "dhcp", "ts": 1}\n'
+            b'garbage\n'))
+        lst._read(proc)
+        self.assertEqual(lst.heard["AA:BB:CC:00:00:40"]["ip"], "10.0.0.31")
 
     def test_merge_keeps_vendor_when_a_source_respells_it(self):
         mac = "00:00:5E:00:53:A8"

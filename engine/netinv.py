@@ -918,6 +918,9 @@ def merge(master, sightings):
     # offline even if it lingers in ARP.
     router_ran = any(s["source"] == "router" for s in sightings)
     router_online, router_offline, scan_seen = set(), set(), set()
+    # Heard announcing itself (DHCP/ARP) since the last poll: it was here, even
+    # if it has gone back to sleep and the router now lists it offline.
+    heard = set()
 
     for s in sightings:
         mac = s["mac"]
@@ -950,12 +953,14 @@ def merge(master, sightings):
 
         if s["source"] == "router":
             (router_online if s["online"] else router_offline).add(mac)
+        elif s["source"] == "listen":
+            heard.add(mac)
         elif s["online"]:
             scan_seen.add(mac)
 
     seen_now = set()
     for mac, row in master.items():
-        if mac in router_online:
+        if mac in router_online or mac in heard:
             online = True
         elif mac in router_offline:
             online = False          # router says offline -> trust it over stale ARP
@@ -2046,9 +2051,15 @@ def cmd_watch(args):
     last_sync = 0.0
     traffic_every = (monitor.parse_duration(TRAFFIC_EVERY) or 0) if TRAFFIC_VIA else 0
     last_traffic = 0.0
+    listener = None
+    if TRAFFIC_VIA and LISTEN and not args.once:
+        listener = JoinListener(TRAFFIC_VIA, SYNC_KEY)
+        print(f"  listening for DHCP/ARP joins on {TRAFFIC_VIA}")
     n = 0
     while True:
         n += 1
+        if listener:
+            listener.ensure()
         master = load_master()
         base = user_snapshot(master)
         before = set(master)
@@ -2065,6 +2076,8 @@ def cmd_watch(args):
             sightings += ssdp_discover()
         if not args.no_mdns:
             sightings += mdns_discover()
+        if listener:
+            sightings += listener.drain()
         # Nobody at all answered (Wi-Fi down, the Mac away from home, the
         # sweep tools failing): that says nothing about the devices. Leave
         # every status as it is instead of marking the house offline, logging
@@ -3606,6 +3619,83 @@ def traffic_refresh():
     log(f"traffic: {stats['frames']} packets in {stats['seconds']:.0f}s, "
         f"{n['high']} high / {n['medium']} medium issue(s)")
     return stats
+
+
+# `watch` keeps a listener running on traffic_via that hears every DHCP/ARP
+# announcement, so a device online for two minutes between polls still counts.
+LISTEN = _cfg("listen", "NETINV_LISTEN", "yes").lower() not in ("no", "off", "0", "false")
+
+
+class JoinListener:
+    """A long-running `traffic.py --listen` on the traffic_via host, piped over
+    ssh. drain() hands each poll the devices heard since the last one. If the
+    remote side dies it's restarted, at most once a minute."""
+
+    RESTART_GAP = 60
+
+    def __init__(self, via, key=None, iface="auto"):
+        self.via, self.key, self.iface = via, key, iface
+        self.proc = None
+        self.started = 0.0
+        self.heard = {}                     # MAC -> {"ip", "how", "ts"}
+        self.lock = threading.Lock()
+        self.warned = False
+
+    def _cmd(self):
+        return (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                 "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]
+                + (["-i", os.path.expanduser(self.key)] if self.key else [])
+                + [self.via, f"sudo -n python3 -u - --listen {self.iface} 0"])
+
+    def ensure(self):
+        """Start (or restart) the remote listener if it isn't running."""
+        if self.proc and self.proc.poll() is None:
+            return
+        if self.proc is not None:
+            err = (self.proc.stderr.read() or b"").decode(errors="replace").strip()
+            if not self.warned:
+                warn(f"listen: listener on {self.via} stopped"
+                     + (f": {err.splitlines()[-1][:200]}" if err else ""))
+                self.warned = True
+            self.proc = None
+        if time.time() - self.started < self.RESTART_GAP:
+            return
+        import traffic
+        self.started = time.time()
+        try:
+            with open(traffic.__file__, "rb") as src:
+                self.proc = subprocess.Popen(self._cmd(), stdin=src,
+                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError as e:
+            warn(f"listen: can't start on {self.via}: {e}")
+            self.proc = None
+            return
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc):
+        for line in proc.stdout:
+            try:
+                h = json.loads(line)
+                mac = norm_mac(h["mac"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            with self.lock:
+                prev = self.heard.get(mac, {})
+                self.heard[mac] = {"ip": h.get("ip") or prev.get("ip", ""),
+                                   "how": h.get("how", ""), "ts": h.get("ts", 0)}
+            self.warned = False
+
+    def drain(self):
+        """Sightings for everything heard since the last drain."""
+        with self.lock:
+            got, self.heard = self.heard, {}
+        return [{"mac": m, "ip": h["ip"] if is_lan_ip(h["ip"]) else "", "vendor": "",
+                 "hostname": "", "source": "listen", "online": True}
+                for m, h in got.items()]
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
 
 
 def api_traffic():
