@@ -388,6 +388,9 @@ def analyze(frames, my_mac="", subnet="192.168.1.0/24", iface=""):
     recent = {}                                # hash(frame from EtherType on) -> (ts, MAC)
     partners = defaultdict(set)                # repeater MAC -> devices it repeats
     repeats = defaultdict(int)                 # repeater MAC -> duplicate frames
+    relay_unicast = defaultdict(int)           # ... of which reached us as unicast
+    twice = 0                                  # same MAC, multicast + converted copy
+    dup = {"frames": 0, "bytes": 0}            # every duplicate, left out of the counts
     n = 0
     for ts, frame in frames:
         n += 1
@@ -402,14 +405,50 @@ def analyze(frames, my_mac="", subnet="192.168.1.0/24", iface=""):
         # Wi-Fi APs often convert multicast to unicast per client: the frame
         # is addressed to this MAC but the IP destination is still a group.
         l3 = p.get("ip_dst", "")
+        conv = False                           # a group packet delivered as unicast to us
         if cast == "unicast" and l3:
             if l3 in ("255.255.255.255", bcast_ip):
                 cast = "broadcast"
             elif ipaddress.ip_address(l3).is_multicast:
                 cast = "multicast"
             if cast != "unicast":
-                converted += 1
+                conv = True
                 p["cast"] = cast
+        who = src                             # the device the frame is credited to
+        if cast != "unicast":
+            # The same packet twice within a second is one packet: from another
+            # MAC (a repeater, or an AP stamping its own MAC on the copy), or
+            # from the same MAC once as multicast and once converted to unicast.
+            # A device repeating itself the same way (mDNS probes) still counts.
+            e = eui64_mac(p.get("ip_src", ""))
+            h = hash(frame[12:])
+            prev = recent.get(h)
+            if prev and ts - prev[0] < 1.0 and (prev[1] != src or prev[2] != conv):
+                dup["frames"] += 1
+                dup["bytes"] += ln
+                if prev[1] != src:
+                    other = prev[1]
+                    if (e and e == other) or (not e and len(partners[src]) >= len(partners[other])):
+                        relay, orig, relay_conv = src, other, conv
+                    else:
+                        relay, orig, relay_conv = other, src, prev[2]
+                    partners[relay].add(orig)
+                    repeats[relay] += 1
+                    senders[relay]["repeated"] += 1
+                    if relay_conv:
+                        relay_unicast[relay] += 1
+                else:
+                    twice += 1
+                continue                       # same packet again: no double credit
+            recent[h] = (ts, src, conv)
+            if len(recent) > 4000:
+                recent = {k: v for k, v in recent.items() if ts - v[0] < 2.0}
+            if e and e != src:                 # only the repeated copy reached us
+                who = e
+                partners[src].add(e)
+                senders[e]["via"].add(src)
+            if conv:
+                converted += 1
         if cast == "unicast":
             cls = "unicast-mine" if my_mac and my_mac in (src, dst) else "unicast-other"
         else:
@@ -422,28 +461,6 @@ def analyze(frames, my_mac="", subnet="192.168.1.0/24", iface=""):
         if cast != "unicast":
             s["bcast_frames"] += 1
             s["bcast_bytes"] += ln
-        who = src                             # the device the frame is credited to
-        if cast != "unicast":
-            e = eui64_mac(p.get("ip_src", ""))
-            h = hash(frame[12:])
-            prev = recent.get(h)
-            if prev and ts - prev[0] < 1.0 and prev[1] != src:
-                other = prev[1]
-                if (e and e == other) or (not e and len(partners[src]) >= len(partners[other])):
-                    relay, orig = src, other
-                else:
-                    relay, orig = other, src
-                partners[relay].add(orig)
-                repeats[relay] += 1
-                senders[relay]["repeated"] += 1
-                continue                       # same packet again: no double credit
-            recent[h] = (ts, src)
-            if len(recent) > 4000:
-                recent = {k: v for k, v in recent.items() if ts - v[0] < 2.0}
-            if e and e != src:                 # only the repeated copy reached us
-                who = e
-                partners[src].add(e)
-                senders[e]["via"].add(src)
         s["senders"].add(who)
         if "vlan" in p:
             vlans.add(p["vlan"])
@@ -541,7 +558,24 @@ def analyze(frames, my_mac="", subnet="192.168.1.0/24", iface=""):
         return ip is None or bool(ip4_macs.get(ip, set()) - relays)
 
     group = totals["broadcast"]["frames"] + totals["multicast"]["frames"]
-    for mac in sorted(relays):
+    # A relay whose every copy came to us as unicast is this machine's own
+    # access point serving its Wi-Fi clients, not a repeater on the LAN.
+    aps = {m for m in relays if relay_unicast[m] == repeats[m]}
+    twice_all = twice + sum(repeats[m] for m in aps)
+    if group and twice_all >= 10 and twice_all / group >= 0.03:
+        ap_note = (f" {', '.join(sorted(aps))} also stamps its own MAC on some copies."
+                   if aps else "")
+        issue("info", "ap-double-delivery",
+              "This machine's access point delivers broadcasts twice",
+              f"{twice_all} of {group + twice_all} broadcast/multicast packets "
+              f"({100 * twice_all / (group + twice_all):.0f}%) arrived twice: once as "
+              f"multicast and once converted to unicast for this machine.{ap_note} "
+              f"Each is counted once here.", sorted(aps),
+              "Not a network fault. It's how the access point serves its own Wi-Fi "
+              "clients (multicast-to-unicast, often a 'Multicast Rate: Auto' setting), "
+              "and it costs a little airtime in that access point's cell only. For an "
+              "exact view of the LAN, listen from a machine on Ethernet.")
+    for mac in sorted(relays - aps):
         share = 100 * repeats[mac] / group if group else 0
         issue("low" if share >= 15 else "info", "repeater",
               "A Wi-Fi repeater re-sends other devices' broadcasts",
@@ -723,7 +757,9 @@ def analyze(frames, my_mac="", subnet="192.168.1.0/24", iface=""):
         "dhcp_servers": {k: _s(v) for k, v in dhcp_servers.items()},
         "ipv6_routers": {k: _s(v) for k, v in ra_routers.items()},
         "repeaters": {m: {"repeated": repeats[m], "for": sorted(partners[m])}
-                      for m in sorted(relays)},
+                      for m in sorted(relays - aps)},
+        "access_points": sorted(aps),
+        "duplicates": dup | {"twice": twice},
         "vlans": sorted(vlans),
         "issues": issues,
     }
@@ -837,6 +873,8 @@ def view(stats, names=None, ips=None, top=25):
         "frames": stats.get("frames"), "where": stats.get("via") or stats.get("iface", ""),
         "iface": stats.get("iface", ""), "subnet": stats.get("subnet", ""),
         "totals": totals, "converted": stats.get("converted_to_unicast", 0),
+        "duplicates": stats.get("duplicates") or {},
+        "access_points": [dev(m) for m in stats.get("access_points", [])],
         "group_services": group[:top], "mine": mine[:top], "senders": senders[:top],
         "repeaters": [dev(m) | r for m, r in stats.get("repeaters", {}).items()],
         "issues": issues,
@@ -870,6 +908,10 @@ def render(stats, names=None, top=12):
     if stats.get("converted_to_unicast"):
         w(f"  ({stats['converted_to_unicast']} broadcast/multicast packets arrived as unicast: "
           f"the access point converts them per client, and they're counted as group traffic)")
+    d = stats.get("duplicates") or {}
+    if d.get("frames"):
+        w(f"  ({d['frames']} duplicate copies of the same packets ({_human(d['bytes'])}) "
+          f"are left out of every count)")
 
     w("")
     w("1. Services by bandwidth")

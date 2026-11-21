@@ -210,6 +210,40 @@ class TestRepeater(unittest.TestCase):
         self.assertEqual(s["senders"][A]["via"], [RPT])
         self.assertEqual(s["senders"][A]["multicast"], 3)
 
+    def test_access_point_converted_copies_are_not_a_repeater(self):
+        """This machine's AP sends each multicast as multicast and again as unicast
+        to us, sometimes under its own MAC: count once, call it the AP."""
+        frames, t = [], 0.0
+        for src in (A, B):
+            for i in range(10):
+                f = mdns6("33:33:00:00:00:FB", src, ll6(src))[:-1] + bytes([i])
+                frames.append((t, f))                                    # multicast
+                frames.append((t + 0.01, mac(ME) + mac(RPT) + f[12:]))  # AP's copy to us
+                t += 2
+        s = run(frames)
+        self.assertEqual(s["senders"][A]["multicast"], 10)
+        self.assertEqual(s["access_points"], [RPT])
+        self.assertEqual(s["repeaters"], {})
+        self.assertIn("ap-double-delivery", kinds(s))
+        self.assertNotIn("repeater", kinds(s))
+        self.assertEqual(s["duplicates"]["frames"], 20)
+
+    def test_same_device_multicast_and_converted_copy_count_once(self):
+        frames = []
+        for i in range(20):
+            f = udp4(MDNS4, A, "192.168.1.10", "224.0.0.251", 5353, 5353, bytes([i]) * 20)
+            frames += [(i * 2.0, f), (i * 2.0 + 0.05, mac(ME) + f[6:])]   # converted copy
+        s = run(frames)
+        self.assertEqual(s["senders"][A]["multicast"], 20)
+        self.assertEqual(s["duplicates"]["twice"], 20)
+        self.assertIn("ap-double-delivery", kinds(s))
+
+    def test_a_device_repeating_itself_still_counts(self):
+        f = udp4(MDNS4, A, "192.168.1.10", "224.0.0.251", 5353, 5353)
+        s = run([(0.0, f), (0.25, f), (0.5, f)])                  # mDNS probes
+        self.assertEqual(s["senders"][A]["multicast"], 3)
+        self.assertEqual(s["duplicates"]["frames"], 0)
+
     def test_repeater_arp_for_others_is_not_a_conflict(self):
         frames, t = [], 0.0
         for src in (A, B):

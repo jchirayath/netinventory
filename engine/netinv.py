@@ -4869,6 +4869,7 @@ function render(){
   s.services.map(x=>esc(x[0])+' '+x[1]).join(', ')}${s.via.length?`<div class=sub>heard via ${esc(s.via.join(', '))}</div>`:''}</td></tr>`));
  if((t.repeaters||[]).length)h+=`<p class=ro>${t.repeaters.map(r=>`${esc(nm(r))} repeated ${r.repeated} packets for ${r.for.length} other devices`).join('; ')} (not counted above).</p>`;
  if(t.converted)h+=`<p class=ro>${t.converted} broadcast/multicast packets arrived as unicast (the access point converts them per client); they're counted as group traffic.</p>`;
+ if((t.duplicates||{}).frames)h+=`<p class=ro>${t.duplicates.frames} duplicate copies of the same packets (${kb(t.duplicates.bytes)}) are left out of every count.</p>`;
  $('body').innerHTML=h;
  if(location.hash){const el=document.getElementById(location.hash.slice(1));if(el)el.scrollIntoView()}}
 function say(m,err){const e=$('msg');e.textContent=m;e.className=err?'err':'ok';if(!err)setTimeout(()=>{if(e.textContent==m)e.textContent=''},6000)}
