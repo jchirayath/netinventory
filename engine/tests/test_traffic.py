@@ -260,5 +260,171 @@ class TestPcapAndRender(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d, "traffic.json")))
 
 
+class TestByDeviceAndView(unittest.TestCase):
+    def stats(self):
+        # A: off-subnet (medium) + legacy NetBIOS (low); B: legacy only
+        return run([arp(A, 1, "10.0.0.23", "10.0.0.1"),
+                    udp4(BC, A, "192.168.1.10", "192.168.1.255", 137, 137),
+                    udp4(BC, B, "192.168.1.11", "192.168.1.255", 137, 137)])
+
+    def test_rollup_worst_first(self):
+        devs = traffic.by_device(self.stats())
+        self.assertEqual([d["mac"] for d in devs], [A, B])
+        self.assertEqual(devs[0]["worst"], "medium")
+        self.assertEqual([i["kind"] for i in devs[0]["issues"]], ["off-subnet", "legacy-name"])
+
+    def test_render_lists_devices_to_look_at(self):
+        text = traffic.render(self.stats(), {A: "Old Printer"})
+        part = text.split("4. Devices to look at")[1]
+        self.assertIn("[MEDIUM] Old Printer", part)
+        self.assertIn("Legacy Windows name broadcasts", part)
+
+    def test_view_names_devices_and_rates(self):
+        v = traffic.view(self.stats(), {A: "Old Printer"}, {A: "192.168.1.10"})
+        self.assertEqual(v["devices"][0]["name"], "Old Printer")
+        self.assertEqual(v["devices"][0]["ip"], "192.168.1.10")
+        self.assertIn("Old Printer (" + A + ")", v["issues"][0]["detail"])
+        self.assertEqual(v["group_services"][0]["service"], "NetBIOS-NS")
+        self.assertTrue(all("kbps" in t for t in v["totals"].values()))
+
+    def test_view_of_an_old_file_does_not_raise(self):
+        traffic.view({"seconds": 10, "issues": []})
+
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import urllib.request  # noqa: E402
+from unittest import mock  # noqa: E402
+
+import netinv  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_battery  # noqa: E402  (its server harness; module import keeps its tests out)
+
+
+class TestTrafficServer(test_battery._ServerCase):
+    def start(self, via="", stats=None, **kw):
+        super().start(**kw)
+        d = self.tmp.name
+        extra = {"TRAFFIC_JSON": os.path.join(d, "traffic.json"),
+                 "TRAFFIC_LOCK": os.path.join(d, ".traffic.running"),
+                 "MASTER": os.path.join(d, "devices.csv"), "TRAFFIC_VIA": via}
+        for k, v in extra.items():
+            p = mock.patch.object(netinv, k, v)
+            p.start()
+            self.patches.append(p)
+        with open(extra["MASTER"], "w") as f:
+            f.write(";".join(netinv.FIELDS) + "\n")
+            f.write(f"Old Printer;{A};192.168.1.10;;;;online;;;;;;\n")
+        if stats is not None:
+            with open(extra["TRAFFIC_JSON"], "w") as f:
+                json.dump(stats, f)
+
+    def api(self):
+        return json.loads(self.get("/api/traffic"))
+
+    def test_page_and_empty_api(self):
+        self.start()
+        page = self.get("/traffic")
+        self.assertIn("<h1>Traffic</h1>", page)
+        self.assertNotIn("__WRITABLE__", page)
+        self.assertIn('href="traffic"', self.get("/"))
+        j = self.api()
+        self.assertIsNone(j["captured_at"])
+        self.assertFalse(j["can_run"])
+
+    def test_api_names_the_devices(self):
+        self.start(stats=run([arp(A, 1, "10.0.0.23", "10.0.0.1")]))
+        j = self.api()
+        self.assertEqual(j["devices"][0]["name"], "Old Printer")
+        self.assertEqual(j["issues"][0]["kind"], "off-subnet")
+        self.assertIn("last_run", j)
+
+    def test_run_now_gates(self):
+        self.start(allow_write=False, via="pi@host")
+        self.assertEqual(self.post("/api/traffic-run", {})[0], 403)
+
+    def test_run_now_needs_somewhere_to_capture(self):
+        self.start()
+        with mock.patch.object(netinv.os, "geteuid", return_value=501):
+            code, j = self.post("/api/traffic-run", {})
+        self.assertEqual(code, 409)
+        self.assertIn("traffic_via", j["error"])
+
+    def test_run_now_starts_a_capture(self):
+        self.start(via="pi@host")
+        done = []
+        with mock.patch.object(netinv, "run_traffic", side_effect=lambda s, **k: done.append(s)):
+            code, j = self.post("/api/traffic-run", {"seconds": 5})
+            for _ in range(50):
+                if done:
+                    break
+                __import__("time").sleep(0.05)
+        self.assertEqual(code, 202)
+        self.assertEqual(done, [30])                # clamped to 30..600 s
+
+    def test_run_now_refuses_while_running(self):
+        self.start(via="pi@host")
+        with open(netinv.TRAFFIC_LOCK, "w") as f:
+            json.dump({"started": "now", "seconds": 120, "via": "pi@host"}, f)
+        self.assertEqual(self.post("/api/traffic-run", {})[0], 409)
+        self.assertEqual(self.api()["running"]["via"], "pi@host")
+
+    def test_other_devices_need_the_passcode(self):
+        self.start(via="pi@host", passcode="hunter22", local=False)
+        self.assertEqual(self.post("/api/traffic-run", {})[0], 401)
+
+
+class TestRunTrafficLock(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.patches = [mock.patch.object(netinv, k, v) for k, v in {
+            "TRAFFIC_JSON": os.path.join(d, "traffic.json"),
+            "TRAFFIC_LOCK": os.path.join(d, ".traffic.running"),
+            "MASTER": os.path.join(d, "devices.csv")}.items()]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_fresh_lock_blocks_and_stale_lock_is_ignored(self):
+        with open(netinv.TRAFFIC_LOCK, "w") as f:
+            json.dump({"seconds": 120}, f)
+        with self.assertRaises(netinv.TrafficError):
+            netinv.run_traffic(120, via="pi@host")
+        old = __import__("time").time() - 3600
+        os.utime(netinv.TRAFFIC_LOCK, (old, old))
+        self.assertIsNone(netinv.traffic_running())
+        fake = mock.Mock(returncode=0, stdout=json.dumps(run([arp(A, 1, "10.0.0.23",
+                                                                  "10.0.0.1")])).encode())
+        with mock.patch.object(netinv.subprocess, "run", return_value=fake):
+            stats = netinv.run_traffic(60, via="pi@host", say=lambda m: None)
+        self.assertEqual(stats["via"], "pi@host")
+        self.assertFalse(os.path.exists(netinv.TRAFFIC_LOCK))      # released
+        self.assertTrue(os.path.exists(netinv.TRAFFIC_JSON))
+
+    def test_failed_capture_releases_the_lock(self):
+        fake = mock.Mock(returncode=1, stderr=b"sudo: a password is required", stdout=b"")
+        with mock.patch.object(netinv.subprocess, "run", return_value=fake):
+            with self.assertRaises(netinv.TrafficError) as e:
+                netinv.run_traffic(60, via="pi@host", say=lambda m: None)
+        self.assertIn("password is required", str(e.exception))
+        self.assertFalse(os.path.exists(netinv.TRAFFIC_LOCK))
+
+    def test_export_site_includes_the_page(self):
+        out = os.path.join(self.tmp.name, "site")
+        with mock.patch.object(netinv, "api_payload", return_value={}):
+            files = netinv.export_site(out)
+        self.assertIn("traffic/index.html", files)
+        self.assertIn("api/traffic", files)
+        page = open(os.path.join(out, "traffic/index.html")).read()
+        self.assertIn('<base href="../">', page)
+        self.assertNotIn("setInterval(load", page)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2044,6 +2044,8 @@ def cmd_watch(args):
     import monitor
     sync_every = monitor.parse_duration(SYNC_EVERY) or 900
     last_sync = 0.0
+    traffic_every = (monitor.parse_duration(TRAFFIC_EVERY) or 0) if TRAFFIC_VIA else 0
+    last_traffic = 0.0
     n = 0
     while True:
         n += 1
@@ -2086,6 +2088,9 @@ def cmd_watch(args):
         if not args.no_monitor:
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
                          lan_checked=not blind)
+        if traffic_every and not args.once and time.time() - last_traffic >= traffic_every:
+            last_traffic = time.time()
+            threading.Thread(target=traffic_refresh, daemon=True).start()
         sync_target = args.sync or SYNC_TARGET
         if sync_target and time.time() - last_sync >= sync_every:
             last_sync = time.time()
@@ -3488,57 +3493,150 @@ TRAFFIC_JSON = os.path.join(DATA_DIR, "traffic.json")      # last `traffic` run
 # `netinv traffic` captures here by default (e.g. the Pi, which hears the LAN
 # without sudo prompts); the ssh key falls back to sync_key.
 TRAFFIC_VIA = _cfg("traffic_via", "NETINV_TRAFFIC_VIA", "")
+# `watch` refreshes traffic.json this often while traffic_via is set ('off' = never),
+# listening for TRAFFIC_SECONDS each time.
+TRAFFIC_EVERY = _cfg("traffic_every", "NETINV_TRAFFIC_EVERY", "1h")
+TRAFFIC_SECONDS = int(_cfg("traffic_seconds", "NETINV_TRAFFIC_SECONDS", "120"))
+TRAFFIC_LOCK = os.path.join(DATA_DIR, ".traffic.running")  # one capture at a time
+
+
+class TrafficError(Exception):
+    pass
+
+
+def traffic_running():
+    """{'started', 'seconds', 'via'} while a capture runs in any process, else None.
+    A lock older than the capture plus two minutes is a crashed run's."""
+    try:
+        with open(TRAFFIC_LOCK) as f:
+            info = json.load(f)
+        age = time.time() - os.path.getmtime(TRAFFIC_LOCK)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict) or age > float(info.get("seconds") or 120) + 120:
+        return None
+    return info
+
+
+def traffic_can_run():
+    """Whether this copy can capture on its own: through traffic_via, or as root."""
+    return bool(TRAFFIC_VIA) or os.geteuid() == 0
+
+
+def _traffic_names(master):
+    names = {m: (r["Device"] or r["Hostname"]) for m, r in master.items()
+             if r["Device"] or r["Hostname"]}
+    ips = {m: r["IP"] for m, r in master.items() if is_lan_ip(r["IP"])}
+    return names, ips
+
+
+def run_traffic(seconds=TRAFFIC_SECONDS, via=None, iface=None, key=None, pcap=None,
+                say=print):
+    """Capture (or read a pcap), analyse, check against the inventory and save
+    traffic.json. Returns the stats; raises TrafficError with a readable reason."""
+    import traffic
+    via = TRAFFIC_VIA if via is None else via
+    if via in ("", "local", "-"):
+        via = ""
+    seconds = max(10, min(int(seconds), 1800))
+    if not pcap:
+        if traffic_running():
+            raise TrafficError("a capture is already running; try again in a few minutes")
+        try:
+            os.unlink(TRAFFIC_LOCK)              # a stale one (traffic_running said so)
+        except OSError:
+            pass
+        try:
+            fd = os.open(TRAFFIC_LOCK, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            raise TrafficError("a capture is already running; try again in a few minutes")
+        with os.fdopen(fd, "w") as f:
+            json.dump({"started": now_stamp(), "seconds": seconds, "via": via or "here"}, f)
+    try:
+        if pcap:
+            with open(pcap, "rb") as f:
+                stats = traffic.analyze(traffic.read_pcap(f), subnet=SUBNET, iface=pcap)
+        elif via:
+            key = key or SYNC_KEY
+            iface = iface or "auto"
+            say(f"  capturing {seconds}s on {via} ({iface}) …")
+            cmd = (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+                   + (["-i", os.path.expanduser(key)] if key else [])
+                   + [via, f"sudo -n python3 - --capture {iface} {seconds} --subnet {SUBNET}"])
+            with open(traffic.__file__, "rb") as src:     # sent as the remote script
+                r = subprocess.run(cmd, stdin=src, capture_output=True, timeout=seconds + 60)
+            if r.returncode != 0:
+                raise TrafficError(f"capture on {via} failed: "
+                                   f"{r.stderr.decode(errors='replace').strip()[-400:]} "
+                                   f"(it needs passwordless sudo and python3 there)")
+            stats = json.loads(r.stdout)
+            stats["via"] = via
+        else:
+            iface = iface or traffic.default_iface()
+            say(f"  capturing {seconds}s on {iface} …")
+            stats = traffic.analyze(traffic.live(iface, seconds),
+                                    traffic.iface_mac(iface), SUBNET, iface)
+    except PermissionError as e:
+        raise TrafficError(f"can't capture here without root ({str(e).splitlines()[0]}); "
+                           f"run it with sudo, or capture on a LAN machine that can: "
+                           f"--via user@host (or traffic_via in ~/.netinv/config)")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise TrafficError(str(e))
+    finally:
+        if not pcap:
+            try:
+                os.unlink(TRAFFIC_LOCK)
+            except OSError:
+                pass
+    master = load_master()
+    traffic.refine(stats, {m: r["IP"] for m, r in master.items()
+                           if r["Status"] == "online" and is_lan_ip(r["IP"])})
+    store.write_text(TRAFFIC_JSON, json.dumps(stats, indent=1))
+    return stats
+
+
+def traffic_refresh():
+    """One background capture for watch / the page's Run now; logs the outcome."""
+    try:
+        stats = run_traffic(say=lambda m: None)
+    except TrafficError as e:
+        warn(f"traffic: {e}")
+        return None
+    n = {s: sum(1 for i in stats["issues"] if i["severity"] == s) for s in ("high", "medium")}
+    log(f"traffic: {stats['frames']} packets in {stats['seconds']:.0f}s, "
+        f"{n['high']} high / {n['medium']} medium issue(s)")
+    return stats
+
+
+def api_traffic():
+    """GET /api/traffic: the last run as the Traffic page shows it."""
+    import traffic
+    try:
+        with open(TRAFFIC_JSON) as f:
+            stats = json.load(f)
+    except (OSError, ValueError):
+        stats = None
+    out = {"captured_at": None}
+    if isinstance(stats, dict):
+        out = traffic.view(stats, *_traffic_names(load_master()))
+    out.update(running=traffic_running(), can_run=traffic_can_run(),
+               every=TRAFFIC_EVERY if TRAFFIC_VIA else "")
+    return out
 
 
 def cmd_traffic(args):
     """Sample the wire: services by bandwidth, top broadcast senders, and
     misconfigurations visible in broadcast traffic (traffic.py)."""
     import traffic
-    via = args.via if args.via is not None else TRAFFIC_VIA
-    if via in ("", "local", "-"):
-        via = ""
     try:
-        if args.pcap:
-            with open(args.pcap, "rb") as f:
-                stats = traffic.analyze(traffic.read_pcap(f), subnet=SUBNET, iface=args.pcap)
-        elif via:
-            key = args.key or SYNC_KEY
-            iface = args.iface or "auto"
-            print(f"  capturing {args.seconds}s on {via} ({iface}) …", flush=True)
-            cmd = (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-                   + (["-i", os.path.expanduser(key)] if key else [])
-                   + [via, f"sudo -n python3 - --capture {iface} {int(args.seconds)} "
-                           f"--subnet {SUBNET}"])
-            with open(traffic.__file__, "rb") as src:     # sent as the remote script
-                r = subprocess.run(cmd, stdin=src, capture_output=True,
-                                   timeout=args.seconds + 60)
-            if r.returncode != 0:
-                sys.exit(f"  capture on {via} failed: "
-                         f"{r.stderr.decode(errors='replace').strip()[-400:]}\n"
-                         f"  it needs passwordless sudo and python3 there")
-            stats = json.loads(r.stdout)
-        else:
-            iface = args.iface or traffic.default_iface()
-            print(f"  capturing {args.seconds}s on {iface} …", flush=True)
-            stats = traffic.analyze(traffic.live(iface, args.seconds),
-                                    traffic.iface_mac(iface), SUBNET, iface)
-    except PermissionError as e:
-        sys.exit(f"  can't capture here without root ({str(e).splitlines()[0]}).\n"
-                 f"  run it with sudo, or capture on a LAN machine that can: "
-                 f"--via user@host (or traffic_via in ~/.netinv/config)")
-    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        stats = run_traffic(args.seconds, args.via, args.iface, args.key, args.pcap,
+                            say=lambda m: print(m, flush=True))
+    except TrafficError as e:
         sys.exit(f"  traffic: {e}")
-    if via:
-        stats["via"] = via
-    master = load_master()
-    traffic.refine(stats, {m: r["IP"] for m, r in master.items()
-                           if r["Status"] == "online" and is_lan_ip(r["IP"])})
-    store.write_text(TRAFFIC_JSON, json.dumps(stats, indent=1))
     if args.json:
         print(json.dumps(stats, indent=1))
         return
-    names = {m: (r["Device"] or r["Hostname"]) for m, r in master.items()
-             if r["Device"] or r["Hostname"]}
+    names, _ = _traffic_names(load_master())
     print(traffic.render(stats, names, top=args.top))
 
 
@@ -3613,6 +3711,7 @@ tr.dim td{color:#9aa}
  <span class=spacer></span>
  <a class=btn href="rooms" style="text-decoration:none;color:inherit">Rooms</a>
  <a class=btn href="batteries" style="text-decoration:none;color:inherit">Batteries</a>
+ <a class=btn href="traffic" style="text-decoration:none;color:inherit">Traffic</a>
  <button class=btn id=rst>Reset</button>
 </div>
 <div class=wrap><table><thead><tr id=hr></tr><tr class=f id=fr></tr></thead><tbody id=t></tbody></table></div>
@@ -3837,6 +3936,7 @@ h1{font-size:1.2rem;margin:.2rem 0}
  </form>
  <a class=btn href="./">Devices</a>
  <a class=btn href="batteries">Batteries</a>
+ <a class=btn href="traffic">Traffic</a>
 </div>
 <div id=msg class=ro style=display:none></div>
 <div class=grid id=g></div>
@@ -4331,7 +4431,7 @@ AUDIT_MAX = 1_000_000
 AUDIT_KEYS = ("device", "mac", "id", "old", "room", "name", "type", "app", "key")
 # what the agent pushes from a scan, not anyone's edit
 SCAN_FILES = {"devices.csv", "monitor_state.json", "events.csv", "app_rooms.csv",
-              "battery_history.csv"}
+              "battery_history.csv", "traffic.json"}
 _audit_lock = threading.Lock()
 
 
@@ -4461,6 +4561,7 @@ dialog#dv::backdrop{background:rgba(0,0,0,.25)}
  <button class="btn pri" id=newb>+ Log battery change</button>
  <a class=btn href="./">Devices</a>
  <a class=btn href="rooms">Rooms</a>
+ <a class=btn href="traffic">Traffic</a>
 </div>
 <div id=msg></div>
 <form id=form>
@@ -4651,8 +4752,139 @@ async function load(){B=await (await fetch('api/batteries')).json();if(form.styl
 load();setInterval(load,60000)</script>"""
 
 
+# Traffic (traffic.py): the last sample of the network. Same look as _BATTERY_PAGE.
+_TRAFFIC_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory traffic</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+:root{--head:#1F4E78;--high:#c5221f;--medium:#b06000;--low:#1a5fb4;--info:#777}
+*{box-sizing:border-box}
+body{font:13px system-ui;margin:1rem;color:#111;max-width:84rem}
+h1{font-size:1.2rem;margin:.2rem 0}h2{font-size:1rem;margin:1.3rem 0 .4rem}
+#sum{color:#555;margin:.2rem 0 .6rem}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.5rem}
+.spacer{flex:1}
+.btn{border:1px solid #ccd;border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer;color:inherit;text-decoration:none;font:13px system-ui}
+.btn.pri{background:var(--head);color:#fff;border-color:var(--head)}
+.btn:disabled{opacity:.5;cursor:default}
+.wrap{overflow-x:auto;border:1px solid #eee;border-radius:6px}
+table{border-collapse:collapse;width:100%}
+th,td{padding:4px 8px;border-bottom:1px solid #eee;text-align:left;white-space:nowrap;vertical-align:top}
+td.wrapc{white-space:normal;min-width:14rem}
+thead th{background:var(--head);color:#fff;position:sticky;top:0}
+tbody tr:hover{background:#f0f6ff}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.sub{color:#777;font-size:11.5px;margin-top:1px}
+.sev{display:inline-block;border-radius:8px;padding:1px 7px;font-size:11.5px;font-weight:600;color:#fff}
+.sev.high{background:var(--high)}.sev.medium{background:var(--medium)}
+.sev.low{background:var(--low)}.sev.info{background:var(--info)}
+.issue{border:1px solid #e3e6ea;border-left:4px solid var(--info);border-radius:6px;padding:8px 12px;margin:0 0 8px;background:#fff}
+.issue.high{border-left-color:var(--high)}.issue.medium{border-left-color:var(--medium)}.issue.low{border-left-color:var(--low)}
+.issue h3{font-size:.95rem;margin:0 0 4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.issue p{margin:4px 0;line-height:1.4}
+.issue .fix{color:#244}
+.issue:target{box-shadow:0 0 0 2px #9bd}
+.dev{display:inline-block;background:#eef2f8;border-radius:8px;padding:1px 7px;margin:2px 4px 2px 0;font-size:12px}
+.meter{display:inline-block;height:9px;background:var(--head);border-radius:4px;vertical-align:middle;opacity:.8;min-width:2px}
+.ro{color:#777;font-size:12px}
+#msg{margin:.4rem 0}#msg.err{color:var(--high)}#msg.ok{color:#137333}
+.empty{border:1px dashed #ccd;border-radius:8px;padding:14px;color:#444;background:#fafbfd}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(26rem,1fr));gap:0 18px}
+code{background:#f1f3f6;border-radius:4px;padding:0 4px}
+@media (max-width:600px){body{margin:.6rem}th,td{padding:4px 5px}.cols{grid-template-columns:1fr}}
+</style>
+<h1>Traffic</h1><div id=sum>loading…</div>
+<div class=bar>
+ <button class="btn pri" id=run style=display:none>Run now</button>
+ <span id=state class=ro></span>
+ <span class=spacer></span>
+ <a class=btn href="./">Devices</a>
+ <a class=btn href="rooms">Rooms</a>
+ <a class=btn href="batteries">Batteries</a>
+</div>
+<div id=msg></div>
+<div id=body></div>
+<p class=ro>Broadcast and multicast reach every device, so those numbers cover the whole network.
+Ordinary traffic between one device and the internet (streaming, cloud uploads) only passes
+through the gateway, so the listening machine sees just its own; the gateway doesn't report the rest.</p>
+<script>
+const WRITABLE=__WRITABLE__;
+__AUTHJS__
+const $=id=>document.getElementById(id);
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+const SEV={high:'High',medium:'Medium',low:'Low',info:'Info'};
+const pill=s=>`<span class="sev ${esc(s)}">${SEV[s]||esc(s)}</span>`;
+const kb=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':(n||0)+' B';
+const nm=d=>d.name||d.mac+(d.private?' (private MAC)':'');
+const devcell=d=>`<b>${esc(nm(d))}</b>`+(d.name?`<div class=sub>${esc(d.mac)}</div>`:'');
+const when=s=>esc(String(s||'').replace('T',' ').slice(0,16));
+let T=null,pending=0,timer=null,wasRunning=false;
+function table(head,rows){return `<div class=wrap><table><thead><tr>${head.map(h=>
+ `<th${h[1]?' class=num':''}>${esc(h[0])}</th>`).join('')}</tr></thead><tbody>${rows.join('')||
+ `<tr><td colspan=${head.length} class=ro>none</td></tr>`}</tbody></table></div>`}
+function render(){
+ const t=T||{};
+ $('run').style.display=WRITABLE&&t.can_run?'':'none';
+ const running=t.running||Date.now()<pending;
+ $('run').disabled=!!running;
+ if(running){const r=t.running||{};
+  $('state').textContent=`Listening${r.via?' on '+r.via:''}${r.seconds?' for '+r.seconds+' s':''}`+
+   `${r.started?' since '+String(r.started).slice(11,16):''}… the page updates when it's done.`}
+ else $('state').textContent=t.every?`Refreshed every ${t.every} by watch.`:'';
+ if(wasRunning&&!running){const lr=t.last_run||{};
+  if(lr.error)say('The run failed: '+lr.error,true);else say('Updated.')}
+ wasRunning=!!running;
+ if(!t.captured_at){$('sum').textContent='No sample yet.';
+  $('body').innerHTML=`<div class=empty>Nothing has been captured yet. ${t.can_run&&WRITABLE?'Press <b>Run now</b>, or run':'Run'}
+  <code>netinv traffic --via user@pi</code> on the scanning machine. Set <code>traffic_via</code> in
+  <code>~/.netinv/config</code> to have <code>watch</code> take a sample every hour.</div>`;return}
+ const tt=t.totals||{},g=(tt.broadcast||{}).kbps+(tt.multicast||{}).kbps;
+ $('sum').innerHTML=`Listened ${Math.round(t.seconds)} s on ${esc(t.where)} at ${when(t.captured_at)}
+  · ${(t.frames||0).toLocaleString()} packets · broadcast + multicast ${g.toFixed(1)} kbit/s`;
+ const bad=(t.devices||[]).filter(d=>d.worst!='info'),info=(t.devices||[]).filter(d=>d.worst=='info');
+ let h='';
+ h+=`<h2>Devices to look at (${bad.length})</h2>`;
+ h+=bad.length?table([['Device'],['IP'],['Worst'],['Problems'],['Broadcasts/min',1]],bad.map(d=>
+  `<tr><td>${devcell(d)}</td><td>${esc(d.ip)}</td><td>${pill(d.worst)}</td><td class=wrapc>${
+  d.issues.map(i=>`<a href="#i-${esc(i.kind)}">${esc(i.title)}</a>`).join('<br>')}</td><td class=num>${d.per_min}</td></tr>`))
+  :'<div class=empty>No device is misbehaving in this sample.</div>';
+ if(info.length)h+=`<p class=ro>Also noted (no action needed): ${info.map(d=>esc(nm(d))).join(', ')}.</p>`;
+ h+=`<h2>Issues (${(t.issues||[]).length})</h2>`;
+ const seen={};
+ h+=(t.issues||[]).map(i=>{const id=seen[i.kind]?'':` id="i-${esc(i.kind)}"`;seen[i.kind]=1;
+  return `<div class="issue ${esc(i.severity)}"${id}><h3>${pill(i.severity)} ${esc(i.title)}</h3>
+  ${i.devices.length?`<div>${i.devices.map(d=>`<span class=dev title="${esc(d.mac)}">${esc(nm(d))}</span>`).join('')}</div>`:''}
+  <p>${esc(i.detail)}</p>${i.fix?`<p class=fix><b>Fix:</b> ${esc(i.fix)}</p>`:''}</div>`}).join('')
+  ||'<div class=empty>None found in this sample.</div>';
+ const gs=t.group_services||[],mx=Math.max(...gs.map(r=>r.kbps),.001);
+ h+=`<div class=cols><div><h2>Broadcast &amp; multicast by service</h2>`+table(
+  [['Service'],['kbit/s',1],[''],['Data',1],['Packets',1],['Devices',1]],gs.map(r=>
+  `<tr><td>${esc(r.service)}</td><td class=num>${r.kbps.toFixed(1)}</td><td><span class=meter style="width:${
+  Math.round(80*r.kbps/mx)}px"></span></td><td class=num>${kb(r.bytes)}</td><td class=num>${r.packets}</td><td class=num>${r.devices}</td></tr>`));
+ h+=`</div><div><h2>This machine's own traffic${t.iface?' ('+esc(t.iface)+')':''}</h2>`+table(
+  [['Service'],['kbit/s',1],['Data',1],['Packets',1],['Peers',1]],(t.mine||[]).map(r=>
+  `<tr><td>${esc(r.service)}</td><td class=num>${r.kbps.toFixed(1)}</td><td class=num>${kb(r.bytes)}</td><td class=num>${r.packets}</td><td class=num>${r.peers}</td></tr>`));
+ h+=`</div></div><h2>Top broadcasters</h2>`+table(
+  [['Device'],['IP'],['Per min',1],['Broadcast',1],['Multicast',1],['Main services']],(t.senders||[]).map(s=>
+  `<tr><td>${devcell(s)}</td><td>${esc(s.ip)}</td><td class=num>${s.per_min}</td><td class=num>${s.broadcast}</td><td class=num>${s.multicast}</td><td class=wrapc>${
+  s.services.map(x=>esc(x[0])+' '+x[1]).join(', ')}${s.via.length?`<div class=sub>heard via ${esc(s.via.join(', '))}</div>`:''}</td></tr>`));
+ if((t.repeaters||[]).length)h+=`<p class=ro>${t.repeaters.map(r=>`${esc(nm(r))} repeated ${r.repeated} packets for ${r.for.length} other devices`).join('; ')} (not counted above).</p>`;
+ if(t.converted)h+=`<p class=ro>${t.converted} broadcast/multicast packets arrived as unicast (the access point converts them per client); they're counted as group traffic.</p>`;
+ $('body').innerHTML=h;
+ if(location.hash){const el=document.getElementById(location.hash.slice(1));if(el)el.scrollIntoView()}}
+function say(m,err){const e=$('msg');e.textContent=m;e.className=err?'err':'ok';if(!err)setTimeout(()=>{if(e.textContent==m)e.textContent=''},6000)}
+function schedule(){clearTimeout(timer);if((T&&T.running)||Date.now()<pending)timer=setTimeout(load,4000)}
+async function load(){try{T=await (await fetch('api/traffic')).json()}catch(e){return}render();schedule()}
+$('run').addEventListener('click',async()=>{
+ $('run').disabled=true;
+ try{const r=await apiPost('/api/traffic-run',{});const j=await r.json().catch(()=>({}));
+  if(!r.ok){say('Not started: '+(j.error||r.status),true);$('run').disabled=false;return}
+  pending=Date.now()+15000;say(`Listening for ${j.seconds} s…`);render();schedule()}
+ catch(e){say('Not started: '+e.message,true);$('run').disabled=false}});
+load();setInterval(load,60000)</script>"""
+
+
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
-             "/api/monitors", "/api/batteries", "/api/board")
+             "/api/monitors", "/api/batteries", "/api/board", "/api/traffic")
 
 
 def api_payload(path):
@@ -4671,6 +4903,8 @@ def api_payload(path):
         return api_monitors()
     if path == "/api/batteries":
         return api_batteries()
+    if path == "/api/traffic":
+        return api_traffic()
     if path == "/api/board":
         import home
         return home.board(list(master.values()), home.load_rooms(ROOMS_CSV),
@@ -4695,7 +4929,7 @@ def export_site(out):
     import json as _json
     note = f"Read-only snapshot taken {now_stamp()}; changes are made at home."
     pages = {"index.html": _DASHBOARD, "rooms/index.html": _ROOMS_PAGE,
-             "batteries/index.html": _BATTERY_PAGE}
+             "batteries/index.html": _BATTERY_PAGE, "traffic/index.html": _TRAFFIC_PAGE}
     files = {}
     banner = (f'<div style="background:#fff4d6;color:#5c4400;padding:6px 12px;'
               f'font:13px system-ui">{note}</div>')
@@ -4757,9 +4991,12 @@ def make_server(args):
                       "/api/app-add", "/api/app-edit", "/api/app-delete", "/api/room-edit")
     BATTERY_PATHS = {"/api/battery-log": "add", "/api/battery-edit": "edit",
                      "/api/battery-delete": "delete", "/api/battery-device": "device"}
+    # /api/traffic-run edits nothing, but it runs a capture over ssh with sudo
+    # on another machine, so it takes the same gates as an edit.
     WRITE_PATHS = ("/api/name", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
-                   "/api/room-rename", *CATEGORY_PATHS, *BATTERY_PATHS)
+                   "/api/room-rename", "/api/traffic-run", *CATEGORY_PATHS, *BATTERY_PATHS)
+    traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
     verify_slots = threading.BoundedSemaphore(2)   # concurrent passcode (scrypt) checks
     import hmac
@@ -4835,7 +5072,8 @@ def make_server(args):
                     self._agent_stream()
                 return
             page = {"/": _DASHBOARD, "/index.html": _DASHBOARD,
-                    "/rooms": _ROOMS_PAGE, "/batteries": _BATTERY_PAGE}.get(path)
+                    "/rooms": _ROOMS_PAGE, "/batteries": _BATTERY_PAGE,
+                    "/traffic": _TRAFFIC_PAGE}.get(path)
             if page:
                 # inject whether writes are enabled so the UI shows edit controls
                 html = (page.replace("__WRITABLE__", "true" if allow_write else "false")
@@ -4851,6 +5089,8 @@ def make_server(args):
             if data is None:
                 self.send_error(404)
                 return
+            if path == "/api/traffic":
+                data = dict(data, last_run=traffic_last)
             if path == "/api/summary" and agent_seen[0]:
                 # A server copy has no data of its own: say how fresh it is.
                 # (The Pi holds the token too, but no agent syncs into it.)
@@ -4989,6 +5229,9 @@ def make_server(args):
             except (ValueError, TypeError):
                 _send(self, 400, b'{"error":"bad JSON"}', "application/json")
                 return
+            if path == "/api/traffic-run":
+                self._traffic_run(req)
+                return                   # nothing changed: no agent wake-up
             with write_lock:   # one read-modify-write of the CSVs at a time
                 if path in BATTERY_PATHS:
                     self._battery(BATTERY_PATHS[path], req)
@@ -5003,6 +5246,36 @@ def make_server(args):
                 else:
                     self._room(path, req)
             bump()   # tell a connected agent to sync now
+
+        def _traffic_run(self, req):
+            """Start a capture in the background; the page polls /api/traffic."""
+            if not traffic_can_run():
+                _send(self, 409, b'{"error":"this copy can\'t capture: set traffic_via '
+                                 b'in its config"}', "application/json")
+                return
+            if traffic_running():
+                _send(self, 409, b'{"error":"a capture is already running"}',
+                      "application/json")
+                return
+            try:
+                secs = max(30, min(int(req.get("seconds") or TRAFFIC_SECONDS), 600))
+            except (TypeError, ValueError):
+                secs = TRAFFIC_SECONDS
+
+            def work():
+                try:
+                    run_traffic(secs, say=lambda m: None)
+                    traffic_last.update(error=None, at=now_stamp())
+                except TrafficError as e:
+                    traffic_last.update(error=str(e)[:400], at=now_stamp())
+                    warn(f"traffic: {e}")
+                except Exception as e:  # noqa: BLE001  (a thread must say why it died)
+                    traffic_last.update(error=f"{type(e).__name__}: {e}"[:400], at=now_stamp())
+                    warn(f"traffic: {type(e).__name__}: {e}")
+
+            threading.Thread(target=work, daemon=True).start()
+            _send(self, 202, _json.dumps({"ok": True, "seconds": secs}).encode(),
+                  "application/json")
 
         def _bearer(self):
             auth = self.headers.get("Authorization", "")

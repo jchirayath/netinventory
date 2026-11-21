@@ -768,6 +768,82 @@ def refine(stats, lan_ips):
     return stats
 
 
+def by_device(stats):
+    """Devices behaving badly, worst first: [{mac, worst, issues: [{severity,
+    kind, title}], per_min}]. Built from the issues, so a device named in two
+    of them appears once with both."""
+    dur = stats.get("seconds") or 1
+    out = {}
+    for i in stats.get("issues", []):
+        for mac in i.get("macs", []):
+            d = out.setdefault(mac, {"mac": mac, "worst": "info", "issues": [], "per_min": 0})
+            d["issues"].append({"severity": i["severity"], "kind": i["kind"],
+                                "title": i["title"]})
+            if SEV_RANK[i["severity"]] < SEV_RANK[d["worst"]]:
+                d["worst"] = i["severity"]
+    for mac, d in out.items():
+        s = stats.get("senders", {}).get(mac, {})
+        d["per_min"] = round((s.get("broadcast", 0) + s.get("multicast", 0)) * 60 / dur, 1)
+        d["issues"].sort(key=lambda x: SEV_RANK[x["severity"]])
+    return sorted(out.values(), key=lambda d: (SEV_RANK[d["worst"]], -len(d["issues"]),
+                                               -d["per_min"]))
+
+
+def _named(text, names):
+    for mac, nm in names.items():
+        if mac in text:
+            text = text.replace(mac, f"{nm} ({mac})")
+    return text
+
+
+def view(stats, names=None, ips=None, top=25):
+    """What the dashboard's Traffic page shows: the stats with rates worked
+    out, devices named, and the per-device list. names/ips: {MAC: value}."""
+    names, ips = names or {}, ips or {}
+    dur = stats.get("seconds") or 1
+
+    def dev(mac):
+        return {"mac": mac, "name": names.get(mac, ""), "ip": ips.get(mac, ""),
+                "private": is_private_mac(mac)}
+
+    def kbps(b):
+        return round(b * 8 / dur / 1000, 2)
+
+    group = sorted(({"service": k, "kbps": kbps(v.get("bcast_bytes", 0)),
+                     "bytes": v.get("bcast_bytes", 0), "packets": v["bcast_frames"],
+                     "devices": v["senders"]}
+                    for k, v in stats.get("services", {}).items() if v.get("bcast_frames")),
+                   key=lambda r: -r["bytes"])
+    mine = sorted(({"service": k, "kbps": kbps(v["bytes"]), "bytes": v["bytes"],
+                    "packets": v["frames"], "peers": v["peers"]}
+                   for k, v in stats.get("mine", {}).items()), key=lambda r: -r["bytes"])
+    senders = []
+    for mac, v in stats.get("senders", {}).items():
+        g = v.get("broadcast", 0) + v.get("multicast", 0)
+        if not g:
+            continue
+        senders.append(dev(mac) | {
+            "per_min": round(g * 60 / dur, 1), "broadcast": v.get("broadcast", 0),
+            "multicast": v.get("multicast", 0),
+            "services": sorted(v.get("services", {}).items(), key=lambda x: -x[1])[:4],
+            "via": [names.get(m, m) for m in v.get("via", [])]})
+    senders.sort(key=lambda r: -r["per_min"])
+    issues = [{k: i[k] for k in ("severity", "kind", "title", "fix")}
+              | {"detail": _named(i["detail"], names), "devices": [dev(m) for m in i["macs"]]}
+              for i in stats.get("issues", [])]
+    totals = {k: v | {"kbps": kbps(v["bytes"])} for k, v in stats.get("totals", {}).items()}
+    return {
+        "captured_at": stats.get("captured_at"), "seconds": stats.get("seconds"),
+        "frames": stats.get("frames"), "where": stats.get("via") or stats.get("iface", ""),
+        "iface": stats.get("iface", ""), "subnet": stats.get("subnet", ""),
+        "totals": totals, "converted": stats.get("converted_to_unicast", 0),
+        "group_services": group[:top], "mine": mine[:top], "senders": senders[:top],
+        "repeaters": [dev(m) | r for m, r in stats.get("repeaters", {}).items()],
+        "issues": issues,
+        "devices": [dev(d["mac"]) | d for d in by_device(stats)],
+    }
+
+
 def render(stats, names=None, top=12):
     """Plain-text report. names: {MAC: 'Friendly name'}."""
     names = names or {}
@@ -844,6 +920,16 @@ def render(stats, names=None, top=12):
         w(f"      {detail}")
         if i["fix"]:
             w(f"      Fix: {i['fix']}")
+
+    bad = [d for d in by_device(stats) if d["worst"] != "info"]
+    w("")
+    w("4. Devices to look at")
+    if not bad:
+        w("  None in this sample.")
+    for d in bad:
+        w(f"  [{d['worst'].upper():6}] {who(d['mac'])}")
+        for i in d["issues"]:
+            w(f"      - {i['title']}")
     return "\n".join(out)
 
 

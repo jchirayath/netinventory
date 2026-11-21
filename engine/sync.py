@@ -12,7 +12,7 @@ Each file has a rule:
   devices.csv          the same, but only the fields you curate (Device,
                        Notes); scan results (IP, Status...) stay each copy's
                        own, and a sync never deletes a scanned device
-  monitor_state.json, events.csv
+  monitor_state.json, events.csv, traffic.json
                        each copy's own
 
 Scanner mode (`sync --scanner`, or sync_scanner = yes): this copy scans and
@@ -50,6 +50,7 @@ FILES = {
     "monitor_state.json":  ("push", (), None, False),
     "events.csv":          ("push", (), None, False),
     "app_rooms.csv":       ("push", (), None, False),
+    "traffic.json":        ("push", (), None, False),
 }
 
 

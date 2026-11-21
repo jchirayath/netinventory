@@ -24,5 +24,9 @@ monitor_cloud_every = 1h
 # Where `netinv traffic` listens by default: a LAN machine with passwordless sudo
 # and python3 (the ssh key falls back to sync_key); 'local' or unset = here
 # traffic_via = pi@192.168.1.50
+# With traffic_via set, watch refreshes the Traffic page this often ('off' = never),
+# listening this many seconds each time
+# traffic_every = 1h
+# traffic_seconds = 120
 # Extra names `serve --lan` answers to, besides its LAN IP and hostname
 # serve_hosts = mac-studio.lan

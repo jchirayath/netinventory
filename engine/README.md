@@ -158,6 +158,20 @@ sudo ./netinv.py traffic                        # capture here (macOS needs root
 Set `traffic_via = user@host` in `~/.netinv/config` to make `--via` the default. The
 script is piped over ssh, so nothing is installed on the other machine. The ssh key
 falls back to `sync_key`. The last run is saved to `traffic.json`.
+The CLI report ends with **Devices to look at**: each device named in an issue, worst
+first, with all of its problems together.
+
+**In the dashboard:** the **Traffic** page (`/traffic`, linked from every page) shows
+the last run. It lists the devices to look at, each issue with its fix, broadcast
+traffic by service, this machine's own traffic and the top broadcasters.
+
+- **Run now** starts a fresh capture. It needs `--allow-write` and `traffic_via`, plus
+  the passcode from other devices, because it runs sudo on the capture machine.
+- With `traffic_via` set, `watch` refreshes the sample every `traffic_every`
+  (default `1h`; `off` stops it) for `traffic_seconds` (default 120). It runs in the
+  background, so polls aren't delayed.
+- Sync pushes `traffic.json` from the scanner to the Pi, so the Pi's dashboard and the
+  read-only web copy show it too.
 
 **What one machine can see.** On a switched or Wi-Fi network, any machine hears every
 broadcast and multicast packet, so questions 2 and 3 are answered for the whole LAN. It
