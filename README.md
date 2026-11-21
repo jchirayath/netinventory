@@ -168,7 +168,11 @@ notes are in [engine/README.md](engine/README.md#smart-home-cloud-connectors).
 </tr>
 <tr>
 <td><img src="assets/screenshots/web-battery-history.png" alt="Battery history dialog"><br><sub><b>Battery history.</b> The level chart, every reading and every change; the jump is a detected replacement.</sub></td>
+<td><img src="assets/screenshots/web-device-history.png" alt="Device history dialog"><br><sub><b>Device history.</b> Click any device: when it was online over 30 days, how long each visit lasted, and every event. A sleepy camera wakes for a few minutes at a time.</sub></td>
+</tr>
+<tr>
 <td><img src="assets/screenshots/app-devices.png" alt="Companion app"><br><sub><b>Companion app.</b> The same data on macOS and iOS, with a Batteries tab.</sub></td>
+<td></td>
 </tr>
 </table>
 

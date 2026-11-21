@@ -4,6 +4,7 @@ network data. AA-prefixed MACs are locally-administered; 00/08-prefixed are
 treated as global-OUI for the addressing-bit tests."""
 import io
 import json
+import re
 import os
 import sys
 import unittest
@@ -225,6 +226,72 @@ class TestEventsRetention(unittest.TestCase):
         macs = [r[2] for r in rows[1:]]
         self.assertIn("AA:BB:CC:00:00:02", macs)     # recent kept
         self.assertNotIn("AA:BB:CC:00:00:01", macs)  # old pruned
+
+
+class TestHistory(unittest.TestCase):
+    MAC = "AA:BB:CC:00:00:40"
+    NOW = __import__("datetime").datetime(2026, 11, 21, 14, 0, 0)
+
+    def hist(self, lines, status="offline", **kw):
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".csv")
+        with os.fdopen(fd, "w") as f:
+            f.write("Timestamp;Event;MAC;IP;Vendor;Hostname;Band;Device;Source\n")
+            for ts, ev, mac in lines:
+                f.write(f"{ts};{ev};{mac};10.0.0.20;;;;;scan\n")
+        master = {self.MAC: {"Status": status, "Device": "Pool sensor", "IP": "10.0.0.20",
+                             "FirstSeen": "2026-06-29T20:26:26", "LastSeen": "2026-11-21"}}
+        try:
+            with mock.patch.object(netinv, "EVENTS_LOG", path):
+                return netinv.api_history(self.MAC, now=self.NOW, master=master, **kw)
+        finally:
+            os.unlink(path)
+
+    def test_short_visits_become_spans(self):
+        h = self.hist([("2026-10-01T10:00:00", "leave", self.MAC),     # before the window
+                       ("2026-11-12T11:41:39", "back", self.MAC),
+                       ("2026-11-12T11:43:45", "leave", self.MAC),
+                       ("2026-11-21T13:42:00", "back", "AA:BB:CC:00:00:41"),   # another device
+                       ("2026-11-21T13:42:03", "back", self.MAC),
+                       ("2026-11-21T13:45:00", "leave", self.MAC)])
+        self.assertEqual(h["spans"], [["2026-11-12T11:41:39", "2026-11-12T11:43:45"],
+                                      ["2026-11-21T13:42:03", "2026-11-21T13:45:00"]])
+        self.assertEqual(h["stats"]["visits"], 2)
+        self.assertEqual(h["stats"]["median_visit_s"], 177.0)
+        self.assertEqual([e["Timestamp"] for e in h["events"]][:2],
+                         ["2026-11-21T13:45:00", "2026-11-21T13:42:03"])
+        self.assertEqual(h["device"], "Pool sensor")
+
+    def test_online_through_the_window_and_still_on(self):
+        h = self.hist([("2026-09-01T08:00:00", "join", self.MAC)], status="online")
+        self.assertEqual(h["spans"], [["2026-10-22T14:00:00", None]])
+        self.assertEqual(h["stats"]["online_pct"], 100.0)
+        self.assertEqual(h["stats"]["visits"], 0)
+
+    def test_first_move_in_window_tells_the_state_before(self):
+        h = self.hist([("2026-11-20T09:00:00", "leave", self.MAC)])
+        self.assertEqual(h["spans"], [["2026-10-22T14:00:00", "2026-11-20T09:00:00"]])
+
+    def test_no_events_uses_current_status(self):
+        self.assertEqual(self.hist([], status="offline")["spans"], [])
+        self.assertEqual(self.hist([], status="online")["spans"], [["2026-10-22T14:00:00", None]])
+
+    def test_bad_mac(self):
+        self.assertIsNone(netinv.api_history("nope", master={}))
+
+    def test_pages_carry_the_theme_and_header(self):
+        for page, active in ((netinv._DASHBOARD, "devices"), (netinv._ROOMS_PAGE, "rooms"),
+                             (netinv._BATTERY_PAGE, "batteries"), (netinv._TRAFFIC_PAGE, "traffic")):
+            html = netinv.render_page(page, active)
+            self.assertNotIn("__THEME__", html)
+            self.assertIn("--accent:#2dd4bf", html)
+            icon = re.search(r'rel=icon href="(data:image/svg\+xml,[^"]*)">', html)
+            self.assertTrue(icon)
+            self.assertNotIn("<", icon.group(1))       # nothing spills out of the href
+            self.assertEqual(html.count('id="niG"'), 1)
+            self.assertIn("<header class=top>", html)
+            self.assertEqual(html.count("aria-current=page"), 1)
+            self.assertNotIn('class=btn href="rooms"', html)
 
 
 class TestAlerts(unittest.TestCase):

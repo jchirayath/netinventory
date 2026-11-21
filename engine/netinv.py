@@ -1527,6 +1527,78 @@ def device_history(query):
     return out
 
 
+# Which logged events put a device on the network and which take it off.
+_UP_EVENTS = ("join", "back", "online")
+_DOWN_EVENTS = ("leave", "offline")
+
+
+def api_history(mac, days=30, now=None, master=None):
+    """GET /api/history?mac=: one device's comings and goings.
+    spans: [start, end] online periods overlapping the last `days` days (end
+    None = still online); events: newest first; stats: share of the window
+    online, visits begun in it, and the median visit. Times are local ISO
+    stamps, as events.csv writes them."""
+    mac = norm_mac(mac or "")
+    if mac.count(":") != 5:
+        return None
+    now = now or dt.datetime.now().replace(microsecond=0)
+    start = now - dt.timedelta(days=days)
+    master = load_master() if master is None else master
+    row = master.get(mac) or {}
+    events = []
+    if os.path.exists(EVENTS_LOG):
+        with open(EVENTS_LOG, newline="") as f:
+            for r in csv.DictReader(f, delimiter=";"):
+                if norm_mac(r.get("MAC") or "") == mac:
+                    events.append(r)
+    events.sort(key=lambda r: r.get("Timestamp") or "")
+
+    def when(r):
+        try:
+            return dt.datetime.fromisoformat(r["Timestamp"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    moves = [(when(r), r["Event"]) for r in events
+             if r.get("Event") in _UP_EVENTS + _DOWN_EVENTS and when(r)]
+    before = [e for t, e in moves if t < start]
+    inside = [(t, e) for t, e in moves if t >= start]
+    if before:
+        up = before[-1] in _UP_EVENTS
+    elif inside:
+        up = inside[0][1] in _DOWN_EVENTS          # its first move tells what it was
+    else:
+        up = row.get("Status") == "online"
+    spans, opened = [], (start if up else None)
+    for t, e in inside:
+        if e in _UP_EVENTS and opened is None:
+            opened = t
+        elif e in _DOWN_EVENTS and opened is not None:
+            spans.append([opened, t])
+            opened = None
+    if opened is not None:
+        spans.append([opened, None])
+
+    online = sum(((b or now) - a).total_seconds() for a, b in spans)
+    visits = [((b or now) - a).total_seconds() for a, b in spans if a > start]
+    visits.sort()
+    median = visits[len(visits) // 2] if visits else None
+    iso = lambda t: t.isoformat(timespec="seconds") if t else None   # noqa: E731
+    return {
+        "mac": mac,
+        "device": row.get("Device") or row.get("Hostname") or "",
+        "status": row.get("Status", ""), "ip": row.get("IP", ""),
+        "vendor": row.get("Vendor", ""), "first_seen": row.get("FirstSeen", ""),
+        "last_seen": row.get("LastSeen", ""),
+        "now": iso(now), "start": iso(start), "days": days,
+        "spans": [[iso(a), iso(b)] for a, b in spans],
+        "stats": {"online_pct": round(100 * online / (now - start).total_seconds(), 1),
+                  "visits": len(visits), "median_visit_s": median},
+        "events": [{k: r.get(k, "") for k in ("Timestamp", "Event", "IP", "Source")}
+                   for r in reversed(events[-300:])],
+    }
+
+
 # (keyword, category) ordered most- to least-specific; first hit wins.
 _CATEGORY_RULES = [
     ("camera|cam |blink|wyze|hualai|raysharp|dvr|nvr|doorbell", "Camera / Security"),
@@ -3751,43 +3823,179 @@ def cmd_cloud(args):
     print(f"\n  {len(master)} MACs in {MASTER}  ·  {unnamed} still unnamed")
 
 
+# --------------------------------------------------------------------------- #
+# page theme: the logo's ink and teal (assets/brand), the same tokens as the
+# iOS app's app/lib/theme.dart. Each page's own CSS uses these variables; this
+# block comes last in its <style>, so the shared rules win.
+# --------------------------------------------------------------------------- #
+_LOGO_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="{s}" height="{s}" '
+    'aria-hidden="true"><defs><linearGradient id="niG" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#2dd4bf"/>'
+    '</linearGradient></defs><rect width="96" height="96" rx="22" fill="#0c111a"/>'
+    '<rect x=".75" y=".75" width="94.5" height="94.5" rx="21.25" fill="none" stroke="#1e2a3c"/>'
+    '<g fill="none" stroke="url(#niG)" stroke-linecap="round" opacity=".3" stroke-width="2">'
+    '<path d="M31 62a24 24 0 0 1 34 0"/><path d="M24 69a34 34 0 0 1 48 0"/></g>'
+    '<g stroke="url(#niG)" stroke-width="1.8" opacity=".55"><path d="M48 48L26 30M48 48l22-18M48 48v-22"/></g>'
+    '<g fill="none" stroke="url(#niG)" stroke-width="2.2" stroke-linejoin="round">'
+    '<rect x="17" y="20" width="18" height="13" rx="2.5"/><rect x="61" y="20" width="18" height="13" rx="2.5"/>'
+    '<rect x="42" y="12" width="12" height="17" rx="3"/></g>'
+    '<circle cx="48" cy="48" r="9.5" fill="#0c111a" stroke="url(#niG)" stroke-width="2.6"/>'
+    '<circle cx="48" cy="48" r="3.4" fill="url(#niG)"/>'
+    '<path d="M33 79h30" stroke="#3fe0cb" stroke-width="2.6" stroke-linecap="round"/>'
+    '<path d="M40 86h16" stroke="#3fe0cb" stroke-width="2.2" stroke-linecap="round" opacity=".45"/></svg>')
+
+def _logo(size):
+    """The logo at `size` px. Under ~48 px its 2-unit strokes fall below a
+    pixel and the devices vanish, so small copies draw them heavier."""
+    svg = _LOGO_SVG.format(s=size)
+    if size < 48:
+        svg = re.sub(r'stroke-width="([\d.]+)"',
+                     lambda m: f'stroke-width="{float(m.group(1)) * 1.9:g}"', svg)
+    return svg
+
+
+_THEME_CSS = """
+:root{--bg:#0b1220;--surface:#111a2b;--surface-2:#16223a;--line:#223148;--hover:#172a40;
+ --text:#e2e8f0;--muted:#94a3b8;--faint:#64748b;--accent:#2dd4bf;--accent-soft:#5eead4;
+ --accent-ink:#04211d;--good:#34d399;--fair:#fbbf24;--weak:#f87171;--head:var(--surface-2);
+ --warn-bg:rgba(251,191,36,.10);--warn-line:rgba(251,191,36,.35);color-scheme:dark}
+html{background:var(--bg)}
+body{background:var(--bg);color:var(--text);margin:0 auto;padding:0 16px 2rem;
+ font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+header.top{display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap;padding:10px 0;
+ margin-bottom:.8rem;border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;color:var(--text);text-decoration:none;
+ font-weight:600;font-size:15px;letter-spacing:.01em}
+.brand svg{display:block;border-radius:7px}
+.brand b{color:var(--accent);font-weight:600}
+nav.tabs{display:flex;gap:2px;flex-wrap:wrap}
+nav.tabs a{color:var(--muted);text-decoration:none;padding:6px 11px;border-radius:7px}
+nav.tabs a:hover{color:var(--text);background:var(--surface)}
+nav.tabs a.on{color:var(--accent);background:rgba(45,212,191,.12)}
+h1{font-size:1.15rem;font-weight:600;color:var(--text)}
+h2,h3{color:var(--text)}
+a{color:var(--accent-soft)}
+#sum{color:var(--muted)}#sum b{color:var(--text)}
+input,select,textarea{background:var(--surface);color:var(--text);border:1px solid var(--line)}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+input:focus,select:focus,textarea:focus{outline:2px solid rgba(45,212,191,.4);outline-offset:0;border-color:var(--accent)}
+.btn{background:var(--surface);color:var(--text);border-color:var(--line)}
+.btn:hover{border-color:var(--accent)}
+.btn.pri,.chip.on,.seg .btn.on,#ed .pri{background:var(--accent);color:var(--accent-ink);
+ border-color:var(--accent);font-weight:600}
+.chip{background:var(--surface);border-color:var(--line);color:var(--muted)}
+.chip:hover{color:var(--text)}
+.wrap{border-color:var(--line);background:var(--surface)}
+thead th{background:var(--surface-2);color:var(--muted);font-weight:600;border-bottom:1px solid var(--line)}
+th,td{border-bottom-color:var(--line)}
+tr.f th{background:var(--surface)}
+tr.grp td,tr.grp{background:var(--surface-2)!important;color:var(--text)}
+.pill{background:var(--surface-2);color:var(--muted)}
+.meter{background:var(--accent)}
+.sev{color:var(--bg)}
+.room{background:var(--surface);border-color:var(--line)}
+.room h2{background:var(--surface-2);color:var(--text);border-bottom:1px solid var(--line)}
+.room.unassigned h2{background:#2e2610;color:var(--fair)}
+.room.over{background:var(--hover);outline-color:var(--accent)}
+.dev{background:var(--bg)}
+dialog{background:var(--surface);color:var(--text);border:1px solid var(--line)}
+dialog::backdrop{background:rgba(2,6,14,.6)}
+#menu,#ed form{background:var(--surface);border-color:var(--line);color:var(--text)}
+#ed{background:rgba(2,6,14,.6)}
+code{background:var(--surface-2);color:var(--accent-soft)}
+::selection{background:rgba(45,212,191,.3)}
+"""
+
+_PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"),
+              ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"))
+
+
+def render_page(page, active, writable=False):
+    """A page template -> its HTML: the theme and the logo header in, the
+    writable flag and passcode helpers filled."""
+    from urllib.parse import quote
+    icon = ('<link rel=icon href="data:image/svg+xml,'
+            + quote(_logo(32), safe=" =:/") + '">')
+    tabs = "".join(f'<a href="{href}"' + (' class=on aria-current=page' if key == active else '')
+                   + f'>{label}</a>' for key, href, label in _PAGE_TABS)
+    header = (f'<header class=top><a class=brand href="./">{_logo(30)}'
+              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav></header>')
+    return (page.replace("__THEME__", _THEME_CSS)
+            .replace("<title>", icon + "<title>", 1)
+            .replace("</style>", "</style>" + header, 1)
+            .replace("__WRITABLE__", "true" if writable else "false")
+            .replace("__AUTHJS__", _AUTH_JS))
+
+
 _DASHBOARD = """<!doctype html><meta charset=utf-8><title>netinventory</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <style>
-:root{--head:#1F4E78}
+:root{--head:var(--surface-2)}
 *{box-sizing:border-box}
-body{font:13px system-ui;margin:1rem;color:#111}
+body{font:13px system-ui;margin:1rem;color:var(--text)}
 h1{font-size:1.2rem;margin:.2rem 0}
-#sum{color:#555;margin:.2rem 0 .6rem}
+#sum{color:var(--muted);margin:.2rem 0 .6rem}
 .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.5rem}
-.bar input,.bar select{padding:5px 8px;font:13px system-ui;border:1px solid #cdd;border-radius:6px}
+.bar input,.bar select{padding:5px 8px;font:13px system-ui;border:1px solid var(--line);border-radius:6px}
 #q{width:18rem;flex:0 1 18rem}
-.chip{border:1px solid #ccd;border-radius:14px;padding:3px 10px;cursor:pointer;background:#fff;user-select:none}
-.chip.on{background:var(--head);color:#fff;border-color:var(--head)}
+.chip{border:1px solid var(--line);border-radius:14px;padding:3px 10px;cursor:pointer;background:var(--surface);user-select:none}
+.chip.on{background:var(--head);color:var(--text);border-color:var(--head)}
 .spacer{flex:1}
-.btn{border:1px solid #ccd;border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer}
-.wrap{overflow-x:auto;border:1px solid #eee;border-radius:6px}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--surface);cursor:pointer}
+.wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px}
 table{border-collapse:collapse;width:100%}
-th,td{padding:4px 8px;border-bottom:1px solid #eee;text-align:left;white-space:nowrap}
-thead th{background:var(--head);color:#fff;position:sticky;top:0;cursor:pointer;z-index:2;user-select:none}
+th,td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+thead th{background:var(--head);color:var(--text);position:sticky;top:0;cursor:pointer;z-index:2;user-select:none}
 th .ar{font-size:10px;opacity:.95}
-th .pri{font-size:9px;background:#ffffff3d;border-radius:6px;padding:0 4px;margin-left:2px}
-tr.f th{position:sticky;top:26px;background:#eef2f8;z-index:1;padding:2px 6px}
-tr.f input,tr.f select{width:100%;min-width:70px;padding:2px 4px;font:12px system-ui;border:1px solid #cdd;border-radius:4px}
-tbody tr:hover{background:#f0f6ff}
-tr.ev td{background:#fbfcfe}
-tr.grp{cursor:pointer;font-weight:600;background:#e2eaf5!important}
-tr.grp:hover td{background:#dae4f2}
-tr.grp .roll{font-weight:400;color:#3a516b;margin-left:10px}
+th .pri{font-size:9px;background:var(--surface)fff3d;border-radius:6px;padding:0 4px;margin-left:2px}
+tr.f th{position:sticky;top:26px;background:var(--surface-2);z-index:1;padding:2px 6px}
+tr.f input,tr.f select{width:100%;min-width:70px;padding:2px 4px;font:12px system-ui;border:1px solid var(--line);border-radius:4px}
+tbody tr:hover{background:var(--hover)}
+tr.ev td{background:var(--surface)}
+tr.grp{cursor:pointer;font-weight:600;background:var(--surface-2)!important}
+tr.grp:hover td{background:var(--hover)}
+tr.grp .roll{font-weight:400;color:var(--muted);margin-left:10px}
 .caret{display:inline-block;width:12px}
-tr.weak td{box-shadow:inset 3px 0 #c5221f}
-tr.dim td{color:#9aa}
-.pill{background:#eef;border-radius:8px;padding:1px 6px;font-size:12px}
+tr.weak td{box-shadow:inset 3px 0 var(--weak)}
+tr.dim td{color:var(--faint)}
+.pill{background:var(--surface-2);border-radius:8px;padding:1px 6px;font-size:12px}
 .edit{cursor:pointer;opacity:.35;margin-left:6px}.edit:hover{opacity:1}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
-.sig-good{color:#137333}.sig-fair{color:#b06000}.sig-weak{color:#c5221f;font-weight:600}
-</style>
-<h1>netinventory</h1><div id=sum>loading…</div>
+.sig-good{color:var(--good)}.sig-fair{color:var(--fair)}.sig-weak{color:var(--weak);font-weight:600}
+tbody tr[data-mac]{cursor:pointer}
+dialog#hv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
+#hv .hd{display:flex;gap:10px;align-items:flex-start;padding:14px 16px 10px;border-bottom:1px solid var(--line);
+ position:sticky;top:0;background:var(--surface);z-index:1}
+#hv .hd .t{flex:1;min-width:0}
+#hv .hd b{font-size:1.05rem}
+#hv .meta{color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
+#hv .x{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:2px 6px}
+#hv .x:hover{color:var(--text)}
+#hv .x:focus{outline:none}#hv .x:focus-visible{outline:2px solid var(--accent);border-radius:6px}
+#hv .bd{padding:12px 16px 16px}
+#hv .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:8px;margin-bottom:14px}
+#hv .tile{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+#hv .tile .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+#hv .tile .v{font-size:1.15rem;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+#hv h3{font-size:.85rem;margin:14px 0 6px;color:var(--muted);font-weight:600}
+.tl{display:grid;grid-template-columns:max-content 1fr;gap:3px 8px;align-items:center}
+.tl .d{color:var(--muted);font-size:11px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tl .r{position:relative;height:12px;border-radius:3px;background:var(--bg);
+ background-image:linear-gradient(90deg,transparent calc(25% - 1px),var(--line) 25%,transparent calc(25% + 1px),
+ transparent calc(50% - 1px),var(--line) 50%,transparent calc(50% + 1px),transparent calc(75% - 1px),var(--line) 75%,transparent calc(75% + 1px))}
+.tl .r i{position:absolute;top:0;bottom:0;background:var(--accent);border-radius:2px;min-width:3px}
+.tl .r i.brief{background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent-soft)}
+.tl .ax{grid-column:2;display:flex;justify-content:space-between;color:var(--faint);font-size:10px}
+.evk{display:inline-block;border-radius:8px;padding:0 7px;font-size:11.5px;font-weight:600}
+.evk.up{background:rgba(52,211,153,.15);color:var(--good)}
+.evk.down{background:rgba(100,116,139,.2);color:var(--muted)}
+.evk.new{background:rgba(45,212,191,.15);color:var(--accent)}
+.evk.other{background:rgba(251,191,36,.12);color:var(--fair)}
+#hv table td{white-space:nowrap}
+#hv .none{color:var(--muted);padding:8px 0}
+__THEME__</style>
+<h1>Devices</h1><div id=sum>loading…</div>
 <div class=bar>
  <input id=q placeholder="search all fields…">
  <label>Group <select id=gb>
@@ -3799,12 +4007,10 @@ tr.dim td{color:#9aa}
  <span class=chip id=cu>Only unnamed</span>
  <span class=chip id=cd>Hide defunct</span>
  <span class=spacer></span>
- <a class=btn href="rooms" style="text-decoration:none;color:inherit">Rooms</a>
- <a class=btn href="batteries" style="text-decoration:none;color:inherit">Batteries</a>
- <a class=btn href="traffic" style="text-decoration:none;color:inherit">Traffic</a>
  <button class=btn id=rst>Reset</button>
 </div>
 <div class=wrap><table><thead><tr id=hr></tr><tr class=f id=fr></tr></thead><tbody id=t></tbody></table></div>
+<dialog id=hv><div id=hvb></div></dialog>
 <script>
 const WRITABLE=__WRITABLE__;
 __AUTHJS__
@@ -3831,7 +4037,7 @@ const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').rep
 function sig(d){if(d.rssi==null)return '<span class=dim>—</span>';
  const b={good:'▂▄▆',fair:'▂▄_',weak:'▂__'}[d.signal]||'';
  return `<span class=sig-${d.signal} title="${d.rssi} dBm">${b} ${d.rssi}<span style=font-size:11px> dBm</span></span>`}
-function dot(s){const c=s=='online'?'#137333':(s=='defunct'?'#999':'#e08600');
+function dot(s){const c=s=='online'?'#34d399':(s=='defunct'?'#64748b':'#fbbf24');
  return `<span class=dot style=background:${c}></span>`}
 function cmp1(a,b,c){
  if(c.t=='ip')return ipn(a.IP)-ipn(b.IP);
@@ -3869,7 +4075,7 @@ function cell(d,c){
  return esc(val(d,c))}
 function rowHtml(d,ev){
  const cls=[d.signal=='weak'?'weak':'',d.Status!='online'?'dim':'',ev?'ev':''].filter(Boolean).join(' ');
- return `<tr class="${cls}">`+COLS.map(c=>`<td>${cell(d,c)}</td>`).join('')+'</tr>'}
+ return `<tr class="${cls}" data-mac="${esc(d.MAC)}" title="click for its history">`+COLS.map(c=>`<td>${cell(d,c)}</td>`).join('')+'</tr>'}
 function renderHead(){
  hr.innerHTML=COLS.map(c=>{const i=ST.sorts.findIndex(s=>s.k==c.k);const s=ST.sorts[i];
   const ar=s?`<span class=ar>${s.dir>0?'▲':'▼'}</span>`:'';
@@ -3903,8 +4109,10 @@ function renderBody(){
    html+=`<tr class=grp data-cid="${esc(cid)}"><td colspan=${COLS.length}>`+
      `<span class=caret>${col?'▸':'▾'}</span>${esc(glbl(k))}${roll}</td></tr>`;
    if(!col){n=0;html+=g.map(d=>rowHtml(d,(n++)%2==1)).join('')}}}
- t.innerHTML=html||`<tr><td colspan=${COLS.length} style=color:#999;padding:12px>no devices match</td></tr>`;
- t.querySelectorAll('.edit[data-mac]').forEach(s=>s.onclick=()=>rename(s.dataset.mac));
+ t.innerHTML=html||`<tr><td colspan=${COLS.length} style=color:var(--faint);padding:12px>no devices match</td></tr>`;
+ t.querySelectorAll('.edit[data-mac]').forEach(s=>s.onclick=e=>{e.stopPropagation();rename(s.dataset.mac)});
+ t.querySelectorAll('tr[data-mac]').forEach(r=>r.onclick=()=>{
+  if(!getSelection().toString())showHistory(r.dataset.mac)});
  t.querySelectorAll('tr.grp').forEach(r=>r.onclick=()=>{
   const id=r.dataset.cid;ST.collapsed[id]=!ST.collapsed[id];renderBody()});
  shown.textContent=rows.length}
@@ -3934,6 +4142,58 @@ hr.addEventListener('click',e=>{const th=e.target.closest('th');if(!th)return;co
 q.addEventListener('input',()=>{ST.q=q.value;renderBody()});
 gb.addEventListener('change',()=>{ST.group=gb.value;renderBody()});
 cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');rst.onclick=reset;
+// ---- one device's history: online periods over 30 days, and its events ----
+const pt=s=>s?new Date(s):null;           // 'YYYY-MM-DDTHH:MM:SS' = local time
+const DAY=864e5;
+function dur(ms){if(ms==null)return '—';const m=Math.round(ms/6e4);
+ if(m<1)return '<1 min';if(m<60)return m+' min';const h=m/60;
+ if(h<24)return (h<10?h.toFixed(1):Math.round(h))+' h';const d=h/24;return (d<10?d.toFixed(1):Math.round(d))+' days'}
+const hm=d=>d.toTimeString().slice(0,5);
+const dlabel=d=>d.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'});
+function evKind(e){return {back:['up','online'],online:['up','online'],join:['new','first seen'],
+ leave:['down','offline'],offline:['down','offline'],update:['other','changed']}[e]||['other',e]}
+function timeline(h){
+ const now=pt(h.now),spans=h.spans.map(([a,b])=>[pt(a),b?pt(b):now]);
+ let rows='';const day0=new Date(now);day0.setHours(0,0,0,0);
+ for(let i=0;i<h.days;i++){
+  const ds=new Date(day0.getTime()-i*DAY),de=new Date(ds.getTime()+DAY);
+  let segs='';
+  for(const [a,b] of spans){if(b<=ds||a>=de)continue;
+   const s=Math.max(a,ds),e=Math.min(b,de),len=e-s;
+   const brief=len<15*6e4?' brief':'';
+   segs+=`<i class="${brief}" style="left:${((s-ds)/DAY*100).toFixed(3)}%;width:${(len/DAY*100).toFixed(3)}%" `+
+    `title="${hm(new Date(s))}–${e>=now?'now':hm(new Date(e))} · ${dur(len)}"></i>`}
+  rows+=`<div class=d>${esc(dlabel(ds))}</div><div class=r>${segs}</div>`}
+ return `<div class=tl>${rows}<div class=ax><span>0:00</span><span>6:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div></div>`}
+function eventsTable(h){
+ const evs=h.events.filter(e=>e.Event!='update'||e.IP);
+ if(!evs.length)return '<div class=none>No events logged for this device.</div>';
+ // a leave closes the visit opened by the next-older up event
+ const rows=evs.slice(0,150).map((e,i)=>{const [k,l]=evKind(e.Event);let extra='';
+  if(k=='down'){const up=evs.slice(i+1).find(x=>evKind(x.Event)[0]=='up'||x.Event=='join');
+   if(up)extra='after '+dur(pt(e.Timestamp)-pt(up.Timestamp))}
+  const t=pt(e.Timestamp);
+  return `<tr><td>${esc(t?dlabel(t)+' '+hm(t):e.Timestamp)}</td><td><span class="evk ${k}">${esc(l)}</span></td>`+
+   `<td>${esc(e.IP||'')}</td><td style=color:var(--muted)>${esc(extra)}</td></tr>`}).join('');
+ return `<div class=wrap><table><thead><tr><th>When</th><th>Event</th><th>IP</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`}
+async function showHistory(mac){
+ const d=D.find(x=>x.MAC==mac)||{};
+ const name=esc(d.Device||d.Hostname||mac);
+ const head=`<div class=hd><div class=t><b>${dot(d.Status)}${name}</b>`+
+  `<div class=meta>${esc([d.MAC,d.IP,d.Vendor,d.category].filter(Boolean).join(' · '))}</div></div>`+
+  `<button class=x id=hvx aria-label=close>&times;</button></div>`;
+ hvb.innerHTML=head+'<div class=bd><div class=none>loading…</div></div>';
+ if(!hv.open)hv.showModal();hvx.onclick=()=>hv.close();
+ let h;try{const r=await fetch('api/history?mac='+encodeURIComponent(mac));if(!r.ok)throw r.status;h=await r.json()}
+ catch(e){hvb.querySelector('.bd').innerHTML='<div class=none>History is kept on the home dashboard; it isn’t in this copy.</div>';return}
+ const st=h.stats;
+ const tiles=[['Online, '+h.days+' days',st.online_pct+'%'],['Visits',st.visits],
+  ['Typical visit',dur(st.median_visit_s==null?null:st.median_visit_s*1000)],
+  ['Last seen',h.status=='online'?'now':(h.last_seen||'—')],['First seen',(h.first_seen||'—').slice(0,10)]]
+  .map(([k,v])=>`<div class=tile><div class=k>${esc(k)}</div><div class=v>${esc(v)}</div></div>`).join('');
+ hvb.querySelector('.bd').innerHTML=`<div class=tiles>${tiles}</div>`+
+  `<h3>Online, last ${h.days} days</h3>${timeline(h)}<h3>Events</h3>${eventsTable(h)}`}
+hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
  if(!ST.built){buildFilters();ST.built=true}render()}
@@ -3945,72 +4205,72 @@ load();setInterval(load,15000)</script>"""
 _ROOMS_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory rooms</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <style>
-:root{--head:#1F4E78}
+:root{--head:var(--surface-2)}
 *{box-sizing:border-box}
-body{font:13px system-ui;margin:1rem;color:#111;background:#fff}
+body{font:13px system-ui;margin:1rem;color:var(--text);background:var(--surface)}
 h1{font-size:1.2rem;margin:.2rem 0}
-#sum{color:#555;margin:.2rem 0 .6rem}
+#sum{color:var(--muted);margin:.2rem 0 .6rem}
 .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.7rem}
-.bar input{padding:5px 8px;font:13px system-ui;border:1px solid #cdd;border-radius:6px}
+.bar input{padding:5px 8px;font:13px system-ui;border:1px solid var(--line);border-radius:6px}
 #q{width:18rem;flex:0 1 18rem}
 .spacer{flex:1}
-.btn{border:1px solid #ccd;border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer;
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--surface);cursor:pointer;
  font:13px system-ui;color:inherit;text-decoration:none}
-.ro{background:#fff4e5;border:1px solid #f0c48a;border-radius:6px;padding:6px 10px;margin-bottom:.7rem}
+.ro{background:var(--surface)4e5;border:1px solid var(--warn-line);border-radius:6px;padding:6px 10px;margin-bottom:.7rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;align-items:start}
-.room{border:1px solid #dde3ec;border-radius:8px;background:#f7f9fc;min-height:90px}
-.room h2{font-size:13px;margin:0;padding:6px 10px;background:var(--head);color:#fff;
+.room{border:1px solid var(--line);border-radius:8px;background:var(--surface);min-height:90px}
+.room h2{font-size:13px;margin:0;padding:6px 10px;background:var(--head);color:var(--text);
  border-radius:7px 7px 0 0;display:flex;justify-content:space-between}
 .room h2 .n{font-weight:400;opacity:.8}
-.room.unassigned h2{background:#8a5a00}
-.room.over{outline:2px dashed var(--head);outline-offset:-2px;background:#e6eef9}
+.room.unassigned h2{background:var(--fair)}
+.room.over{outline:2px dashed var(--head);outline-offset:-2px;background:var(--hover)}
 .list{padding:6px;display:flex;flex-direction:column;gap:4px}
-.dev{background:#fff;border:1px solid #e3e7ee;border-radius:6px;padding:4px 8px;cursor:grab;
+.dev{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:4px 8px;cursor:grab;
  display:flex;align-items:center;gap:6px;user-select:none}
-.dev:hover{border-color:#9db4d3}
+.dev:hover{border-color:var(--accent)}
 .dev.saving{opacity:.5}
 .dev .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dev .ren{width:100%;font:13px system-ui;padding:2px 4px;border:1px solid #9db4d3;border-radius:4px}
-.dev .sub{display:block;font-size:11px;color:#6b7a8c;overflow:hidden;text-overflow:ellipsis}
-.dev .app{display:block;font-size:11px;color:#7a5c00;white-space:normal}
-.dev.unnamed{border-style:dashed;background:#fbfcfd}
-.dev.unnamed .nm{font-style:italic;color:#56606c}
-.dev .net{display:block;font:10.5px ui-monospace,Menlo,monospace;color:#8593a3;
+.dev .ren{width:100%;font:13px system-ui;padding:2px 4px;border:1px solid var(--accent);border-radius:4px}
+.dev .sub{display:block;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+.dev .app{display:block;font-size:11px;color:var(--fair);white-space:normal}
+.dev.unnamed{border-style:dashed;background:var(--surface)}
+.dev.unnamed .nm{font-style:italic;color:var(--muted)}
+.dev .net{display:block;font:10.5px ui-monospace,Menlo,monospace;color:var(--muted);
  white-space:normal}
-.dev .ty{font-size:11px;color:#3a516b;background:#eef2f8;border-radius:8px;padding:0 6px;
+.dev .ty{font-size:11px;color:var(--muted);background:var(--surface-2);border-radius:8px;padding:0 6px;
  align-self:flex-start;white-space:nowrap}
-.dev .ty.todo{color:#8a5a00;background:#fff4e5;border:1px dashed #f0c48a}
-.dev .ty[title]{cursor:pointer}.dev .ty[title]:hover{outline:1px solid #9db4d3}
+.dev .ty.todo{color:var(--fair);background:var(--surface)4e5;border:1px dashed var(--warn-line)}
+.dev .ty[title]{cursor:pointer}.dev .ty[title]:hover{outline:1px solid var(--accent)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
-.empty{color:#9aa;padding:4px 4px 8px}
-#menu{position:fixed;display:none;background:#fff;border:1px solid #ccd;border-radius:6px;
+.empty{color:var(--faint);padding:4px 4px 8px}
+#menu{position:fixed;display:none;background:var(--surface);border:1px solid var(--line);border-radius:6px;
  box-shadow:0 4px 14px #0002;padding:4px 0;z-index:10;max-height:70vh;overflow:auto;min-width:170px}
 #menu div{padding:4px 12px;cursor:pointer;white-space:nowrap}
-#menu div:hover{background:#f0f6ff}
-#menu .hd{color:#777;cursor:default;font-size:11px}#menu .hd:hover{background:none}
+#menu div:hover{background:var(--hover)}
+#menu .hd{color:var(--muted);cursor:default;font-size:11px}#menu .hd:hover{background:none}
 #menu .cur{font-weight:600}
-#menu .del{color:#b3261e}
+#menu .del{color:var(--weak)}
 .seg{display:inline-flex}.seg .btn{border-radius:0}.seg .btn:first-child{border-radius:6px 0 0 6px}
-.seg .btn:last-child{border-radius:0 6px 6px 0}.seg .btn+.btn{border-left:none}.seg .btn.on{background:var(--head);color:#fff}
-.bar select{padding:4px 6px;font:13px system-ui;border:1px solid #cdd;border-radius:6px;background:#fff;max-width:12rem}
-.bar select.on{border-color:var(--head);background:#e6eef9}
-.room h2 .portal{color:#fff;text-decoration:none;margin-left:6px;opacity:.85}
+.seg .btn:last-child{border-radius:0 6px 6px 0}.seg .btn+.btn{border-left:none}.seg .btn.on{background:var(--head);color:var(--text)}
+.bar select{padding:4px 6px;font:13px system-ui;border:1px solid var(--line);border-radius:6px;background:var(--surface);max-width:12rem}
+.bar select.on{border-color:var(--head);background:var(--hover)}
+.room h2 .portal{color:var(--text);text-decoration:none;margin-left:6px;opacity:.85}
 .room h2 .portal:hover{opacity:1;text-decoration:underline}
-.dev .guess{font-size:10.5px;color:#8593a3;font-style:italic}
-.dev .open{font-size:11px;text-decoration:none;color:#3a516b;align-self:flex-start}
+.dev .guess{font-size:10.5px;color:var(--muted);font-style:italic}
+.dev .open{font-size:11px;text-decoration:none;color:var(--muted);align-self:flex-start}
 .room h2 .hed{cursor:pointer;opacity:.7;margin-left:6px;font-weight:400}.room h2 .hed:hover{opacity:1}
 #ed{position:fixed;inset:0;background:#0004;display:none;align-items:flex-start;justify-content:center;
  padding-top:12vh;z-index:20}
-#ed form{background:#fff;border-radius:8px;box-shadow:0 8px 30px #0003;padding:14px 16px;width:min(26rem,calc(100vw - 32px))}
+#ed form{background:var(--surface);border-radius:8px;box-shadow:0 8px 30px #0003;padding:14px 16px;width:min(26rem,calc(100vw - 32px))}
 #ed h3{margin:0 0 10px;font-size:14px}
-#ed label{display:block;margin:8px 0 2px;color:#3a516b;font-size:12px}
-#ed input[type=text]{width:100%;padding:5px 8px;font:13px system-ui;border:1px solid #cdd;border-radius:6px}
-#ed .chk{display:flex;gap:6px;align-items:center;color:#111;font-size:13px}
-#ed .hint{font-size:11px;color:#8593a3;margin-top:2px}
-#ed .err{color:#b3261e;font-size:12px;min-height:1em;margin-top:8px}
+#ed label{display:block;margin:8px 0 2px;color:var(--muted);font-size:12px}
+#ed input[type=text]{width:100%;padding:5px 8px;font:13px system-ui;border:1px solid var(--line);border-radius:6px}
+#ed .chk{display:flex;gap:6px;align-items:center;color:var(--text);font-size:13px}
+#ed .hint{font-size:11px;color:var(--muted);margin-top:2px}
+#ed .err{color:var(--weak);font-size:12px;min-height:1em;margin-top:8px}
 #ed .row{display:flex;justify-content:flex-end;gap:6px;margin-top:10px}
-#ed .pri{background:var(--head);color:#fff;border-color:var(--head)}
-</style>
+#ed .pri{background:var(--head);color:var(--text);border-color:var(--head)}
+__THEME__</style>
 <h1 id=ttl>Rooms</h1><div id=sum>loading…</div>
 <div id=ro class=ro style=display:none>Read-only: start with
  <code>netinv serve --allow-write</code> to move devices.</div>
@@ -4024,9 +4284,6 @@ h1{font-size:1.2rem;margin:.2rem 0}
   <input id=newroom placeholder="new room name" maxlength=40>
   <button class=btn id=add type=submit>+ Room</button>
  </form>
- <a class=btn href="./">Devices</a>
- <a class=btn href="batteries">Batteries</a>
- <a class=btn href="traffic">Traffic</a>
 </div>
 <div id=msg class=ro style=display:none></div>
 <div class=grid id=g></div>
@@ -4079,7 +4336,7 @@ function syncFilters(){
  fclear.style.display=filtering()?'':'none'}
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const label=d=>d.name||d.device||d.seen_as||d.vendor||'Unknown device';
-const color=s=>s=='online'?'#137333':(s=='offline'?'#e08600':'#bbb');
+const color=s=>s=='online'?'#34d399':(s=='offline'?'#fbbf24':'#64748b');
 function card(d,col){
  const todo=!d.type||d.type=='TODO';
  // The type badge is the type picker: click it to set the type.
@@ -4598,49 +4855,49 @@ async function apiPost(path,body){
 _BATTERY_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory batteries</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <style>
-:root{--head:#1F4E78}
+:root{--head:var(--surface-2)}
 *{box-sizing:border-box}
-body{font:13px system-ui;margin:1rem;color:#111}
+body{font:13px system-ui;margin:1rem;color:var(--text)}
 h1{font-size:1.2rem;margin:.2rem 0}h2{font-size:1rem;margin:1.2rem 0 .4rem}
-#sum{color:#555;margin:.2rem 0 .6rem}
+#sum{color:var(--muted);margin:.2rem 0 .6rem}
 .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.5rem}
-input,select,textarea{padding:5px 8px;font:13px system-ui;border:1px solid #cdd;border-radius:6px}
+input,select,textarea{padding:5px 8px;font:13px system-ui;border:1px solid var(--line);border-radius:6px}
 .spacer{flex:1}
-.btn{border:1px solid #ccd;border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer;color:inherit;text-decoration:none}
-.btn.pri{background:var(--head);color:#fff;border-color:var(--head)}
-.wrap{overflow-x:auto;border:1px solid #eee;border-radius:6px}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--surface);cursor:pointer;color:inherit;text-decoration:none}
+.btn.pri{background:var(--head);color:var(--text);border-color:var(--head)}
+.wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px}
 table{border-collapse:collapse;width:100%}
-th,td{padding:4px 8px;border-bottom:1px solid #eee;text-align:left;white-space:nowrap}
-thead th{background:var(--head);color:#fff;position:sticky;top:0}
-tbody tr:hover{background:#f0f6ff}
+th,td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+thead th{background:var(--head);color:var(--text);position:sticky;top:0}
+tbody tr:hover{background:var(--hover)}
 td.notes{white-space:normal;min-width:16rem}
-.lvl{display:inline-block;width:70px;height:9px;background:#eee;border-radius:5px;vertical-align:middle;margin-right:6px;overflow:hidden}
+.lvl{display:inline-block;width:70px;height:9px;background:var(--line);border-radius:5px;vertical-align:middle;margin-right:6px;overflow:hidden}
 .lvl i{display:block;height:100%}
-.low{color:#c5221f;font-weight:600}.due{color:#b06000}
-.pill{background:#eef;border-radius:8px;padding:1px 6px;font-size:12px}
-.auto{background:#fef7e0}
+.low{color:var(--weak);font-weight:600}.due{color:var(--fair)}
+.pill{background:var(--surface-2);border-radius:8px;padding:1px 6px;font-size:12px}
+.auto{background:var(--warn-bg)}
 .edit{cursor:pointer;opacity:.4;margin-left:4px}.edit:hover{opacity:1}
-#form,.dform{display:none;border:1px solid #cdd;border-radius:8px;padding:10px;margin:.5rem 0;background:#f8fafd;max-width:44rem}
-#form label,.dform label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:#444}
+#form,.dform{display:none;border:1px solid var(--line);border-radius:8px;padding:10px;margin:.5rem 0;background:var(--surface);max-width:44rem}
+#form label,.dform label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
 #form .row,.dform .row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
 #form .row>label,.dform .row>label{flex:1 1 9rem}
-#msg{margin:.4rem 0;color:#137333}
-.ro{color:#777;font-size:12px}
+#msg{margin:.4rem 0;color:var(--good)}
+.ro{color:var(--muted);font-size:12px}
 svg.spark{vertical-align:middle}
-.sub{color:#777;font-size:11.5px;margin-top:1px}
-tr.grp td{background:#e2eaf5;font-weight:600;cursor:pointer}
-tr.grp .roll{font-weight:400;color:#3a516b;margin-left:10px}
+.sub{color:var(--muted);font-size:11.5px;margin-top:1px}
+tr.grp td{background:var(--surface-2);font-weight:600;cursor:pointer}
+tr.grp .roll{font-weight:400;color:var(--muted);margin-left:10px}
 tr[data-dev]{cursor:pointer}
-dialog#dv{border:1px solid #cdd;border-radius:10px;padding:14px 16px;width:min(46rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
+dialog#dv{border:1px solid var(--line);border-radius:10px;padding:14px 16px;width:min(46rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
 dialog#dv::backdrop{background:rgba(0,0,0,.25)}
 #dv .hd{display:flex;gap:8px;align-items:flex-start}
 #dv .hd b{font-size:1.05rem}
 #dv dl{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:.6rem 0}
-#dv dt{color:#666}#dv dd{margin:0}
+#dv dt{color:var(--muted)}#dv dd{margin:0}
 #dv svg.chart{width:100%;height:130px;display:block}
 #dv h3{font-size:.9rem;margin:.9rem 0 .3rem}
 @media (max-width:600px){body{margin:.6rem}th,td{padding:4px 5px}}
-</style>
+__THEME__</style>
 <h1>Batteries</h1><div id=sum>loading…</div>
 <p class=ro style="margin:0 0 .5rem">Click a device for its level history and every battery change.</p>
 <div class=bar>
@@ -4649,9 +4906,6 @@ dialog#dv::backdrop{background:rgba(0,0,0,.25)}
   <option value=type>Type</option><option value=app_label>App</option></select></label>
  <span class=spacer></span>
  <button class="btn pri" id=newb>+ Log battery change</button>
- <a class=btn href="./">Devices</a>
- <a class=btn href="rooms">Rooms</a>
- <a class=btn href="traffic">Traffic</a>
 </div>
 <div id=msg></div>
 <form id=form>
@@ -4697,7 +4951,7 @@ __AUTHJS__
 let B={devices:[],log:[],events:[]};
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
-function color(p){return p==null?'#bbb':p<=20?'#c5221f':p<=50?'#e08600':'#137333'}
+function color(p){return p==null?'#64748b':p<=20?'#f87171':p<=50?'#fbbf24':'#34d399'}
 function lvl(s){if(s.pct==null)return '<span class=ro>no reading</span>';
  const lab=s.label&&s.label!=String(s.pct)?` <span class=ro>${esc(s.label)}</span>`:'';
  return `<span class=lvl><i style="width:${s.pct}%;background:${color(s.pct)}"></i></span>`+
@@ -4732,15 +4986,15 @@ let dvDev=null;
 function chart(hist,log){if(hist.length<1)return '<p class=ro>No level readings yet.</p>';
  const W=600,H=120,L=30,R=6,T=6,Bm=18,ts=hist.map(h=>Date.parse(h.t)),
   t0=Math.min(...ts),t1=Math.max(...ts,t0+36e5),x=t=>L+(t-t0)/(t1-t0)*(W-L-R),y=p=>T+(1-p/100)*(H-T-Bm);
- let g='';for(const p of [0,20,50,100])g+=`<line x1=${L} x2=${W-R} y1=${y(p)} y2=${y(p)} stroke="#eee"/>`+
-  `<text x=${L-4} y=${y(p)+3} font-size=9 fill="#888" text-anchor=end>${p}</text>`;
+ let g='';for(const p of [0,20,50,100])g+=`<line x1=${L} x2=${W-R} y1=${y(p)} y2=${y(p)} stroke="#223148"/>`+
+  `<text x=${L-4} y=${y(p)+3} font-size=9 fill="#94a3b8" text-anchor=end>${p}</text>`;
  for(const e of log){const t=Date.parse(e.Date);if(isNaN(t)||t<t0||t>t1)continue;
-  g+=`<line x1=${x(t)} x2=${x(t)} y1=${T} y2=${H-Bm} stroke="#1F4E78" stroke-dasharray="3 3"><title>${esc(e.Date+' '+e.Event)}</title></line>`}
+  g+=`<line x1=${x(t)} x2=${x(t)} y1=${T} y2=${H-Bm} stroke="#2dd4bf" stroke-dasharray="3 3"><title>${esc(e.Date+' '+e.Event)}</title></line>`}
  const pts=hist.map((h,i)=>`${x(ts[i]).toFixed(1)},${y(h.pct).toFixed(1)}`).join(' ');
  g+=`<polyline fill=none stroke="${color(hist[hist.length-1].pct)}" stroke-width=1.8 points="${pts}"/>`;
  if(hist.length==1)g+=`<circle cx=${x(ts[0])} cy=${y(hist[0].pct)} r=3 fill="${color(hist[0].pct)}"/>`;
  const d=t=>new Date(t).toISOString().slice(0,10);
- g+=`<text x=${L} y=${H-4} font-size=9 fill="#888">${d(t0)}</text><text x=${W-R} y=${H-4} font-size=9 fill="#888" text-anchor=end>${d(t1)}</text>`;
+ g+=`<text x=${L} y=${H-4} font-size=9 fill="#94a3b8">${d(t0)}</text><text x=${W-R} y=${H-4} font-size=9 fill="#94a3b8" text-anchor=end>${d(t1)}</text>`;
  return `<svg class=chart viewBox="0 0 ${W} ${H}" preserveAspectRatio=none role=img aria-label="battery level over time">${g}</svg>`}
 function logRows(log){return log.length?`<div class=wrap><table><thead><tr><th>Date</th><th>Event</th><th>Battery</th><th>Level</th><th>Notes</th><th></th></tr></thead><tbody>`+
  log.map(e=>`<tr class="${e.Source=='auto'?'auto':''}"><td>${esc(e.Date)}</td><td><span class=pill>${esc(e.Event)}</span>${e.Source=='auto'?' <span class=ro>detected</span>':''}</td>`+
@@ -4806,7 +5060,7 @@ function openForm(dev,e){form.style.display='block';f_id.value=e?e.Id:'';
  const s=B.devices.find(x=>x.device==f_dev.value);
  f_bat.value=e?e.Battery:(s&&s.battery)||'';f_lvl.value=e?e.Level:'';f_note.value=e?e.Notes:'';
  f_save.textContent=e?'Save changes':'Save';f_dev.focus();form.scrollIntoView({block:'nearest'})}
-function say(m,bad){msg.textContent=m;msg.style.color=bad?'#c5221f':'#137333'}
+function say(m,bad){msg.textContent=m;msg.style.color=bad?'#f87171':'#34d399'}
 async function send(path,body){const r=await apiPost(path,body);const j=await r.json().catch(()=>({}));
  if(!r.ok)throw new Error(j.error||r.status);return j}
 form.addEventListener('submit',async ev=>{ev.preventDefault();
@@ -4846,50 +5100,47 @@ load();setInterval(load,60000)</script>"""
 _TRAFFIC_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory traffic</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <style>
-:root{--head:#1F4E78;--high:#c5221f;--medium:#b06000;--low:#1a5fb4;--info:#777}
+:root{--head:var(--surface-2);--high:var(--weak);--medium:var(--fair);--low:#60a5fa;--info:var(--muted)}
 *{box-sizing:border-box}
-body{font:13px system-ui;margin:1rem;color:#111;max-width:84rem}
+body{font:13px system-ui;margin:1rem;color:var(--text);max-width:84rem}
 h1{font-size:1.2rem;margin:.2rem 0}h2{font-size:1rem;margin:1.3rem 0 .4rem}
-#sum{color:#555;margin:.2rem 0 .6rem}
+#sum{color:var(--muted);margin:.2rem 0 .6rem}
 .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.5rem}
 .spacer{flex:1}
-.btn{border:1px solid #ccd;border-radius:6px;padding:4px 9px;background:#fff;cursor:pointer;color:inherit;text-decoration:none;font:13px system-ui}
-.btn.pri{background:var(--head);color:#fff;border-color:var(--head)}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--surface);cursor:pointer;color:inherit;text-decoration:none;font:13px system-ui}
+.btn.pri{background:var(--head);color:var(--text);border-color:var(--head)}
 .btn:disabled{opacity:.5;cursor:default}
-.wrap{overflow-x:auto;border:1px solid #eee;border-radius:6px}
+.wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px}
 table{border-collapse:collapse;width:100%}
-th,td{padding:4px 8px;border-bottom:1px solid #eee;text-align:left;white-space:nowrap;vertical-align:top}
+th,td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap;vertical-align:top}
 td.wrapc{white-space:normal;min-width:14rem}
-thead th{background:var(--head);color:#fff;position:sticky;top:0}
-tbody tr:hover{background:#f0f6ff}
+thead th{background:var(--head);color:var(--text);position:sticky;top:0}
+tbody tr:hover{background:var(--hover)}
 .num{text-align:right;font-variant-numeric:tabular-nums}
-.sub{color:#777;font-size:11.5px;margin-top:1px}
-.sev{display:inline-block;border-radius:8px;padding:1px 7px;font-size:11.5px;font-weight:600;color:#fff}
+.sub{color:var(--muted);font-size:11.5px;margin-top:1px}
+.sev{display:inline-block;border-radius:8px;padding:1px 7px;font-size:11.5px;font-weight:600;color:var(--text)}
 .sev.high{background:var(--high)}.sev.medium{background:var(--medium)}
 .sev.low{background:var(--low)}.sev.info{background:var(--info)}
-.issue{border:1px solid #e3e6ea;border-left:4px solid var(--info);border-radius:6px;padding:8px 12px;margin:0 0 8px;background:#fff}
+.issue{border:1px solid var(--line);border-left:4px solid var(--info);border-radius:6px;padding:8px 12px;margin:0 0 8px;background:var(--surface)}
 .issue.high{border-left-color:var(--high)}.issue.medium{border-left-color:var(--medium)}.issue.low{border-left-color:var(--low)}
 .issue h3{font-size:.95rem;margin:0 0 4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .issue p{margin:4px 0;line-height:1.4}
-.issue .fix{color:#244}
-.issue:target{box-shadow:0 0 0 2px #9bd}
-.dev{display:inline-block;background:#eef2f8;border-radius:8px;padding:1px 7px;margin:2px 4px 2px 0;font-size:12px}
+.issue .fix{color:var(--accent-soft)}
+.issue:target{box-shadow:0 0 0 2px var(--accent)}
+.dev{display:inline-block;background:var(--surface-2);border-radius:8px;padding:1px 7px;margin:2px 4px 2px 0;font-size:12px}
 .meter{display:inline-block;height:9px;background:var(--head);border-radius:4px;vertical-align:middle;opacity:.8;min-width:2px}
-.ro{color:#777;font-size:12px}
-#msg{margin:.4rem 0}#msg.err{color:var(--high)}#msg.ok{color:#137333}
-.empty{border:1px dashed #ccd;border-radius:8px;padding:14px;color:#444;background:#fafbfd}
+.ro{color:var(--muted);font-size:12px}
+#msg{margin:.4rem 0}#msg.err{color:var(--high)}#msg.ok{color:var(--good)}
+.empty{border:1px dashed var(--line);border-radius:8px;padding:14px;color:var(--muted);background:var(--surface)}
 .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(26rem,1fr));gap:0 18px}
-code{background:#f1f3f6;border-radius:4px;padding:0 4px}
+code{background:var(--surface-2);border-radius:4px;padding:0 4px}
 @media (max-width:600px){body{margin:.6rem}th,td{padding:4px 5px}.cols{grid-template-columns:1fr}}
-</style>
+__THEME__</style>
 <h1>Traffic</h1><div id=sum>loading…</div>
 <div class=bar>
  <button class="btn pri" id=run style=display:none>Run now</button>
  <span id=state class=ro></span>
  <span class=spacer></span>
- <a class=btn href="./">Devices</a>
- <a class=btn href="rooms">Rooms</a>
- <a class=btn href="batteries">Batteries</a>
 </div>
 <div id=msg></div>
 <div id=body></div>
@@ -5019,13 +5270,14 @@ def export_site(out):
     /api/board becomes a file named api/board."""
     import json as _json
     note = f"Read-only snapshot taken {now_stamp()}; changes are made at home."
-    pages = {"index.html": _DASHBOARD, "rooms/index.html": _ROOMS_PAGE,
-             "batteries/index.html": _BATTERY_PAGE, "traffic/index.html": _TRAFFIC_PAGE}
+    pages = {"index.html": (_DASHBOARD, "devices"), "rooms/index.html": (_ROOMS_PAGE, "rooms"),
+             "batteries/index.html": (_BATTERY_PAGE, "batteries"),
+             "traffic/index.html": (_TRAFFIC_PAGE, "traffic")}
     files = {}
-    banner = (f'<div style="background:#fff4d6;color:#5c4400;padding:6px 12px;'
-              f'font:13px system-ui">{note}</div>')
-    for rel, html in pages.items():
-        html = html.replace("__WRITABLE__", "false").replace("__AUTHJS__", _AUTH_JS)
+    banner = (f'<div style="background:var(--warn-bg);color:var(--fair);padding:6px 12px;'
+              f'border-bottom:1px solid var(--warn-line);margin:0 -16px">{note}</div>')
+    for rel, (page, active) in pages.items():
+        html = render_page(page, active)
         for hint in _RO_HINTS:
             html = html.replace(hint, note)
         # Every page says it's a snapshot (the dashboard has no read-only
@@ -5162,19 +5414,28 @@ def make_server(args):
                 if self._agent_ok():
                     self._agent_stream()
                 return
-            page = {"/": _DASHBOARD, "/index.html": _DASHBOARD,
-                    "/rooms": _ROOMS_PAGE, "/batteries": _BATTERY_PAGE,
-                    "/traffic": _TRAFFIC_PAGE}.get(path)
+            page = {"/": (_DASHBOARD, "devices"), "/index.html": (_DASHBOARD, "devices"),
+                    "/rooms": (_ROOMS_PAGE, "rooms"), "/batteries": (_BATTERY_PAGE, "batteries"),
+                    "/traffic": (_TRAFFIC_PAGE, "traffic")}.get(path)
             if page:
                 # inject whether writes are enabled so the UI shows edit controls
-                html = (page.replace("__WRITABLE__", "true" if allow_write else "false")
-                        .replace("__AUTHJS__", _AUTH_JS))
+                html = render_page(*page, writable=allow_write)
                 _send(self, 200, html.encode(), "text/html; charset=utf-8")
                 return
             if path == "/api/battery":
                 from urllib.parse import parse_qs, urlparse
                 dev = (parse_qs(urlparse(self.path).query).get("device") or [""])[0]
                 _send(self, 200, _json.dumps(api_battery(dev)).encode(), "application/json")
+                return
+            if path == "/api/history":
+                from urllib.parse import parse_qs, urlparse
+                mac = (parse_qs(urlparse(self.path).query).get("mac") or [""])[0]
+                hist = api_history(mac)
+                if hist is None:
+                    _send(self, 400, b'{"error":"mac=AA:BB:CC:DD:EE:FF required"}',
+                          "application/json")
+                    return
+                _send(self, 200, _json.dumps(hist).encode(), "application/json")
                 return
             data = payload(path)
             if data is None:

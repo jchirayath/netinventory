@@ -59,6 +59,7 @@ gated() {
   local p h out bad=0
   for p in / /index.html /rooms /batteries /api/board /api/devices /api/events \
            /api/summary /api/alerts /api/monitors /api/batteries "/api/battery?device=x" \
+           "/api/history?mac=x" \
            //api/batteries /%61pi/batteries /api/agent/../batteries; do
     for h in "X-Probe: 1" "X-Auth-Request-Email: probe@aspl.net" "X-Forwarded-User: probe@aspl.net"; do
       out="$(probe "$p" "$h")"

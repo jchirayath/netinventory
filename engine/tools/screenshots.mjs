@@ -70,7 +70,7 @@ try {
   browser = await chromium.launch({ executablePath: cachedChromium() });
 }
 const ctx = await browser.newContext({
-  viewport: { width: 1400, height: 900 }, deviceScaleFactor: 2, colorScheme: "light",
+  viewport: { width: 1400, height: 900 }, deviceScaleFactor: 2, colorScheme: "dark",
 });
 const page = await ctx.newPage();
 
@@ -94,6 +94,25 @@ async function shoot(file, maxH = 1500) {
 await open("/");
 await shoot("web-devices.png", 1300);
 
+async function shootDialog(sel, file) {
+  await page.waitForSelector(`${sel}[open]`);
+  await page.waitForTimeout(500);
+  const box = await page.locator(sel).boundingBox();
+  const pad = 12;
+  await page.screenshot({
+    path: join(OUT, file),
+    clip: { x: Math.max(0, box.x - pad), y: Math.max(0, box.y - pad),
+            width: Math.min(1400, box.width + 2 * pad), height: box.height + 2 * pad },
+  });
+  shrink(join(OUT, file));
+}
+
+const cam = await page.locator("tbody tr", { hasText: "Garage Camera" }).first();
+await cam.locator("td").nth(2).click();
+await page.waitForFunction(() => document.querySelector("#hv .tl"));
+await shootDialog("dialog#hv", "web-device-history.png");
+await page.keyboard.press("Escape");
+
 await open("/rooms");
 await shoot("web-rooms.png", 1300);
 
@@ -101,15 +120,6 @@ await open("/batteries");
 await shoot("web-batteries.png", 1300);
 
 await page.click('tr[data-dev="Garage Camera"]');
-await page.waitForSelector("dialog#dv[open]");
-await page.waitForTimeout(400);
-const box = await page.locator("dialog#dv").boundingBox();
-const pad = 12;
-await page.screenshot({
-  path: join(OUT, "web-battery-history.png"),
-  clip: { x: Math.max(0, box.x - pad), y: Math.max(0, box.y - pad),
-          width: Math.min(1400, box.width + 2 * pad), height: box.height + 2 * pad },
-});
-shrink(join(OUT, "web-battery-history.png"));
+await shootDialog("dialog#dv", "web-battery-history.png");
 
 await browser.close();

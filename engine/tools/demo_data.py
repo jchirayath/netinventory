@@ -293,6 +293,24 @@ def build(out):
         events.append({"Timestamp": iso(t), "Event": kind, "MAC": r["MAC"], "IP": r["IP"],
                        "Vendor": r["Vendor"], "Hostname": r["Hostname"], "Band": band,
                        "Device": r["Device"], "Source": r["Source"]})
+    # The battery camera sleeps, waking for a few minutes to upload: what the
+    # device history's timeline is for. It's awake now (its row says online).
+    cam = by_name["Garage Camera"]
+    t = now - dt.timedelta(days=30)
+    while True:
+        t += dt.timedelta(hours=rnd.uniform(5, 30))
+        if t > now - dt.timedelta(hours=1):
+            break
+        stay = dt.timedelta(minutes=rnd.choice([2, 2, 3, 4, 2, 35]))
+        for when, kind in ((t, "back"), (t + stay, "leave")):
+            events.append({"Timestamp": iso(when), "Event": kind, "MAC": cam["MAC"],
+                           "IP": cam["IP"], "Vendor": cam["Vendor"], "Hostname": cam["Hostname"],
+                           "Band": "2.4 GHz", "Device": cam["Device"], "Source": "router+listen"})
+        t += stay
+    events.append({"Timestamp": iso(now - dt.timedelta(minutes=1)), "Event": "back",
+                   "MAC": cam["MAC"], "IP": cam["IP"], "Vendor": cam["Vendor"],
+                   "Hostname": cam["Hostname"], "Band": "2.4 GHz", "Device": cam["Device"],
+                   "Source": "router+listen"})
     events.sort(key=lambda e: e["Timestamp"])
     write_csv(os.path.join(out, "events.csv"), EVENT_FIELDS, events)
 

@@ -419,7 +419,7 @@ with battery changes marked, every level reading, and every logged change
 |---|---|
 | `/api/devices`, `/api/summary`, `/api/alerts`, `/api/events` | `/api/name`, `/api/rename`, `/api/delete` |
 | `/api/monitors` (live status) | `/api/room`, `/api/room-add`, `/api/room-edit`, `/api/room-rename`, `/api/room-delete` |
-| `/api/board` (the rooms board) | `/api/type`, `/api/type-add`, `/api/type-edit`, `/api/type-delete` (and the same for `app`) |
+| `/api/board` (the rooms board), `/api/history?mac=` (one device's online periods and events, 30 days) | `/api/type`, `/api/type-add`, `/api/type-edit`, `/api/type-delete` (and the same for `app`) |
 | `/api/batteries`, `/api/battery?device=` | `/api/battery-log`, `/api/battery-edit`, `/api/battery-delete`, `/api/battery-device` |
 
 Writes take JSON (`Content-Type: application/json`), and a browser's `Origin`
