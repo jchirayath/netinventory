@@ -187,6 +187,10 @@ Two Wi-Fi quirks are handled:
 - **Repeaters.** A repeater re-sends other devices' packets under its own MAC. A packet
   heard twice is credited once, to the device the IPv6 address names. The repeater's
   ARP and IPv4 on behalf of the devices behind it aren't flagged as conflicts.
+- **Double delivery.** Some access points deliver a group packet to their own Wi-Fi
+  clients twice: as multicast and again as unicast, sometimes under the AP's MAC. Both
+  copies are counted once and reported as an information-level note, not as a
+  repeater. Listening from a machine on Ethernet avoids this altogether.
 
 ## Wired vs wireless, and dual-NIC devices
 
