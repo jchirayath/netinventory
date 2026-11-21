@@ -135,8 +135,8 @@ def parse(frame):
             _arp(frame, off, p)
         else:
             p["service"] = ETHERTYPES.get(et, f"ethertype 0x{et:04X}")
-    except (struct.error, IndexError, ValueError):
-        pass
+    except (struct.error, IndexError, ValueError, OSError):
+        pass                                  # truncated/odd frame: keep what parsed
     return p
 
 
@@ -393,7 +393,11 @@ def analyze(frames, my_mac="", subnet="192.168.1.0/24", iface=""):
         n += 1
         t0 = ts if t0 is None else t0
         t1 = ts
-        p = parse(frame)
+        try:
+            p = parse(frame)
+        except Exception:                      # one hostile frame must not end the run
+            p = {"len": len(frame), "src": "", "dst": "", "cast": "unicast",
+                 "service": "unparsed"}
         src, dst, cast, svc, ln = p["src"], p["dst"], p["cast"], p["service"], p["len"]
         # Wi-Fi APs often convert multicast to unicast per client: the frame
         # is addressed to this MAC but the IP destination is still a group.

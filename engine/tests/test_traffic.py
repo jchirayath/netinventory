@@ -100,6 +100,16 @@ class TestParse(unittest.TestCase):
     def test_odd_frames_do_not_raise(self):
         for f in (b"", b"\x00" * 13, eth(BC, A, 0x0800, b"\x45"), eth(BC, A, 0x86DD, b"")):
             traffic.parse(f)
+        # every truncation of real frames (inet_ntoa raises OSError on short input)
+        for full in (dhcp(GW, "192.168.1.1", A, 2), arp(A, 1, "192.168.1.10", "192.168.1.1"),
+                     ra(GW, ll6(GW), 1800)):
+            for cut in range(len(full)):
+                traffic.parse(full[:cut])
+        # a DHCP option claiming 4 bytes with only 2 left
+        bad = dhcp(GW, "192.168.1.1", A, 2)
+        i = bad.index(bytes([54, 4]))
+        traffic.parse(bad[:i + 4])
+        run([bad[:i + 4], b"\xff" * 20])
 
     def test_eui64(self):
         self.assertEqual(traffic.eui64_mac(ll6(A)), A)
