@@ -303,7 +303,12 @@ Battery levels come from **Home Assistant** (every `battery` entity, so
 SmartThings, Zigbee and BLE sensors too), **Tuya / Smart Life** (locks,
 door and flood sensors), **Blink** (`ok` / `low` per battery camera and
 doorbell) and **Flume** (`set-cloud flume` with an API client id and secret
-from portal.flumewater.com). Labels map to percents: `low` = 10,
+from portal.flumewater.com) and the **WaterGuru** pool pod (`set-cloud
+waterguru` with Poolhound's URL and its pod read token: netinventory asks
+Poolhound's `GET /api/agent/pod`, which answers from the pull Poolhound
+already makes once a day, so WaterGuru's own API is never called from here;
+the pod counts as online if it reached WaterGuru in the last 48 hours).
+Labels map to percents: `low` = 10,
 `middle`/`medium` = 50, `ok`/`high` = 100.
 
 **Bluetooth sensors** (Govee thermometers and hygrometers) are heard
@@ -666,6 +671,7 @@ monitors and `battery_history.csv`.
 | **tuya** / SmartLife | Tuya IoT Cloud project → Access ID/Secret + region | name + MAC + IP. `home push --to tuya --rooms-only` | level or low/ok + online | direct |
 | **blink** | account email/password (+ 2FA) | camera and doorbell names, model, MAC + IP where Blink reports them; `blink-locate` learns the rest | ok/low, signal bars, online (camera and its sync module), last check-in | by MAC / IP / reference |
 | **flume** | API client id + secret (portal.flumewater.com) + login | bridge and sensor | sensor battery + connected | reference |
+| **waterguru** | Poolhound URL + pod read token (Key Vault `poolhound-pod-read-token`) | — | pod battery %, signal, last connection (online = seen in 48 h) | by MAC |
 | **govee-app** | Govee account email + password (`govee-login` for the emailed code) | — | leak sensors behind a hub: battery + online (live, unlike the developer API) | name |
 | **govee** | API key (Govee Home app → Profile → Settings → Apply for API Key) | app name + model; MAC + IP with LAN Control on | — | direct² / reference |
 | **smartthings** | Personal Access Token | device labels; MAC of LAN devices. `home push --to smartthings --rooms-only` | via Home Assistant | direct / reference |

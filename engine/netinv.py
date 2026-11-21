@@ -2267,7 +2267,7 @@ def battery_levels():
 
 # Battery reading providers as home.csv app keys (AppNames / Native).
 READING_APP = {"tuya": "smartlife", "govee-app": "govee", "ble": "govee",
-               "blink": "blink", "flume": "flume", "ha": "ha"}
+               "blink": "blink", "flume": "flume", "ha": "ha", "waterguru": "waterguru"}
 
 
 def find_home_row(device, mon, provider, master, home_rows):

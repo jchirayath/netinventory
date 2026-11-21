@@ -71,6 +71,13 @@ PROVIDERS = {
         ("email",    False, "Govee account email"),
         ("password", True,  "Govee account password"),
     ],
+    # The WaterGuru pod, read from Poolhound's GET /api/agent/pod (the battery,
+    # signal and last connection from Poolhound's daily WaterGuru pull), so
+    # WaterGuru's own once-or-twice-a-day API limit is never touched from here.
+    "waterguru": [
+        ("url",   False, "Poolhound URL (e.g. https://poolhound.example.net)"),
+        ("token", True,  "Poolhound pod read token (Key Vault secret poolhound-pod-read-token)"),
+    ],
     "kasa": [],   # local LAN protocol, no account needed
     "ha": [
         ("url",   False, "Home Assistant URL (e.g. http://192.168.1.204:8123)"),
@@ -1367,6 +1374,53 @@ def battery_flume(c):
     return out
 
 
+# The pod sleeps between readings and stays on Wi-Fi ~2 minutes a visit, and
+# Poolhound pulls once a day, so "online" means it reached WaterGuru recently,
+# not that it is on the network now.
+WATERGURU_ONLINE_HOURS = 48
+WATERGURU_NAME = "WaterGuru Pool Sensor"
+
+
+def _iso_age_hours(t, now=None):
+    """Hours since an ISO time ('2026-11-21T22:46:29.308Z'), or None."""
+    import datetime as dt
+    try:
+        when = dt.datetime.fromisoformat((t or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.astimezone()
+    now = now or dt.datetime.now(dt.timezone.utc)
+    return (now - when).total_seconds() / 3600
+
+
+def waterguru_readings(data, now=None):
+    """Poolhound's /api/agent/pod answer -> battery readings, one per pod."""
+    out = []
+    for p in (data or {}).get("pods") or []:
+        age = _iso_age_hours(p.get("last_connected"), now)
+        rssi = p.get("rssi")
+        model = "pod" + (f", signal {rssi} dBm" if rssi is not None else "") \
+            + (f" ({p['rssi_desc']})" if p.get("rssi_desc") else "")
+        mac = p.get("mac") or ""             # WaterGuru's wifiId: the MAC, no colons
+        if re.fullmatch(r"[0-9A-Fa-f]{12}", mac):
+            mac = ":".join(re.findall("..", mac))
+        out.append(_reading("waterguru", WATERGURU_NAME, p.get("battery_pct"),
+                            age is not None and age <= WATERGURU_ONLINE_HOURS,
+                            mac=_norm_mac(mac), model=model,
+                            seen=p.get("last_connected") or ""))
+    return out
+
+
+def battery_waterguru(c):
+    """The WaterGuru pod's battery, from Poolhound (one local-cost call)."""
+    req = urllib.request.Request(c["url"].rstrip("/") + "/api/agent/pod",
+                                 headers={"Authorization": f"Bearer {c['token']}",
+                                          "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return waterguru_readings(json.loads(r.read()))
+
+
 def ble_name(name):
     """A Bluetooth advertiser's name as the Govee app spells the device:
     'GVH5101_4670' / 'Govee_H5074_0447' / 'ihoment_H5043_7038' -> 'H5101_4670'."""
@@ -1423,7 +1477,8 @@ def battery_ble(_c=None, seconds=30):
 
 
 BATTERY_READERS = {"ha": battery_ha, "tuya": battery_tuya, "blink": battery_blink,
-                   "flume": battery_flume, "govee-app": battery_govee_app}
+                   "flume": battery_flume, "govee-app": battery_govee_app,
+                   "waterguru": battery_waterguru}
 
 
 def batteries(providers=None, log=print, ble=True):

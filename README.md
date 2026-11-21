@@ -69,7 +69,7 @@ port, vendor cloud or Bluetooth.
 <td valign="top">
 
 ### 🔋 Battery tracking
-Levels from Home Assistant, Tuya, Blink, Flume, Govee and Bluetooth sensors.
+Levels from Home Assistant, Tuya, Blink, Flume, Govee, WaterGuru (through Poolhound) and Bluetooth sensors.
 A change log with battery type and notes, replacements **detected
 automatically**, how long a set lasts and when the next change is due. Click a
 device for its level chart and every reading.
@@ -138,6 +138,7 @@ row, matched by MAC wherever the app reveals one.
 | **Home Assistant** | Every battery entity from any integration it runs, the device's MAC where HA knows it, and names; `home push --to ha` sets names and areas back | URL + long-lived token |
 | **Blink** | Each camera and doorbell: name, model, battery (OK / low), signal bars, online (including its sync module), last check-in; MAC and IP where Blink reports them, and `blink-locate` wakes each camera to learn the rest | account + 2FA code |
 | **Flume** | The water sensor and its bridge: battery level and whether each is connected | API client ID and secret + account |
+| **WaterGuru** (via Poolhound) | The pool pod: battery percent, Wi-Fi signal, MAC and last connection, from Poolhound's daily WaterGuru pull | Poolhound URL + its pod read token |
 | **Tuya / Smart Life** | App name, MAC and IP (from a local scan), battery and online; `home push --to tuya --rooms-only` files devices into rooms | Tuya IoT project ID and secret |
 | **Govee** | App name and model, with MAC and IP for devices with LAN Control on; the Govee account adds battery and online for leak sensors behind a hub | API key, or account + emailed code |
 | **SmartThings** | Device labels, the MAC of LAN devices; `home push --to smartthings --rooms-only` files devices into rooms | personal access token |

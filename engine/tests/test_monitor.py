@@ -415,6 +415,48 @@ class TestConnectorReadings(unittest.TestCase):
         self.assertEqual(connectors._tuya_level([{"code": "battery_state", "value": "low"}]), "low")
         self.assertIsNone(connectors._tuya_level([{"code": "switch_1", "value": True}]))
 
+    POD = {"pulled": "2026-01-01T09:00", "pods": [{
+        "pod_id": 7, "water_body": "Home", "mac": "aabbcc000009",
+        "last_connected": "2026-01-01T10:00:00.000Z", "battery_pct": 99.0,
+        "battery_status": "GREEN", "battery_left": "6 months left",
+        "rssi": -67, "rssi_desc": "Fair", "rssi_time": "2026-01-01T09:55:00.000Z"}]}
+
+    def test_waterguru_pod_reading(self):
+        now = dt.datetime(2026, 1, 2, 9, 0, tzinfo=dt.timezone.utc)
+        rd, = connectors.waterguru_readings(self.POD, now=now)
+        self.assertEqual((rd["provider"], rd["name"], rd["pct"], rd["online"]),
+                         ("waterguru", "WaterGuru Pool Sensor", 99, True))
+        self.assertEqual(rd["mac"], "AA:BB:CC:00:00:09")       # wifiId has no colons
+        self.assertEqual(rd["model"], "pod, signal -67 dBm (Fair)")
+        self.assertEqual(rd["seen"], "2026-01-01T10:00:00.000Z")
+
+    def test_waterguru_pod_offline_after_two_days_quiet(self):
+        later = dt.datetime(2026, 1, 3, 11, 0, tzinfo=dt.timezone.utc)
+        rd, = connectors.waterguru_readings(self.POD, now=later)
+        self.assertFalse(rd["online"])
+        empty = {"pods": [{"mac": "", "last_connected": "", "battery_pct": None}]}
+        rd, = connectors.waterguru_readings(empty)
+        self.assertEqual((rd["pct"], rd["online"], rd["mac"]), (None, False, ""))
+        self.assertEqual(connectors.waterguru_readings({}), [])
+
+    def test_waterguru_pod_matches_its_network_row_by_mac(self):
+        rows = [row("Pool Sensor", "AA:BB:CC:00:00:09", status="offline")]
+        rds = connectors.waterguru_readings(self.POD)
+        self.assertIsNotNone(monitor.match_reading(mon("Pool Sensor"), rows, rds))
+
+    def test_waterguru_reader_calls_poolhound_with_its_token(self):
+        import io
+        import json
+        seen = {}
+
+        def fake(req, timeout=None):
+            seen["url"], seen["auth"] = req.full_url, req.get_header("Authorization")
+            return io.BytesIO(json.dumps(self.POD).encode())
+        with mock.patch.object(connectors.urllib.request, "urlopen", fake):
+            got = connectors.battery_waterguru({"url": "https://ph.example/", "token": "t0k"})
+        self.assertEqual(seen, {"url": "https://ph.example/api/agent/pod", "auth": "Bearer t0k"})
+        self.assertEqual(len(got), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
