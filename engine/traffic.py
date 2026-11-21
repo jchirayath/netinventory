@@ -342,8 +342,8 @@ def _new_sender():
 
 
 def eui64_mac(ip6):
-    """The MAC inside an EUI-64 IPv6 address (fe80::da31:34ff:fecf:639c ->
-    D8:31:34:CF:63:9C), or '' for IPv4 and privacy/random addresses."""
+    """The MAC inside an EUI-64 IPv6 address (fe80::200:5eff:fe00:5304 ->
+    00:00:5E:00:53:04), or '' for IPv4 and privacy/random addresses."""
     if ":" not in (ip6 or ""):
         return ""
     try:
