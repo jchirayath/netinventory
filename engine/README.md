@@ -638,6 +638,15 @@ A device confirmed by the gateway (or seen on the wire when the gateway isn't us
 is `online`; one the gateway lists but isn't currently connected is `offline`; one
 only ever seen in an imported export and never confirmed live ages to `defunct`.
 
+**Forgetting a device.** A `defunct` row on the Devices page has a **forget** link
+(with `--allow-write`; the passcode from other devices). It sets the row's
+`Forgotten` date: every page, report, alert and the phone app leave the device
+out, and `audit.csv` records who did it. The row itself stays in `devices.csv`,
+because sync never deletes a scanned device; `Forgotten` syncs like a name, so the
+Pi and net.aspl.net forget it too. If the device is seen on the network again,
+`Forgotten` is cleared and it comes back with its old name. Only `defunct` devices
+can be forgotten: one seen in the last `stale_days` is too recent to hide.
+
 ## Credentials (macOS Keychain)
 
 On a Mac, secrets live in the macOS Keychain and are never written to a

@@ -535,6 +535,57 @@ class TestSlowSweep(unittest.TestCase):
         popen.assert_not_called()
 
 
+class TestForget(unittest.TestCase):
+    @staticmethod
+    def row(mac, status, **kw):
+        return {**{k: "" for k in netinv.FIELDS}, "MAC": mac, "Status": status, **kw}
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.patches = [mock.patch.object(netinv, n, os.path.join(d, f)) for n, f in
+                        (("MASTER", "devices.csv"), ("EVENTS_LOG", "events.csv"))]
+        self.patches.append(mock.patch.object(netinv, "write_reports", lambda m: None))
+        for p in self.patches:
+            p.start()
+        netinv.save_master({
+            "AA:BB:CC:00:00:01": self.row("AA:BB:CC:00:00:01", "defunct", Device="Old Plug",
+                                          LastSeen="2026-01-01"),
+            "AA:BB:CC:00:00:02": self.row("AA:BB:CC:00:00:02", "offline", Device="Lamp",
+                                          LastSeen="2026-11-20")})
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_forget_hides_a_defunct_device_everywhere(self):
+        code, body = netinv.forget_device("aa:bb:cc:00:00:01", today="2026-11-21")
+        self.assertEqual((code, body["forgotten"]), (200, "2026-11-21"))
+        master = netinv.load_master()
+        self.assertEqual(master["AA:BB:CC:00:00:01"]["Forgotten"], "2026-11-21")   # kept, for sync
+        self.assertNotIn("AA:BB:CC:00:00:01", netinv.shown(master))
+        macs = {d["MAC"] for d in netinv.api_payload("/api/devices")}
+        self.assertEqual(macs, {"AA:BB:CC:00:00:02"})
+        self.assertEqual(netinv.api_payload("/api/summary")["total"], 1)
+
+    def test_only_defunct_devices_can_be_forgotten(self):
+        code, body = netinv.forget_device("AA:BB:CC:00:00:02")
+        self.assertEqual(code, 409)
+        self.assertIn("offline", body["error"])
+        self.assertEqual(netinv.forget_device("AA:BB:CC:00:00:99")[0], 404)
+        self.assertEqual(netinv.load_master()["AA:BB:CC:00:00:02"]["Forgotten"], "")
+
+    def test_a_forgotten_device_that_returns_is_shown_again(self):
+        netinv.forget_device("AA:BB:CC:00:00:01")
+        master = netinv.load_master()
+        netinv.merge(master, [{"mac": "AA:BB:CC:00:00:01", "ip": "10.0.0.8", "vendor": "",
+                               "hostname": "", "source": "arp", "online": True}])
+        self.assertEqual(master["AA:BB:CC:00:00:01"]["Forgotten"], "")
+        self.assertEqual(master["AA:BB:CC:00:00:01"]["Device"], "Old Plug")
+
+
 class TestSaveKeepsConcurrentEdits(unittest.TestCase):
     def test_a_rename_made_during_a_scan_survives_its_save(self):
         import tempfile

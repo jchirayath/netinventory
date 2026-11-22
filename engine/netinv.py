@@ -134,7 +134,7 @@ def subnet_prefix(subnet=None):
 # AppNames: what each smart-home app calls this MAC ('tuya=Loft; smartthings=Fan
 # Light'), refreshed by cloud runs; it can differ from the friendly Device name.
 FIELDS = ["Device", "MAC", "IP", "Vendor", "Hostname", "Link", "Status",
-          "FirstSeen", "LastSeen", "Source", "Notes", "RSSI", "AppNames"]
+          "FirstSeen", "LastSeen", "Source", "Notes", "RSSI", "AppNames", "Forgotten"]
 TODAY = dt.date.today().isoformat()
 
 
@@ -218,11 +218,35 @@ def load_master():
 
 # What a person sets on a device. A long run (update, watch) keeps these if
 # someone changed them on disk while it ran (the room board, `netinv name`).
-USER_FIELDS = ("Device", "Notes")
+# Forgotten: the date someone forgot a defunct device (the dashboard's Forget).
+# The row stays, so a sync can't bring it back, but nothing shows it; the scan
+# seeing the device again clears it.
+USER_FIELDS = ("Device", "Notes", "Forgotten")
+
+
+def shown(master):
+    """master without the devices someone forgot."""
+    return OrderedDict((m, r) for m, r in master.items() if not r.get("Forgotten"))
+
+
+def forget_device(mac, today=None):
+    """Forget a defunct device (POST /api/forget). (HTTP code, JSON body).
+    Only a defunct one: something seen in the last STALE_DAYS is still live
+    enough that hiding it would hide a problem."""
+    master = load_master()
+    row = master.get(norm_mac(mac or ""))
+    if row is None:
+        return 404, {"error": "unknown MAC"}
+    if row["Status"] != "defunct":
+        return 409, {"error": f"only defunct devices can be forgotten; this one is {row['Status']}"}
+    row["Forgotten"] = today or dt.date.today().isoformat()
+    save_master(master)
+    write_reports(master)
+    return 200, {"ok": True, "mac": row["MAC"], "forgotten": row["Forgotten"]}
 
 
 def user_snapshot(rows):
-    """{MAC: (Device, Notes)} as loaded, to detect edits made during a run."""
+    """{MAC: (Device, Notes, Forgotten)} as loaded, to detect edits made during a run."""
     return {m: tuple(r[f] for f in USER_FIELDS) for m, r in rows.items()}
 
 
@@ -983,6 +1007,7 @@ def merge(master, sightings):
         if online:
             row["Status"] = "online"
             row["LastSeen"] = dt.date.today().isoformat()   # not TODAY: a watch runs for days
+            row["Forgotten"] = ""        # forgotten, but it came back: show it again
             seen_now.add(mac)
         else:
             row["Status"] = stale_status(row["LastSeen"])
@@ -1941,6 +1966,7 @@ def write_xlsx(master):
 
 def write_reports(master):
     prune_events()   # keep the join history bounded
+    master = shown(master)
     # group by device (unnamed -> each MAC is its own group)
     groups = OrderedDict()
     for row in sorted(master.values(),
@@ -3980,6 +4006,7 @@ tr.weak td{box-shadow:inset 3px 0 var(--weak)}
 tr.dim td{color:var(--faint)}
 .pill{background:var(--surface-2);border-radius:8px;padding:1px 6px;font-size:12px}
 .edit{cursor:pointer;opacity:.35;margin-left:6px}.edit:hover{opacity:1}
+.forget{cursor:pointer;margin-left:8px;font-size:.85em;color:var(--faint);text-decoration:underline dotted}.forget:hover{color:inherit}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .sig-good{color:var(--good)}.sig-fair{color:var(--fair)}.sig-weak{color:var(--weak);font-weight:600}
 tbody tr[data-mac]{cursor:pointer}
@@ -4086,7 +4113,8 @@ function pass(d){
   else{if(!(''+ (val(d,c)||'')).toLowerCase().includes(fv.toLowerCase()))return false}}
  return true}
 function cell(d,c){
- if(c.t=='status')return dot(d.Status)+esc(d.Status);
+ if(c.t=='status')return dot(d.Status)+esc(d.Status)+(WRITABLE&&d.Status=='defunct'
+  ?` <span class=forget title="forget this device: hide it everywhere until it shows up again" data-mac="${esc(d.MAC)}">forget</span>`:'');
  if(c.t=='sig')return sig(d);
  if(c.t=='mac')return `<span class=pill>${esc(d.MAC)}</span>`;
  if(c.k=='Device'){const base=d.Device?esc(d.Device):`<i>${esc(d.Hostname||'—')}</i>`;
@@ -4130,6 +4158,7 @@ function renderBody(){
    if(!col){n=0;html+=g.map(d=>rowHtml(d,(n++)%2==1)).join('')}}}
  t.innerHTML=html||`<tr><td colspan=${COLS.length} style=color:var(--faint);padding:12px>no devices match</td></tr>`;
  t.querySelectorAll('.edit[data-mac]').forEach(s=>s.onclick=e=>{e.stopPropagation();rename(s.dataset.mac)});
+ t.querySelectorAll('.forget[data-mac]').forEach(s=>s.onclick=e=>{e.stopPropagation();forget(s.dataset.mac)});
  t.querySelectorAll('tr[data-mac]').forEach(r=>r.onclick=()=>{
   if(!getSelection().toString())showHistory(r.dataset.mac)});
  t.querySelectorAll('tr.grp').forEach(r=>r.onclick=()=>{
@@ -4151,6 +4180,13 @@ async function rename(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
   if(!r.ok){const e=await r.json().catch(()=>({}));alert('Rename failed: '+(e.error||r.status));return}
   const j=await r.json();d.Device=j.name;renderBody()}
  catch(e){alert('Rename failed: '+e)}}
+async function forget(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
+ const label=d.Device||d.Hostname||mac;
+ if(!confirm(`Forget '${label}' (${mac})?\n\nIt is hidden from every page and report. If it ever shows up on the network again it comes back, with its name.`))return;
+ try{const r=await apiPost('/api/forget',{mac});
+  if(!r.ok){const e=await r.json().catch(()=>({}));alert('Forget failed: '+(e.error||r.status));return}
+  D=D.filter(x=>x!==d);shownTotal.total=Math.max(0,shownTotal.total-1);renderBody()}
+ catch(e){alert('Forget failed: '+e)}}
 function reset(){ST.q='';ST.group='';ST.sorts=[{k:'IP',dir:1}];ST.filt={};ST.weak=ST.off=ST.unnamed=ST.def=false;
  ST.collapsed={};q.value='';gb.value='';[cw,co,cu,cd].forEach(c=>c.classList.remove('on'));
  fr.querySelectorAll('[data-k]').forEach(el=>el.value='');render()}
@@ -5253,7 +5289,7 @@ API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
 
 def api_payload(path):
     """What GET <path> answers with, or None for an unknown path."""
-    master = load_master()
+    master = shown(load_master())
     enrich_vendors(master)
     if path == "/api/devices":
         return api_devices(master)
@@ -5358,7 +5394,7 @@ def make_server(args):
                      "/api/battery-delete": "delete", "/api/battery-device": "device"}
     # /api/traffic-run edits nothing, but it runs a capture over ssh with sudo
     # on another machine, so it takes the same gates as an edit.
-    WRITE_PATHS = ("/api/name", "/api/room", "/api/room-add", "/api/rename",
+    WRITE_PATHS = ("/api/name", "/api/forget", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
                    "/api/room-rename", "/api/traffic-run", *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
@@ -5611,6 +5647,8 @@ def make_server(args):
                     self._battery(BATTERY_PATHS[path], req)
                 elif path == "/api/name":
                     self._name(req)
+                elif path == "/api/forget":
+                    self._forget(req)
                 elif path == "/api/rename":
                     self._rename(req)
                 elif path in ("/api/type", "/api/app", "/api/delete"):
@@ -5915,6 +5953,10 @@ def make_server(args):
                   _json.dumps({"ok": True, "mac": row["MAC"],
                                "name": row["Device"]}).encode(),
                   "application/json")
+
+        def _forget(self, req):
+            code, body = forget_device(req.get("mac", ""))
+            _send(self, code, _json.dumps(body).encode(), "application/json")
 
     srv = http.server.ThreadingHTTPServer((args.host, args.port), Handler)
     hosts = HostCheck(args.host)

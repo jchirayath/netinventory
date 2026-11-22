@@ -253,6 +253,8 @@ footer .links { display: flex; gap: 20px; flex-wrap: wrap; }
           <li>Found through the router, a network sweep, SSDP and mDNS</li>
           <li>Smart-home clouds fill in what each app calls a device</li>
           <li>Unknown devices get a vendor lookup and a fingerprint</li>
+          <li>Click a device for 30 days of when it was online, and every event</li>
+          <li>Forget a device that has been gone for a month, until it comes back</li>
         </ul>
       </div>
       <img class="shot" src="img/web-devices.png" alt="The devices page: a table of 32 devices with status, address, category, Wi-Fi band, signal, vendor and when each was last seen" width="2800" height="1954" loading="lazy">
@@ -282,6 +284,9 @@ footer .links { display: flex; gap: 20px; flex-wrap: wrap; }
       <div><h3>Alerts that matter</h3><p>An email or notification when a new device joins, an address changes, or a device that was gone for a month comes back.</p></div>
       <div><h3>Watch the ones you care about</h3><p>Pick devices to monitor. You hear once when one stays offline or its battery runs low, and once when it recovers.</p></div>
       <div><h3>A companion app</h3><p>The same devices and batteries on your Mac and iPhone, with edits that need your passcode.</p></div>
+      <div><h3>What is using the network</h3><p>A short listen on the wire shows bandwidth by service, the devices broadcasting most, and misconfigurations like a repeater sending everything twice.</p></div>
+      <div><h3>Sensors that nap</h3><p>Some sensors are on Wi-Fi for two minutes a day. A small listener hears them join between scans, so they don't look dead.</p></div>
+      <div><h3>History for every device</h3><p>When a device came and went over the last month, drawn as a timeline, so a flaky connection is plain to see.</p></div>
     </div>
   </section>
 
@@ -291,7 +296,7 @@ footer .links { display: flex; gap: 20px; flex-wrap: wrap; }
     <div class="apps">
       <div><h3>Home Assistant</h3><p>Every battery from any integration it runs, and names. It can also set names and areas back.</p></div>
       <div><h3>Blink</h3><p>Each camera and doorbell: model, battery, signal, whether it and its sync module are online, and when it last checked in.</p></div>
-      <div><h3>Flume</h3><p>The water sensor and its bridge: battery level and whether each is connected.</p></div>
+      <div><h3>Flume and WaterGuru</h3><p>Flume's water sensor and bridge: battery and connection. WaterGuru's pool sensor: battery, signal and last check-in, read through Poolhound.</p></div>
       <div><h3>Tuya and Smart Life</h3><p>App names, addresses, battery and online state. It can file devices into their rooms.</p></div>
       <div><h3>Govee</h3><p>App names and models, plus battery and online state for leak sensors behind a hub.</p></div>
       <div><h3>SmartThings</h3><p>Device labels and network addresses. It can file devices into their rooms.</p></div>
@@ -301,9 +306,9 @@ footer .links { display: flex; gap: 20px; flex-wrap: wrap; }
     <h3 class="built">Built in today</h3>
     <dl class="builtin">
       <div><dt>Smart-home apps, through their APIs</dt>
-        <dd><ul><li>Home Assistant</li><li>Blink</li><li>Flume</li><li>Tuya and Smart Life</li><li>Govee (developer API)</li><li>Govee app account</li><li>SmartThings</li><li>Wyze</li><li>Apple (iCloud)</li></ul></dd></div>
+        <dd><ul><li>Home Assistant</li><li>Blink</li><li>Flume</li><li>Tuya and Smart Life</li><li>Govee (developer API)</li><li>Govee app account</li><li>SmartThings</li><li>Wyze</li><li>Apple (iCloud)</li><li>WaterGuru, through Poolhound</li></ul></dd></div>
       <div><dt>On your own network</dt>
-        <dd><ul><li>Kasa, no account needed</li><li>Network sweep and ARP</li><li>SSDP and UPnP</li><li>mDNS and Bonjour</li><li>Spotify Connect</li><li>Xfinity gateway's device list</li><li>Vendor lookup and fingerprinting</li></ul></dd></div>
+        <dd><ul><li>Kasa, no account needed</li><li>Network sweep and ARP</li><li>SSDP and UPnP</li><li>mDNS and Bonjour</li><li>Spotify Connect</li><li>Xfinity gateway's device list</li><li>Vendor lookup and fingerprinting</li><li>DHCP and ARP listener, for devices awake a few minutes</li><li>Traffic capture: bandwidth by service and broadcast problems</li></ul></dd></div>
       <div><dt>Over Bluetooth</dt>
         <dd><ul><li>Govee thermometers</li><li>Any device, for presence</li></ul></dd></div>
     </dl>

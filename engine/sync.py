@@ -10,8 +10,9 @@ Each file has a rule:
                        changed on one side takes that side's value; changed
                        on both, the side whose file was written last wins
   devices.csv          the same, but only the fields you curate (Device,
-                       Notes); scan results (IP, Status...) stay each copy's
-                       own, and a sync never deletes a scanned device
+                       Notes, Forgotten); scan results (IP, Status...) stay
+                       each copy's own, and a sync never deletes a scanned
+                       device (forgetting one sets Forgotten instead)
   monitor_state.json, events.csv, traffic.json
                        each copy's own
 
@@ -45,7 +46,7 @@ FILES = {
     "rooms.csv":           ("merge3", ("Room",), None, True),
     "types.csv":           ("merge3", ("Type",), None, True),
     "apps.csv":            ("merge3", ("Key",), None, True),
-    "devices.csv":         ("merge3", ("MAC",), ("Device", "Notes"), False),
+    "devices.csv":         ("merge3", ("MAC",), ("Device", "Notes", "Forgotten"), False),
     # only in scanner mode, from the scanner to the other copy
     "monitor_state.json":  ("push", (), None, False),
     "events.csv":          ("push", (), None, False),

@@ -77,6 +77,20 @@ class TestDevices(unittest.TestCase):
         out_m, _, _ = sync.merge_file("devices.csv", base, csvtext(DEV_HDR), base)
         self.assertEqual(len(rows(out_m)), 1)
 
+    def test_forgetting_a_device_travels_both_ways(self):
+        # A sync never deletes a scanned device, so forgetting one is a field,
+        # and the field syncs: forgotten on the Mac, forgotten on the Pi.
+        hdr = DEV_HDR + ["Forgotten"]
+        base = csvtext(hdr, ("Old", "AA:BB:CC:00:00:03", "", "defunct", "", ""))
+        mine = csvtext(hdr, ("Old", "AA:BB:CC:00:00:03", "", "defunct", "", "2026-11-21"))
+        out_m, out_t, _ = sync.merge_file("devices.csv", base, mine, base)
+        self.assertEqual(rows(out_t)[0]["Forgotten"], "2026-11-21")
+        self.assertEqual(rows(out_m)[0]["Forgotten"], "2026-11-21")
+        # the other copy, still on the old columns, gets the field added
+        out_m, out_t, _ = sync.merge_file("devices.csv", csvtext(DEV_HDR), mine,
+                                          csvtext(DEV_HDR, ("Old", "AA:BB:CC:00:00:03", "", "defunct", "")))
+        self.assertEqual(rows(out_t)[0]["Forgotten"], "2026-11-21")
+
 
 class TestScannerMode(unittest.TestCase):
     def test_scan_data_flows_from_scanner_edits_both_ways(self):

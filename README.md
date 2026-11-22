@@ -52,7 +52,8 @@ gave it. [See what each app gives you](#works-with-your-smart-home-apps).
 ### 🏷️ Names that stick
 One row per MAC. Names you give are never overwritten by a rescan; a device's
 wired and Wi-Fi MACs group under one name; devices gone 30+ days age out as
-`defunct`. Unknowns get an OUI vendor lookup and a port/banner fingerprint.
+`defunct`, and **forget** on a defunct row hides it everywhere until it shows up
+again. Unknowns get an OUI vendor lookup and a port/banner fingerprint.
 
 </td>
 </tr>
