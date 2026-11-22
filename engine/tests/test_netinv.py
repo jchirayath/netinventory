@@ -2,6 +2,7 @@
 All fixtures are synthetic (AA:BB:CC / 00:11:22 MACs, 10.x IPs) — no real
 network data. AA-prefixed MACs are locally-administered; 00/08-prefixed are
 treated as global-OUI for the addressing-bit tests."""
+import datetime as dt
 import io
 import json
 import re
@@ -571,7 +572,7 @@ class TestSaveKeepsConcurrentEdits(unittest.TestCase):
 class TestPresence(unittest.TestCase):
     def row(self, mac, status, **kw):
         r = {k: "" for k in netinv.FIELDS}
-        r.update(MAC=mac, Status=status, IP="10.0.0.1", **kw)
+        r.update({"MAC": mac, "Status": status, "IP": "10.0.0.1", **kw})
         return r
 
     def test_leave_and_back_events(self):
@@ -617,19 +618,50 @@ class TestPresence(unittest.TestCase):
                                    "C": {"Hostname": ("", "Roku")}})
         self.assertEqual(log.call_args.kwargs["kind"], "update")
 
-    def test_heard_join_counts_even_when_router_says_offline(self):
+    @staticmethod
+    def heard(mac, ip="10.0.0.31"):
+        return {"mac": mac, "ip": ip, "vendor": "", "hostname": "",
+                "source": "listen", "online": True}
+
+    def test_heard_join_refreshes_last_seen_but_router_keeps_status(self):
         # A pool sensor wakes for two minutes between polls: the listener
         # heard its DHCP, and by poll time the router lists it offline again.
+        # Anything on the LAN can send that packet, so it proves "here today"
+        # (LastSeen) but doesn't overrule the router or move the recorded IP.
         mac = "AA:BB:CC:00:00:40"
         master = {mac: self.row(mac, "offline", LastSeen="2026-11-12")}
         seen = netinv.merge(master, [
             {"mac": mac, "ip": "10.0.0.20", "vendor": "", "hostname": "sensor",
              "source": "router", "online": False},
-            {"mac": mac, "ip": "10.0.0.31", "vendor": "", "hostname": "",
-             "source": "listen", "online": True}])
+            self.heard(mac)])
+        self.assertEqual(seen, set())
+        self.assertEqual(master[mac]["Status"], "offline")
+        self.assertEqual(master[mac]["LastSeen"], dt.date.today().isoformat())
+        self.assertEqual(master[mac]["IP"], "10.0.0.20")
+
+    def test_heard_device_the_router_does_not_list_is_online(self):
+        mac = "AA:BB:CC:00:00:41"
+        master = {mac: self.row(mac, "offline", LastSeen="2026-11-12", IP="")}
+        seen = netinv.merge(master, [self.heard(mac)])
         self.assertEqual(seen, {mac})
         self.assertEqual(master[mac]["Status"], "online")
-        self.assertEqual(master[mac]["IP"], "10.0.0.31")
+        self.assertEqual(master[mac]["IP"], "10.0.0.31")      # a blank IP is filled
+
+    def test_heard_packet_cannot_create_a_device_or_move_an_ip(self):
+        known = "AA:BB:CC:00:00:42"
+        master = {known: self.row(known, "online", IP="10.0.0.5")}
+        netinv.merge(master, [self.heard("AA:BB:CC:00:00:99"), self.heard(known, "10.0.0.66")])
+        self.assertNotIn("AA:BB:CC:00:00:99", master)
+        self.assertEqual(master[known]["IP"], "10.0.0.5")
+        self.assertNotIn("listen", master[known]["Source"])
+
+    def test_a_poll_with_only_listener_sightings_is_blind(self):
+        # The Mac's own scan heard nothing; the Pi's listener still reports.
+        # That must not read as "every other device went offline".
+        self.assertTrue(netinv.poll_is_blind([]))
+        self.assertTrue(netinv.poll_is_blind([self.heard("AA:BB:CC:00:00:43")]))
+        self.assertFalse(netinv.poll_is_blind([self.heard("AA:BB:CC:00:00:43"),
+                                               {"mac": "AA:BB:CC:00:00:44", "source": "arp"}]))
 
     def test_listener_drain_hands_over_once(self):
         lst = netinv.JoinListener("pi")

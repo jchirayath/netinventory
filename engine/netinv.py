@@ -918,13 +918,23 @@ def merge(master, sightings):
     # offline even if it lingers in ARP.
     router_ran = any(s["source"] == "router" for s in sightings)
     router_online, router_offline, scan_seen = set(), set(), set()
-    # Heard announcing itself (DHCP/ARP) since the last poll: it was here, even
-    # if it has gone back to sleep and the router now lists it offline.
+    # Heard announcing itself (DHCP/ARP) since the last poll. Anything on the
+    # LAN can send an ARP or DHCP packet naming any MAC and IP, so a heard
+    # packet is a hint, never an authority: it can't create a device, move a
+    # recorded IP, or overrule the router. It refreshes LastSeen (a sleeper
+    # like a pool sensor stays on Wi-Fi ~2 minutes, between polls), and counts
+    # as online only when the router didn't say offline.
     heard = set()
 
     for s in sightings:
         mac = s["mac"]
         row = master.get(mac)
+        if s["source"] == "listen":
+            if row is not None:
+                heard.add(mac)
+                if not row["IP"] and s["ip"]:
+                    row["IP"] = s["ip"]
+            continue
         if row is None:
             row = {k: "" for k in FIELDS}
             row["MAC"] = mac
@@ -953,17 +963,19 @@ def merge(master, sightings):
 
         if s["source"] == "router":
             (router_online if s["online"] else router_offline).add(mac)
-        elif s["source"] == "listen":
-            heard.add(mac)
         elif s["online"]:
             scan_seen.add(mac)
 
     seen_now = set()
     for mac, row in master.items():
-        if mac in router_online or mac in heard:
+        if mac in router_online:
             online = True
         elif mac in router_offline:
-            online = False          # router says offline -> trust it over stale ARP
+            online = False          # router says offline -> trust it over stale ARP and the listener
+            if mac in heard:        # ...but it was heard here since the last poll
+                row["LastSeen"] = dt.date.today().isoformat()
+        elif mac in heard:
+            online = True           # the router doesn't list it; hearing it is all there is
         elif mac in scan_seen and not (router_ran and mac in router_offline):
             online = True           # on the wire but unknown to the gateway
         else:
@@ -975,6 +987,13 @@ def merge(master, sightings):
         else:
             row["Status"] = stale_status(row["LastSeen"])
     return seen_now
+
+
+def poll_is_blind(sightings):
+    """True when this machine's own scan heard nobody. The listener's packets
+    don't count: they come from another host, and merge() would read them as
+    "everything else went offline"."""
+    return not any(s["source"] != "listen" for s in sightings)
 
 
 def stale_status(last_seen):
@@ -2154,7 +2173,7 @@ def cmd_watch(args):
         # sweep tools failing): that says nothing about the devices. Leave
         # every status as it is instead of marking the house offline, logging
         # a 'leave' per device and alerting on each monitor half an hour on.
-        blind = not sightings
+        blind = poll_is_blind(sightings)
         if blind:
             warn(f"poll #{n}: the scan heard nothing on {SUBNET}; presence left unchanged")
             seen = set()
@@ -5154,7 +5173,10 @@ const $=id=>document.getElementById(id);
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 const SEV={high:'High',medium:'Medium',low:'Low',info:'Info'};
 const pill=s=>`<span class="sev ${esc(s)}">${SEV[s]||esc(s)}</span>`;
-const kb=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':(n||0)+' B';
+// Every count from traffic.json goes through num(): the file is synced between
+// machines, so a field is a number only once it has been made one here.
+const num=v=>{const x=Number(v);return Number.isFinite(x)?x:0};
+const kb=v=>{const n=num(v);return n>=1048576?(n/1048576).toFixed(1)+' MB':n>=1024?(n/1024).toFixed(1)+' KB':n+' B'};
 const nm=d=>d.name||d.mac+(d.private?' (private MAC)':'');
 const devcell=d=>`<b>${esc(nm(d))}</b>`+(d.name?`<div class=sub>${esc(d.mac)}</div>`:'');
 const when=s=>esc(String(s||'').replace('T',' ').slice(0,16));
@@ -5178,15 +5200,15 @@ function render(){
   $('body').innerHTML=`<div class=empty>Nothing has been captured yet. ${t.can_run&&WRITABLE?'Press <b>Run now</b>, or run':'Run'}
   <code>netinv traffic --via user@pi</code> on the scanning machine. Set <code>traffic_via</code> in
   <code>~/.netinv/config</code> to have <code>watch</code> take a sample every hour.</div>`;return}
- const tt=t.totals||{},g=(tt.broadcast||{}).kbps+(tt.multicast||{}).kbps;
- $('sum').innerHTML=`Listened ${Math.round(t.seconds)} s on ${esc(t.where)} at ${when(t.captured_at)}
-  · ${(t.frames||0).toLocaleString()} packets · broadcast + multicast ${g.toFixed(1)} kbit/s`;
+ const tt=t.totals||{},g=num((tt.broadcast||{}).kbps)+num((tt.multicast||{}).kbps);
+ $('sum').innerHTML=`Listened ${Math.round(num(t.seconds))} s on ${esc(t.where)} at ${when(t.captured_at)}
+  · ${num(t.frames).toLocaleString()} packets · broadcast + multicast ${g.toFixed(1)} kbit/s`;
  const bad=(t.devices||[]).filter(d=>d.worst!='info'),info=(t.devices||[]).filter(d=>d.worst=='info');
  let h='';
  h+=`<h2>Devices to look at (${bad.length})</h2>`;
  h+=bad.length?table([['Device'],['IP'],['Worst'],['Problems'],['Broadcasts/min',1]],bad.map(d=>
   `<tr><td>${devcell(d)}</td><td>${esc(d.ip)}</td><td>${pill(d.worst)}</td><td class=wrapc>${
-  d.issues.map(i=>`<a href="#i-${esc(i.kind)}">${esc(i.title)}</a>`).join('<br>')}</td><td class=num>${d.per_min}</td></tr>`))
+  d.issues.map(i=>`<a href="#i-${esc(i.kind)}">${esc(i.title)}</a>`).join('<br>')}</td><td class=num>${num(d.per_min)}</td></tr>`))
   :'<div class=empty>No device is misbehaving in this sample.</div>';
  if(info.length)h+=`<p class=ro>Also noted (no action needed): ${info.map(d=>esc(nm(d))).join(', ')}.</p>`;
  h+=`<h2>Issues (${(t.issues||[]).length})</h2>`;
@@ -5196,21 +5218,21 @@ function render(){
   ${i.devices.length?`<div>${i.devices.map(d=>`<span class=dev title="${esc(d.mac)}">${esc(nm(d))}</span>`).join('')}</div>`:''}
   <p>${esc(i.detail)}</p>${i.fix?`<p class=fix><b>Fix:</b> ${esc(i.fix)}</p>`:''}</div>`}).join('')
   ||'<div class=empty>None found in this sample.</div>';
- const gs=t.group_services||[],mx=Math.max(...gs.map(r=>r.kbps),.001);
+ const gs=t.group_services||[],mx=Math.max(...gs.map(r=>num(r.kbps)),.001);
  h+=`<div class=cols><div><h2>Broadcast &amp; multicast by service</h2>`+table(
   [['Service'],['kbit/s',1],[''],['Data',1],['Packets',1],['Devices',1]],gs.map(r=>
-  `<tr><td>${esc(r.service)}</td><td class=num>${r.kbps.toFixed(1)}</td><td><span class=meter style="width:${
-  Math.round(80*r.kbps/mx)}px"></span></td><td class=num>${kb(r.bytes)}</td><td class=num>${r.packets}</td><td class=num>${r.devices}</td></tr>`));
+  `<tr><td>${esc(r.service)}</td><td class=num>${num(r.kbps).toFixed(1)}</td><td><span class=meter style="width:${
+  Math.round(80*num(r.kbps)/mx)}px"></span></td><td class=num>${kb(r.bytes)}</td><td class=num>${num(r.packets)}</td><td class=num>${num(r.devices)}</td></tr>`));
  h+=`</div><div><h2>This machine's own traffic${t.iface?' ('+esc(t.iface)+')':''}</h2>`+table(
   [['Service'],['kbit/s',1],['Data',1],['Packets',1],['Peers',1]],(t.mine||[]).map(r=>
-  `<tr><td>${esc(r.service)}</td><td class=num>${r.kbps.toFixed(1)}</td><td class=num>${kb(r.bytes)}</td><td class=num>${r.packets}</td><td class=num>${r.peers}</td></tr>`));
+  `<tr><td>${esc(r.service)}</td><td class=num>${num(r.kbps).toFixed(1)}</td><td class=num>${kb(r.bytes)}</td><td class=num>${num(r.packets)}</td><td class=num>${num(r.peers)}</td></tr>`));
  h+=`</div></div><h2>Top broadcasters</h2>`+table(
   [['Device'],['IP'],['Per min',1],['Broadcast',1],['Multicast',1],['Main services']],(t.senders||[]).map(s=>
-  `<tr><td>${devcell(s)}</td><td>${esc(s.ip)}</td><td class=num>${s.per_min}</td><td class=num>${s.broadcast}</td><td class=num>${s.multicast}</td><td class=wrapc>${
-  s.services.map(x=>esc(x[0])+' '+x[1]).join(', ')}${s.via.length?`<div class=sub>heard via ${esc(s.via.join(', '))}</div>`:''}</td></tr>`));
- if((t.repeaters||[]).length)h+=`<p class=ro>${t.repeaters.map(r=>`${esc(nm(r))} repeated ${r.repeated} packets for ${r.for.length} other devices`).join('; ')} (not counted above).</p>`;
- if(t.converted)h+=`<p class=ro>${t.converted} broadcast/multicast packets arrived as unicast (the access point converts them per client); they're counted as group traffic.</p>`;
- if((t.duplicates||{}).frames)h+=`<p class=ro>${t.duplicates.frames} duplicate copies of the same packets (${kb(t.duplicates.bytes)}) are left out of every count.</p>`;
+  `<tr><td>${devcell(s)}</td><td>${esc(s.ip)}</td><td class=num>${num(s.per_min)}</td><td class=num>${num(s.broadcast)}</td><td class=num>${num(s.multicast)}</td><td class=wrapc>${
+  s.services.map(x=>esc(x[0])+' '+num(x[1])).join(', ')}${s.via.length?`<div class=sub>heard via ${esc(s.via.join(', '))}</div>`:''}</td></tr>`));
+ if((t.repeaters||[]).length)h+=`<p class=ro>${t.repeaters.map(r=>`${esc(nm(r))} repeated ${num(r.repeated)} packets for ${num((r.for||[]).length)} other devices`).join('; ')} (not counted above).</p>`;
+ if(t.converted)h+=`<p class=ro>${num(t.converted)} broadcast/multicast packets arrived as unicast (the access point converts them per client); they're counted as group traffic.</p>`;
+ if((t.duplicates||{}).frames)h+=`<p class=ro>${num(t.duplicates.frames)} duplicate copies of the same packets (${kb(t.duplicates.bytes)}) are left out of every count.</p>`;
  $('body').innerHTML=h;
  if(location.hash){const el=document.getElementById(location.hash.slice(1));if(el)el.scrollIntoView()}}
 function say(m,err){const e=$('msg');e.textContent=m;e.className=err?'err':'ok';if(!err)setTimeout(()=>{if(e.textContent==m)e.textContent=''},6000)}

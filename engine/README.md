@@ -172,6 +172,13 @@ traffic by service, this machine's own traffic and the top broadcasters.
   background, so polls aren't delayed.
 - Sync pushes `traffic.json` from the scanner to the Pi, so the Pi's dashboard and the
   read-only web copy show it too.
+- With `traffic_via` set, `watch` also keeps a DHCP/ARP listener running there (`listen
+  = no` turns it off), so a sensor that wakes for two minutes between polls is still
+  caught. Anything on the LAN can send those packets, so a heard packet is a hint, not
+  an authority. It updates the device's Last Seen, and it counts as online only when the
+  router doesn't list the device as offline. It never adds a device, never changes a
+  recorded IP (it only fills in a blank one), and a poll where only the listener heard
+  anything is treated as blind.
 
 **What one machine can see.** On a switched or Wi-Fi network, any machine hears every
 broadcast and multicast packet, so questions 2 and 3 are answered for the whole LAN. It
