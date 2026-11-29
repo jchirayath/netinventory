@@ -2315,6 +2315,20 @@ def battery_levels():
             if k != "_meta" and isinstance(v, dict) and v.get("battery")}
 
 
+def battery_status(device, mon, state):
+    """Whether a battery device answered the monitors' last pass: online
+    True / False / None (not checked: no enabled monitor, or never run) and,
+    when offline, since when (its last good check, else when it was first
+    missed). A Blink camera can say battery 'ok' and still be offline, and a
+    Tuya lock's level is its cloud's last cached one, so the page shows both."""
+    st = state.get(device)
+    if not mon or mon.get("Enabled", "yes") != "yes" or not isinstance(st, dict) or "up" not in st:
+        return {"online": None, "offline_since": ""}
+    up = bool(st["up"])
+    return {"online": up,
+            "offline_since": "" if up else st.get("last_ok") or st.get("missing_since", "")}
+
+
 # Battery reading providers as home.csv app keys (AppNames / Native).
 READING_APP = {"tuya": "smartlife", "govee-app": "govee", "ble": "govee",
                "blink": "blink", "flume": "flume", "ha": "ha", "waterguru": "waterguru"}
@@ -2463,10 +2477,12 @@ def api_batteries():
     devices = [d for d, m in mons.items()
                if m["BatteryBelow"] or d in levels or details[d]["type"] == "lock"]
     summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels)
+    state = monitor.load_state(MONITOR_STATE)
     for s in summaries:
         s.update(details.get(s["device"]) or battery_details(
             s["device"], None, levels.get(s["device"]), master, home_rows, device_rooms, rooms,
             apps))
+        s.update(battery_status(s["device"], mons.get(s["device"]), state))
     return {"devices": summaries,
             "log": sorted(log, key=lambda r: (r["Date"], r["Updated"]), reverse=True),
             "events": list(battery.EVENTS),
@@ -2481,6 +2497,10 @@ def api_battery(device):
     log = [r for r in battery.load_log(BATTERY_LOG) if r["Device"] == device]
     hist = [h for h in battery.load_history(BATTERY_HISTORY) if h["Device"] == device]
     summary = battery.summarize([device], log, hist, battery_levels())
+    if summary:
+        import monitor
+        mon = next((m for m in monitor.load(MONITORS_CSV) if m["Device"] == device), None)
+        summary[0].update(battery_status(device, mon, monitor.load_state(MONITOR_STATE)))
     return {"summary": summary[0] if summary else None,
             "log": sorted(log, key=lambda r: (r["Date"], r["Updated"]), reverse=True),
             "history": hist}
@@ -4930,6 +4950,7 @@ td.notes{white-space:normal;min-width:16rem}
 .ro{color:var(--muted);font-size:12px}
 svg.spark{vertical-align:middle}
 .sub{color:var(--muted);font-size:11.5px;margin-top:1px}
+.sub.low{color:var(--weak);font-weight:600}
 tr.grp td{background:var(--surface-2);font-weight:600;cursor:pointer}
 tr.grp .roll{font-weight:400;color:var(--muted);margin-left:10px}
 tr[data-dev]{cursor:pointer}
@@ -4997,10 +5018,19 @@ let B={devices:[],log:[],events:[]};
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
 function color(p){return p==null?'#64748b':p<=20?'#f87171':p<=50?'#fbbf24':'#34d399'}
-function lvl(s){if(s.pct==null)return '<span class=ro>no reading</span>';
+const cap=w=>w?w[0].toUpperCase()+w.slice(1):'';
+// '09:20' today, else the date
+const when=t=>!t?'':t.slice(0,10)==today()?t.slice(11,16):t.slice(0,10);
+// A battery can read OK while the device is offline (a Blink camera), so say both.
+function offline(s){return s.online===false?`<div class="sub low" title="did not answer the last check">offline`+
+ (s.offline_since?' since '+esc(when(s.offline_since)):'')+'</div>':''}
+function lvl(s){if(s.pct==null)return '<span class=ro>no reading</span>'+offline(s);
+ // Blink and Flume give a word, not a number: show the word, not a made-up 100%.
+ if(s.coarse)return `<span class="${s.pct<=20?'low':''}" style="color:${color(s.pct)}" `+
+  `title="${esc(s.app_label||'This app')} reports only ${esc(s.label)}, not a percentage">${esc(cap(s.label))}</span>`+offline(s);
  const lab=s.label&&s.label!=String(s.pct)?` <span class=ro>${esc(s.label)}</span>`:'';
  return `<span class=lvl><i style="width:${s.pct}%;background:${color(s.pct)}"></i></span>`+
-  `<span class="${s.pct<=20?'low':''}">${s.pct}%</span>${lab}`}
+  `<span class="${s.pct<=20?'low':''}">${s.pct}%</span>${lab}`+offline(s)}
 function spark(tr){if(!tr||tr.length<2)return '';const w=80,h=18;
  const pts=tr.map((p,i)=>`${(i/(tr.length-1)*w).toFixed(1)},${(h-p.pct/100*h).toFixed(1)}`).join(' ');
  return `<svg class=spark width=${w} height=${h} aria-label="level trend"><polyline fill=none stroke="${color(tr[tr.length-1].pct)}" stroke-width=1.5 points="${pts}"/></svg>`}
@@ -5073,8 +5103,9 @@ function rowHtml(s){
   `<td>${s.days_since??'-'}</td><td>${s.avg_days?s.avg_days+'d':'-'}</td><td>${due(s)}</td>`+
   `<td>${WRITABLE?`<button class=btn data-log="${esc(s.device)}">Log change</button>`:''}</td></tr>`}
 function render(){
- const lowN=B.devices.filter(s=>s.pct!=null&&s.pct<=20).length;
- sum.innerHTML=`<b>${B.devices.length}</b> battery devices · <span class=${lowN?'low':''}>${lowN} at or below 20%</span> · ${B.log.length} logged changes`;
+ const lowN=B.devices.filter(s=>s.pct!=null&&s.pct<=20).length,offN=B.devices.filter(s=>s.online===false).length;
+ sum.innerHTML=`<b>${B.devices.length}</b> battery devices · <span class=${lowN?'low':''}>${lowN} at or below 20%</span>`+
+  (offN?` · <span class=low>${offN} offline</span>`:'')+` · ${B.log.length} logged changes`;
  const rows=B.devices.filter(s=>pass([s.device,s.name,s.room,s.type,s.app_label,s.model,s.battery].join(' ')));
  const g=gb.value;let html='';
  if(!g)html=rows.map(rowHtml).join('');

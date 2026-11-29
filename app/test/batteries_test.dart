@@ -27,6 +27,24 @@ void main() {
     expect(batteryLevelText(devices[2]), 'no reading');
   });
 
+  test('a word-only level shows the word, not a percentage', () {
+    final blink = {'pct': 100, 'label': 'ok', 'coarse': true};
+    expect(batteryLevelText(blink), 'OK');
+    expect(batteryLevelText({'pct': 10, 'label': 'low', 'coarse': true}), 'Low');
+    expect(batteryCoarse(blink), isTrue);
+    expect(batteryCoarse(devices[1]), isFalse);
+  });
+
+  test('offline text: time today, date before, nothing when online or unchecked', () {
+    final cam = {'online': false, 'offline_since': '2026-11-29T09:20:56'};
+    expect(batteryOfflineText(cam, '2026-11-29'), 'offline since 09:20');
+    expect(batteryOfflineText(cam, '2026-11-30'), 'offline since 2026-11-29');
+    expect(batteryOfflineText({'online': false, 'offline_since': ''}, '2026-11-29'), 'offline');
+    expect(batteryOfflineText({'online': true}, '2026-11-29'), '');
+    expect(batteryOfflineText({'online': null}, '2026-11-29'), '');
+    expect(batteryOfflineText(devices[0], '2026-11-29'), '');
+  });
+
   test('filter matches device and battery type, keeps order', () {
     expect(filterBatteries(devices, '').length, 3);
     expect(filterBatteries(devices, 'aa').map((d) => d['device']),

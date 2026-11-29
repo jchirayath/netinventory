@@ -198,8 +198,12 @@ def summarize(devices, log_rows, history_rows, levels, today=None):
         lv = levels.get(dev) or {}
         next_due = ((dt.date.fromisoformat(last) + dt.timedelta(days=avg)).isoformat()
                     if last and avg else "")
+        label = str(lv.get("label", "") or "")
         out.append({
-            "device": dev, "pct": lv.get("pct"), "label": lv.get("label", ""),
+            "device": dev, "pct": lv.get("pct"), "label": label,
+            # Blink says only 'ok'/'low', Flume 'high'/'medium'/'low': pct is a
+            # stand-in for sorting and colour, so show the word, not '100%'.
+            "coarse": bool(label) and not label.replace(".", "", 1).isdigit(),
             "provider": lv.get("provider", ""), "at": lv.get("at", ""),
             "battery": typ, "last_changed": last,
             "days_since": _days(last, today) if last else None,

@@ -132,12 +132,29 @@ List groupBatteries(List<Map> devices, String groupBy, {Set<String> collapsed = 
   ];
 }
 
-/// "84%", "10% (low)", or "no reading".
+/// "84%", "10% (low)", or "no reading". Blink and Flume report only a word
+/// ([s]['coarse']): that word, "OK" or "Low", never a made-up "100%".
 String batteryLevelText(Map s) {
   final p = batteryPct(s);
   if (p == null) return 'no reading';
   final label = '${s['label'] ?? ''}';
+  if (s['coarse'] == true && label.isNotEmpty) {
+    return label.length <= 2 ? label.toUpperCase() : label[0].toUpperCase() + label.substring(1);
+  }
   return label.isNotEmpty && label != '$p' ? '$p% ($label)' : '$p%';
+}
+
+/// True when the level is only a word, so a bar would mislead.
+bool batteryCoarse(Map s) => s['coarse'] == true && batteryPct(s) != null;
+
+/// "offline since 09:20" (today) / "offline since 2026-11-24", "offline",
+/// or '' when online or not checked. A camera can read OK and be offline.
+String batteryOfflineText(Map s, String today) {
+  if (s['online'] != false) return '';
+  final t = '${s['offline_since'] ?? ''}';
+  if (t.length < 10) return 'offline';
+  final day = t.substring(0, 10);
+  return 'offline since ${day == today && t.length >= 16 ? t.substring(11, 16) : day}';
 }
 
 /// True when the expected next change ([s]['next_due'], YYYY-MM-DD) is
@@ -437,6 +454,13 @@ class _BatteriesTabState extends State<BatteriesTab> {
                   style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: .55))),
             const SizedBox(height: 10),
             _levelBar(s, width: 220),
+            if (batteryOfflineText(s, isoDate(DateTime.now())).isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(batteryOfflineText(s, isoDate(DateTime.now())),
+                    style: TextStyle(
+                        fontSize: 12.5, color: Brand.weak, fontWeight: FontWeight.w700)),
+              ),
             const SizedBox(height: 10),
             _kv('Room', '${s['room'] ?? ''}'),
             _kv('Type', '${s['type'] ?? ''}'),
@@ -571,18 +595,21 @@ class _BatteriesTabState extends State<BatteriesTab> {
     final p = batteryPct(s);
     final color = batteryColor(p);
     return Row(mainAxisSize: MainAxisSize.min, children: [
-      ClipRRect(
-        borderRadius: BorderRadius.circular(4),
-        child: SizedBox(
-          width: width,
-          height: 8,
-          child: LinearProgressIndicator(
-            value: (p ?? 0) / 100,
-            backgroundColor: Brand.line,
-            valueColor: AlwaysStoppedAnimation(color),
-          ),
-        ),
-      ),
+      // A word-only level ('OK') gets no bar: a full one would claim 100%.
+      batteryCoarse(s)
+          ? SizedBox(width: width)
+          : ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: SizedBox(
+                width: width,
+                height: 8,
+                child: LinearProgressIndicator(
+                  value: (p ?? 0) / 100,
+                  backgroundColor: Brand.line,
+                  valueColor: AlwaysStoppedAnimation(color),
+                ),
+              ),
+            ),
       const SizedBox(width: 8),
       Text(batteryLevelText(s),
           style: TextStyle(
@@ -696,8 +723,11 @@ class _BatteriesTabState extends State<BatteriesTab> {
                     final s = row;
                     final due = batteryDue(s, today);
                     final last = '${s['last_changed'] ?? ''}';
-                    // Where and what first, so two 'Garage door' locks read differently.
+                    final off = batteryOfflineText(s, today);
+                    // Offline first (an OK battery can hide it), then where and
+                    // what, so two 'Garage door' locks read differently.
                     final sub = [
+                      if (off.isNotEmpty) off,
                       if ('${s['room'] ?? ''}'.isNotEmpty && _groupBy != 'room') '${s['room']}',
                       if ('${s['app_label'] ?? ''}'.isNotEmpty && _groupBy != 'app_label')
                         '${s['app_label']}',
@@ -733,9 +763,12 @@ class _BatteriesTabState extends State<BatteriesTab> {
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                         fontSize: 11.5,
-                                        color: due
-                                            ? Brand.fair
-                                            : cs.onSurface.withValues(alpha: .45))),
+                                        fontWeight: off.isNotEmpty ? FontWeight.w600 : null,
+                                        color: off.isNotEmpty
+                                            ? Brand.weak
+                                            : due
+                                                ? Brand.fair
+                                                : cs.onSurface.withValues(alpha: .45))),
                               ],
                             ),
                           ),

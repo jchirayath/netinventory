@@ -192,6 +192,46 @@ class TestApiBatteries(unittest.TestCase):
                 self.assertIn(k, s)
         self.assertEqual(got["Garage door"]["name"], "Garage Door Lock")
 
+    def test_offline_and_word_only_levels(self):
+        """A Blink camera reading 'ok' while offline says both; a word level
+        is marked coarse; a numeric one is not; no check means online None."""
+        import monitor
+        with tempfile.TemporaryDirectory() as d:
+            paths = {k: os.path.join(d, v) for k, v in {
+                "BATTERY_LOG": "battery_log.csv", "BATTERY_HISTORY": "battery_history.csv",
+                "MONITORS_CSV": "monitors.csv", "MONITOR_STATE": "monitor_state.json",
+                "HOME_CSV": "home.csv", "ROOMS_CSV": "rooms.csv", "APP_ROOMS_CSV": "app_rooms.csv",
+                "APPS_CSV": "apps.csv", "MASTER": "devices.csv"}.items()}
+            m = lambda dev, **kw: {**{k: "" for k in monitor.FIELDS}, "Device": dev,  # noqa: E731
+                                   "Enabled": "yes", "BatteryBelow": "20", "OfflineAfter": "1d", **kw}
+            monitor.save(paths["MONITORS_CSV"], [m("Garbage Door"), m("Front Door"), m("Lock"),
+                                                 m("Sensor"), m("Old Cam", Enabled="no")])
+            ok = {"pct": 100, "label": "ok", "provider": "blink"}
+            with open(paths["MONITOR_STATE"], "w") as f:
+                json.dump({"Garbage Door": {"battery": ok, "up": False,
+                                            "last_ok": "2026-11-29T09:20:56"},
+                           "Front Door": {"battery": {"pct": 82, "label": "82", "provider": "ha"},
+                                          "up": True, "last_ok": "2026-11-29T12:30:45"},
+                           "Sensor": {"battery": {"pct": 50, "label": "50", "provider": "tuya"}},
+                           # never seen up since the monitor began: when it was first missed
+                           "Lock": {"battery": {"pct": 100, "label": "high", "provider": "tuya"},
+                                    "up": False, "missing_since": "2026-11-10T23:19:27"},
+                           "Old Cam": {"battery": ok, "up": False, "last_ok": "2026-10-01T00:00:00"}},
+                          f)
+            with mock.patch.multiple(netinv, **paths):
+                got = {s["device"]: s for s in netinv.api_batteries()["devices"]}
+                one = netinv.api_battery("Garbage Door")["summary"]
+        g = got["Garbage Door"]
+        self.assertEqual((g["online"], g["offline_since"], g["coarse"]),
+                         (False, "2026-11-29T09:20:56", True))
+        self.assertEqual((one["online"], one["offline_since"]), (False, "2026-11-29T09:20:56"))
+        self.assertEqual((got["Front Door"]["online"], got["Front Door"]["offline_since"],
+                          got["Front Door"]["coarse"]), (True, "", False))
+        self.assertEqual((got["Lock"]["online"], got["Lock"]["offline_since"]),
+                         (False, "2026-11-10T23:19:27"))
+        self.assertIsNone(got["Sensor"]["online"])        # never checked
+        self.assertIsNone(got["Old Cam"]["online"])       # monitor switched off: stale state
+
 
 class TestSetDetails(unittest.TestCase):
     """set_battery_details: naming devices nothing describes (Flume sensor,
