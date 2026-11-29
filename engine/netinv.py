@@ -128,6 +128,9 @@ TRUSTED_PROXIES = _cfg("trusted_proxies", "NETINV_TRUSTED_PROXIES", "")
 # X-Auth-Request-Groups the proxy adds. Believed only from trusted_proxies
 # (an explicit entry, not loopback). Unset, only this machine edits.
 EDITOR_GROUPS = _cfg("editor_groups", "NETINV_EDITOR_GROUPS", "")
+# Where a view-only visitor can sign in again, '{rd}' for the page to return
+# to (net.aspl.net: oauth2-proxy's sign_out, which comes back through sign-in).
+SIGNIN_URL = _cfg("signin_url", "NETINV_SIGNIN_URL", "")
 
 
 def subnet_prefix(subnet=None):
@@ -5337,6 +5340,22 @@ def api_payload(path):
 # The pages' read-only hints say how to make them writable; a static copy
 # never can be, so they say where the snapshot came from instead.
 VIEW_ONLY_NOTE = "View only: changes need a sign-in in the netinventory editors group."
+
+
+def view_only_note(who="", page_url=""):
+    """The view-only line for a visitor who may not edit: who they are
+    signed in as, if anyone, and, when the site has a sign-in
+    (NETINV_SIGNIN_URL, '{rd}' standing for the page to come back to), a link
+    to sign in again. A sign-in from before someone joined the editors group
+    carries no groups, and without the link the page offered no way out."""
+    import html as _h
+    from urllib.parse import quote
+    note = (f"View only: your sign-in ({_h.escape(who)}) doesn't show the netinventory "
+            "editors group. If you were added recently, sign in again." if who else VIEW_ONLY_NOTE)
+    if SIGNIN_URL:
+        href = SIGNIN_URL.replace("{rd}", quote(page_url, safe=""))
+        note += f' <a href="{_h.escape(href)}">{"Sign in again" if who else "Sign in"}</a>'
+    return note
 _RO_HINTS = ("Read-only: start with\n <code>netinv serve --allow-write</code> to move devices.",
              "Read-only: start the server with --allow-write to log changes here, "
              "or use: netinv battery log \"<device>\"")
@@ -5494,9 +5513,15 @@ def make_server(args):
                     "/traffic": (_TRAFFIC_PAGE, "traffic")}.get(path)
             if page:
                 # inject whether this visitor may edit, so the UI shows edit controls
-                html = (render_page(*page, writable=True) if self._may_edit()
-                        else render_page(*page, ro_note=VIEW_ONLY_NOTE) if allow_write
-                        else render_page(*page))
+                if self._may_edit():
+                    html = render_page(*page, writable=True)
+                elif allow_write:
+                    # Host is one hosts.ok accepted; a sign-in URL means https (betty)
+                    who = signed_in(self.client_address[0], self.headers)[0]
+                    note = view_only_note(who, f"https://{self.headers.get('Host', '')}{self.path}")
+                    html = render_page(*page, ro_note=note)
+                else:
+                    html = render_page(*page)
                 _send(self, 200, html.encode(), "text/html; charset=utf-8")
                 return
             if path == "/api/me":

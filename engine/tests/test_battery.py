@@ -646,6 +646,23 @@ class TestServer(_ServerCase):
             self.assertIn("const WRITABLE=false", self.get(page, viewer), page)
         self.assertIn(netinv.VIEW_ONLY_NOTE, self.get("/batteries", viewer))
         self.assertIn(netinv.VIEW_ONLY_NOTE, self.get("/rooms", viewer))
+        self.assertNotIn("Sign in", self.get("/batteries", viewer))   # no sign-in configured
+
+    def test_view_only_page_offers_a_sign_in(self):
+        """A sign-in without the editors group (one from before joining it)
+        says who, and links to sign in again, coming back to the same page."""
+        signin = "https://ssh.aspl.net/oauth2/sign_out?rd={rd}"
+        self.start(**self.PROXY)
+        with mock.patch.object(netinv, "SIGNIN_URL", signin):
+            page = self.get("/batteries", {"X-Forwarded-For": "10.0.0.5",
+                                           "X-Auth-Request-Email": "jacobc@aspl.net"})
+            anon = self.get("/rooms", {"X-Forwarded-For": "10.0.0.5"})
+        self.assertIn("your sign-in (jacobc@aspl.net)", page)
+        self.assertRegex(page, r'href="https://ssh\.aspl\.net/oauth2/sign_out\?rd=https%3A%2F%2F'
+                               r'127\.0\.0\.1%3A\d+%2Fbatteries">Sign in again</a>')
+        self.assertIn(netinv.VIEW_ONLY_NOTE, anon)
+        self.assertIn(">Sign in</a>", anon)
+        self.assertIn("&lt;b&gt;", netinv.view_only_note("<b>@x"))     # escaped
 
     def test_client_key(self):
         self.assertEqual(netinv._client_key("127.0.0.1", {"X-Forwarded-For": "1.2.3.4, 10.0.0.9"}),
