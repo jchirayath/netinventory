@@ -4755,7 +4755,7 @@ def _client_key(addr, headers):
 
 
 def _trusted_proxy(addr):
-    return addr in ("127.0.0.1", "::1") or _proxy_vouches(addr)
+    return addr in ("127.0.0.1", "::1") or _in_trusted(addr)
 
 
 def _local_client(addr, headers=None):
@@ -4769,24 +4769,45 @@ def _local_client(addr, headers=None):
     return addr in ("127.0.0.1", "::1")
 
 
-def _proxy_vouches(addr):
-    """True when addr is a sign-in proxy listed in trusted_proxies. Loopback
-    doesn't count: the Pi's Caddy forwards LAN clients from loopback and
-    passes their own headers through, so they could claim any identity."""
+def _in_trusted(addr, single_hosts_only=False):
     import ipaddress
     try:
         ip = ipaddress.ip_address(addr)
-        return any(ip in ipaddress.ip_network(n.strip(), strict=False)
-                   for n in TRUSTED_PROXIES.split(",") if n.strip())
     except ValueError:
         return False
+    for n in TRUSTED_PROXIES.split(","):
+        try:
+            net = ipaddress.ip_network(n.strip(), strict=False) if n.strip() else None
+        except ValueError:
+            continue
+        if net is None or (single_hosts_only and net.num_addresses != 1):
+            continue
+        if ip in net:
+            return True
+    return False
+
+
+def _proxy_vouches(addr):
+    """True when addr is a sign-in proxy: an entry in trusted_proxies that
+    names one host (a range is fine for X-Forwarded-For, but an identity is
+    believed only from the one proxy that sets it, not from every container
+    on a network). Loopback doesn't count: the Pi's Caddy forwards LAN
+    clients from loopback and passes their own headers through."""
+    return _in_trusted(addr, single_hosts_only=True)
+
+
+_IDENTITY_HEADERS = ("X-Auth-Request-Email", "X-Auth-Request-User", "X-Auth-Request-Groups")
 
 
 def signed_in(addr, headers):
     """(email, groups) the sign-in proxy vouches for, or ('', set()). The
     proxy (Caddy on betty) strips these headers from what clients send and
-    sets them from the Entra session, so they're believed only from it."""
+    sets them from the Entra session, so they're believed only from it, and
+    not at all when any of them comes twice (something added its own)."""
     if headers is None or not _proxy_vouches(addr):
+        return "", set()
+    get_all = getattr(headers, "get_all", None)
+    if get_all and any(len(get_all(h) or []) > 1 for h in _IDENTITY_HEADERS):
         return "", set()
     email = (headers.get("X-Auth-Request-Email") or headers.get("X-Auth-Request-User")
              or "").strip()

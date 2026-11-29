@@ -562,6 +562,26 @@ class TestServer(_ServerCase):
         self.assertEqual(netinv.signed_in("127.0.0.1", {"X-Auth-Request-Email": "a@b"}),
                          ("", set()))
 
+    def test_identity_believed_only_from_a_single_host_entry(self):
+        # A range (e.g. a whole Docker network) is fine for X-Forwarded-For,
+        # but any container in it could claim an identity: not believed.
+        h = {"X-Auth-Request-Email": "kid@aspl.net", "X-Auth-Request-Groups": "g"}
+        with mock.patch.object(netinv, "TRUSTED_PROXIES", "172.16.0.0/12"):
+            self.assertEqual(netinv.signed_in("172.30.0.3", h), ("", set()))
+            self.assertTrue(netinv._trusted_proxy("172.30.0.3"))     # XFF still believed
+        with mock.patch.object(netinv, "TRUSTED_PROXIES", "172.16.0.0/12, 172.30.0.3"):
+            self.assertEqual(netinv.signed_in("172.30.0.3", h), ("kid@aspl.net", {"g"}))
+            self.assertEqual(netinv.signed_in("172.30.0.9", h), ("", set()))
+
+    def test_duplicated_identity_header_is_not_believed(self):
+        import email.message
+        h = email.message.Message()
+        h["X-Auth-Request-Email"] = "kid@aspl.net"
+        h["X-Auth-Request-Groups"] = "other"
+        h["X-Auth-Request-Groups"] = "g"
+        with mock.patch.object(netinv, "TRUSTED_PROXIES", "172.30.0.3"):
+            self.assertEqual(netinv.signed_in("172.30.0.3", h), ("", set()))
+
     def test_api_me(self):
         self.start(**self.PROXY)
         self.assertEqual(json.loads(self.get("/api/me")), {"can_edit": True, "user": ""})

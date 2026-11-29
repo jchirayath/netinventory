@@ -124,11 +124,16 @@ ok "running; gates still in place"
 # trusts that network's X-Forwarded-For, every visitor shares Caddy's address,
 # and a stranger's wrong tokens would lock the Pi's agent out.
 tp="$("${SSH[@]}" "$HOST_IP" "sudo docker exec podcast-netinventory-1 printenv NETINV_TRUSTED_PROXIES" 2>/dev/null || true)"
-[[ -n "$tp" ]] || die "NETINV_TRUSTED_PROXIES is not set in the container: set it in $STACK/compose.yml (the docker networks, e.g. 172.16.0.0/12)"
+[[ -n "$tp" ]] || die "NETINV_TRUSTED_PROXIES is not set in the container: set it in $STACK/compose.yml to caddy's fixed address on netinv_edge (e.g. 172.30.0.3)"
 ok "per-visitor lockouts (trusted proxies: $tp)"
 # Who may edit: the Entra group(s) whose members Caddy vouches for. Unset, the
 # site still works but nobody can edit there (safe, but surely a mistake).
 eg="$("${SSH[@]}" "$HOST_IP" "sudo docker exec podcast-netinventory-1 printenv NETINV_EDITOR_GROUPS" 2>/dev/null || true)"
+# serve believes who signed in only from a one-host entry (caddy's address);
+# with only ranges listed, nobody could edit. Say so rather than ship that.
+if [[ -n "$eg" ]] && ! tr ',' '\n' <<<"$tp" | grep -qE '^ *[0-9.]+(/32)? *$'; then
+  die "NETINV_TRUSTED_PROXIES ($tp) names no single address: list caddy's own (172.30.0.3), or editors can't edit"
+fi
 if [[ -n "$eg" ]]; then ok "edits for the editors group ($eg)"
 else echo "  ! NETINV_EDITOR_GROUPS is not set in $STACK/compose.yml: net.aspl.net is view only for everyone" >&2; fi
 echo "  https://$SITE/batteries"
