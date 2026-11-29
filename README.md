@@ -101,9 +101,9 @@ an edit on any copy reaches the others.
 <td valign="top">
 
 ### 🔐 Secure by default
-Read-only unless you turn edits on; edits from other devices need a passcode,
-stored only as a salted scrypt hash, with a per-client lockout. Every edit and
-wrong passcode goes in an audit trail. Security headers on every page; CI
+Read-only unless you turn edits on; then only this machine and the people
+in your Entra "netinventory editors" group can edit, and everyone else can
+look. Every edit goes in an audit trail. Security headers on every page; CI
 blocks committing network data or a real MAC.
 
 </td>
@@ -228,11 +228,12 @@ python3 -m unittest discover -s tests   # tests (stdlib only)
 cd engine && python3 -m venv .venv
 ./.venv/bin/python -m pip install -e '.[all]'
 ./.venv/bin/netinv update --scan --cloud
-./.venv/bin/netinv set-passcode              # then: netinv serve --lan --allow-write
+./.venv/bin/netinv serve --lan --allow-write
 ```
 
-`serve --lan` shares the dashboard with your network; with `--allow-write`,
-edits from any device but this one need the passcode. Editing is off by
+`serve --lan` shares the dashboard with your network. With `--allow-write`,
+this machine can edit; other devices on the LAN see it view only, and edits
+from elsewhere come through the web copy, signed in with Entra. Editing is off by
 default, and the write path sends no CORS header, so other sites can't reach it.
 Full engine docs: [`engine/README.md`](engine/README.md).
 

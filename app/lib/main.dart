@@ -1,7 +1,7 @@
 // netinventory — macOS/iOS companion. Reads the JSON API served by
 // `netinv serve` (default http://127.0.0.1:8787). On iPhone, point Host at the
-// agent's LAN IP (`netinv serve --lan`); edits from there need its passcode.
-// The host and passcode are remembered (settings.dart).
+// agent's LAN IP (`netinv serve --lan`). Whether this user may edit comes
+// from the agent (/api/me); the host is remembered (settings.dart).
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
@@ -181,6 +181,7 @@ class _HomePageState extends State<HomePage> {
   String? _boardError;
   List<dynamic> _monitors = [];
   List<dynamic> _events = [];
+  bool _canEdit = true; // from /api/me; an older agent lets the server decide
   String _filter = '';
   String? _error;
   bool _loading = false;
@@ -240,8 +241,6 @@ class _HomePageState extends State<HomePage> {
     _auth = auth;
     _needSignIn = false;
     _api = Api(host,
-        passcode: s.passcode,
-        onPasscode: (p) => s.savePasscode(p),
         bearer: auth?.token,
         onSignInRefused: auth?.invalidate);
   }
@@ -293,10 +292,13 @@ class _HomePageState extends State<HomePage> {
       final bd = _optional(api.board, <String, dynamic>{});
       final m = _optional(api.monitors, <dynamic>[]);
       final ev = _optional(api.events, <dynamic>[]);
+      // a failed /api/me keeps what we knew; the server still has the say
+      final me = api.me().then<Me?>((m) => m).catchError((_) => null);
       final (bat, batErr) = await b;
       final (board, boardErr) = await bd;
       final (mons, _) = await m;
       final (events, _) = await ev;
+      final who = await me;
       if (!mounted || api != _api) return; // the host changed meanwhile
       setState(() {
         _summary = core[0] as Map<String, dynamic>;
@@ -308,6 +310,7 @@ class _HomePageState extends State<HomePage> {
         _boardError = boardErr;
         _monitors = mons;
         _events = events;
+        if (who != null) _canEdit = who.canEdit;
         _error = null;
         _needSignIn = false;
       });
@@ -327,7 +330,6 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _editHost() async {
     final ctrl = TextEditingController(text: _api.base);
-    final pass = TextEditingController(text: _api.passcode);
     final recent = [...?_settings?.recent];
     final v = await showDialog<String>(
       context: context,
@@ -346,16 +348,6 @@ class _HomePageState extends State<HomePage> {
                     decoration: const InputDecoration(
                         helperText:
                             'e.g. http://192.168.1.10:8787 (the agent on your LAN)'),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: pass,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                        labelText: 'Passcode (for edits from this device)',
-                        helperText:
-                            'Kept in the Keychain. Set on the agent with: netinv set-passcode',
-                        helperMaxLines: 2),
                   ),
                   if (_auth != null) ...[
                     const SizedBox(height: 14),
@@ -387,8 +379,7 @@ class _HomePageState extends State<HomePage> {
                         InputChip(
                           label:
                               Text(h.replaceFirst(RegExp(r'^https?://'), '')),
-                          // '@host': a tap on a recent host, which keeps its
-                          // saved passcode
+                          // '@host': a tap on a recent host
                           onPressed: () => Navigator.pop(c, '@$h'),
                           onDeleted: h == _api.base
                               ? null
@@ -423,17 +414,18 @@ class _HomePageState extends State<HomePage> {
     final host = pick ? v.substring(1) : normalizeHost(v);
     final s = _settings;
     if (s != null) {
-      await s.useHost(host, passcode: pick ? null : pass.text);
+      await s.useHost(host);
       await _connect(s);
       if (!mounted) return;
     } else {
-      _api = Api(host, passcode: pick ? '' : pass.text);
+      _api = Api(host);
     }
     setState(() {
       _error = null;
       _board = {};
       _monitors = [];
       _events = [];
+      _canEdit = true;
     });
     _refresh();
   }
@@ -460,11 +452,13 @@ class _HomePageState extends State<HomePage> {
                         api: _api,
                         board: _board,
                         error: _boardError,
+                        canEdit: _canEdit,
                         onChanged: _refresh),
                     2 => BatteriesTab(
                         api: _api,
                         data: _batteries,
                         error: _batteryError,
+                        canEdit: _canEdit,
                         onChanged: _refresh),
                     _ => ActivityTab(
                         alerts: _alerts,
@@ -498,11 +492,14 @@ class _HomePageState extends State<HomePage> {
                     height: 1.1,
                     fontWeight: FontWeight.w700,
                     letterSpacing: -.2)),
-            Text('home network inventory',
-                style: TextStyle(
-                    fontSize: 11,
-                    height: 1.2,
-                    color: cs.onSurface.withValues(alpha: .5))),
+            if (_canEdit)
+              Text('home network inventory',
+                  style: TextStyle(
+                      fontSize: 11,
+                      height: 1.2,
+                      color: cs.onSurface.withValues(alpha: .5)))
+            else
+              const ViewOnlyNote(),
           ],
         ),
         const Spacer(),
@@ -766,7 +763,7 @@ class _HomePageState extends State<HomePage> {
               ] else
                 Text('No Wi-Fi signal reported (wired, or off the gateway).',
                     style: TextStyle(fontSize: 12.5, color: Brand.offline)),
-              if (b == null) ...[
+              if (b == null && _canEdit) ...[
                 const Divider(height: 20),
                 TextField(
                   controller: ctrl,
@@ -783,7 +780,9 @@ class _HomePageState extends State<HomePage> {
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(c), child: const Text('Close')),
-          if (b != null)
+          if (!_canEdit)
+            const SizedBox.shrink()
+          else if (b != null)
             FilledButton(
                 onPressed: () async {
                   Navigator.pop(c);
@@ -804,8 +803,7 @@ class _HomePageState extends State<HomePage> {
   Future<void> _rename(BuildContext dialogCtx, Map<String, dynamic> d,
       String name) async {
     Navigator.pop(dialogCtx);
-    final r = await writeWithPasscode(
-        context, _api, () => _api.setName('${d['MAC']}', name.trim()));
+    final r = await _api.setName('${d['MAC']}', name.trim());
     if (!mounted) return;
     if (r.ok) {
       setState(() => d['Device'] = name.trim()); // optimistic

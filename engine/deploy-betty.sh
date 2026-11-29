@@ -14,8 +14,9 @@
 # internet can open a connection toward the house.
 #
 # Two gates, both enforced by betty's Caddy (sites/net.aspl.net.caddy):
-#   people   every path but /api/agent/* is behind the shared Entra ID sign-in,
-#            and edits also need the passcode (serve sees them as proxied)
+#   people   every path but /api/agent/* is behind the Entra ID sign-in; only
+#            members of the netinventory editors group (NETINV_EDITOR_GROUPS,
+#            from the groups Caddy passes on) can edit, everyone else views
 #   the Pi   /api/agent/* skips Entra and needs the agent token instead
 #
 # Authenticates with your Entra identity (`az login`); the SSH certificate is
@@ -125,4 +126,9 @@ ok "running; gates still in place"
 tp="$("${SSH[@]}" "$HOST_IP" "sudo docker exec podcast-netinventory-1 printenv NETINV_TRUSTED_PROXIES" 2>/dev/null || true)"
 [[ -n "$tp" ]] || die "NETINV_TRUSTED_PROXIES is not set in the container: set it in $STACK/compose.yml (the docker networks, e.g. 172.16.0.0/12)"
 ok "per-visitor lockouts (trusted proxies: $tp)"
+# Who may edit: the Entra group(s) whose members Caddy vouches for. Unset, the
+# site still works but nobody can edit there (safe, but surely a mistake).
+eg="$("${SSH[@]}" "$HOST_IP" "sudo docker exec podcast-netinventory-1 printenv NETINV_EDITOR_GROUPS" 2>/dev/null || true)"
+if [[ -n "$eg" ]]; then ok "edits for the editors group ($eg)"
+else echo "  ! NETINV_EDITOR_GROUPS is not set in $STACK/compose.yml: net.aspl.net is view only for everyone" >&2; fi
 echo "  https://$SITE/batteries"

@@ -283,7 +283,7 @@ footer .links { display: flex; gap: 20px; flex-wrap: wrap; }
     <div class="more">
       <div><h3>Alerts that matter</h3><p>An email or notification when a new device joins, an address changes, or a device that was gone for a month comes back.</p></div>
       <div><h3>Watch the ones you care about</h3><p>Pick devices to monitor. You hear once when one stays offline or its battery runs low, and once when it recovers.</p></div>
-      <div><h3>A companion app</h3><p>The same devices and batteries on your Mac and iPhone, with edits that need your passcode.</p></div>
+      <div><h3>A companion app</h3><p>The same devices and batteries on your Mac and iPhone. Sign in with Microsoft to edit, if you're one of your household's editors.</p></div>
       <div><h3>What is using the network</h3><p>A short listen on the wire shows bandwidth by service, the devices broadcasting most, and misconfigurations like a repeater sending everything twice.</p></div>
       <div><h3>Sensors that nap</h3><p>Some sensors are on Wi-Fi for two minutes a day. A small listener hears them join between scans, so they don't look dead.</p></div>
       <div><h3>History for every device</h3><p>When a device came and went over the last month, drawn as a timeline, so a flaky connection is plain to see.</p></div>
@@ -350,8 +350,7 @@ footer .links { display: flex; gap: 20px; flex-wrap: wrap; }
 cd netinventory/engine</pre></div></li>
       <li><div><p>Scan your network and build the inventory.</p><pre>python3 netinv.py update --scan</pre></div></li>
       <li><div><p>Open the dashboard at <code>http://127.0.0.1:8787</code>.</p><pre>python3 netinv.py serve</pre></div></li>
-      <li><div><p>To see it on your phone and edit from other devices, set a passcode and share it on your network.</p><pre>python3 netinv.py set-passcode
-python3 netinv.py serve --lan --allow-write</pre></div></li>
+      <li><div><p>To see it on your phone too, share it on your network. Other devices can look; edits stay on this machine.</p><pre>python3 netinv.py serve --lan --allow-write</pre></div></li>
     </ol>
     <p class="note">The <a href="https://github.com/jchirayath/netinventory/blob/main/engine/README.md">engine guide</a> covers cloud connectors, alerts, monitors and running on a Raspberry Pi.</p>
   </section>
@@ -360,10 +359,10 @@ python3 netinv.py serve --lan --allow-write</pre></div></li>
     <h2>Your network stays yours</h2>
     <p class="intro">netinventory runs on your own machines. There's no account and no service to send your data to.</p>
     <ul class="privacy">
-      <li><b>Read-only unless you say so.</b> Editing is off until you turn it on, and other devices need your passcode.</li>
-      <li><b>No plain-text passcode.</b> It's stored only as a salted hash, and repeated wrong guesses lock that device out.</li>
+      <li><b>Read-only unless you say so.</b> Editing is off until you turn it on. Other devices on your network can look, not change.</li>
+      <li><b>Edits only for the people you choose.</b> On the web, only people you put in an Entra ID group can edit. Everyone else who signs in can look.</li>
       <li><b>Credentials in the Keychain.</b> Logins for your smart-home apps stay in the macOS Keychain, or an owner-only file on Linux.</li>
-      <li><b>A record of every edit.</b> Who changed what, and every wrong passcode, kept on the machine where it happened.</li>
+      <li><b>A record of every edit.</b> Who changed what and when, kept on the machine where it happened.</li>
     </ul>
   </section>
   </main>

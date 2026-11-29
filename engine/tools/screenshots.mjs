@@ -6,8 +6,8 @@
 //     "$(command -v python3)" engine/netinv.py serve --host 127.0.0.1 --port 8799 &
 //   npx -y -p playwright@1.61.1 node engine/tools/screenshots.mjs
 //
-// PATH=/var/empty hides macOS's `security` tool, so serve reads its passcode
-// and agent token from the demo's empty credentials.json, not the Keychain;
+// PATH=/var/empty hides macOS's `security` tool, so serve reads its agent
+// token from the demo's empty credentials.json, not the Keychain;
 // NETINV_CONFIG keeps ~/.netinv/config out of it.
 //
 // Env: NETINV_URL (default http://127.0.0.1:8799), OUT (default

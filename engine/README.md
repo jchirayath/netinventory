@@ -128,8 +128,7 @@ overwrites a name you set.
 ./netinv.py set-cloud <provider>                                 # a cloud connector's creds
 ./netinv.py blink-login | govee-login                            # interactive 2FA / emailed-code login
 ./netinv.py set-email                                            # SMTP settings for watch --email
-./netinv.py set-passcode                                         # passcode for edits from other devices
-./netinv.py creds-export [--only agent,serve] | creds-import     # pipe credentials to another copy
+./netinv.py creds-export [--only agent] | creds-import           # pipe credentials to another copy
 ```
 
 `sync-export` / `sync-import` also exist; `sync` runs them on the other copy
@@ -165,8 +164,8 @@ first, with all of its problems together.
 the last run. It lists the devices to look at, each issue with its fix, broadcast
 traffic by service, this machine's own traffic and the top broadcasters.
 
-- **Run now** starts a fresh capture. It needs `--allow-write` and `traffic_via`, plus
-  the passcode from other devices, because it runs sudo on the capture machine.
+- **Run now** starts a fresh capture. It needs `--allow-write` and `traffic_via`, and
+  someone who may edit (see below), because it runs sudo on the capture machine.
 - With `traffic_via` set, `watch` refreshes the sample every `traffic_every`
   (default `1h`; `off` stops it) for `traffic_seconds` (default 120). It runs in the
   background, so polls aren't delayed.
@@ -435,35 +434,51 @@ with battery changes marked, every level reading, and every logged change
 | `/api/batteries`, `/api/battery?device=` | `/api/battery-log`, `/api/battery-edit`, `/api/battery-delete`, `/api/battery-device` |
 
 Writes take JSON (`Content-Type: application/json`), and a browser's `Origin`
-must match the host. A request from another device must carry the passcode
-in `X-Netinv-Passcode`. No response sends a CORS header. Every response
+must match the host. No response sends a CORS header. Every response
 carries a Content-Security-Policy and `X-Frame-Options: DENY`, so no other
 site can frame the pages.
 
-Every write, and every wrong passcode, adds a line to `audit.csv` next to the
-data (other refusals go only to the log, so they can't flood it): time, who (this machine, the client's address, or the agent), the
-action, its target and the answer. It stays on its own copy and is never
+**Who may edit** (with `--allow-write`):
+
+- this machine: a request from loopback with no `X-Forwarded-For`,
+  `Forwarded` or `X-Real-IP`, always;
+- on net.aspl.net, people signed in with Entra ID who are in the
+  "netinventory editors" security group. oauth2-proxy keeps the user's groups
+  in the session, Caddy copies `X-Auth-Request-Email` and
+  `X-Auth-Request-Groups` to serve, and serve allows the edit when one of the
+  groups is in `editor_groups` (comma-separated group object ids). It believes
+  those headers only from an address in `trusted_proxies`; loopback doesn't
+  count, because the Pi's Caddy forwards LAN clients from loopback. Caddy
+  strips them from what clients send.
+
+Everyone else is view only: a write gets 403 with
+`{"error": "view only: ...", "view_only": true}`, and pages show no edit
+controls, just "View only: changes need a sign-in in the netinventory editors
+group." `GET /api/me` answers `{"can_edit": ..., "user": ...}`, which the app
+uses to hide its edit controls. Adding or removing an editor is a change to the
+group's membership, with no redeploy; a browser picks it up at its next
+sign-in, the app at its next token refresh (about an hour).
+
+Every edit adds a line to `audit.csv` next to the data (refusals go only to
+the log, so they can't flood it): time, who (the signed-in editor's email,
+this machine, or the agent's address), the action, its target and the answer. It stays on its own copy and is never
 synced; past 1 MB it moves to `audit.csv.1`. Serve logs refused and failed
 requests (4xx/5xx) with the client's address, and nothing for successful ones.
 
 ## Using the dashboard from your phone or another computer
 
 ```bash
-./netinv.py set-passcode                    # 8+ characters, stored as a salted hash
 ./netinv.py serve --lan --allow-write       # prints the address to open
 ../scan-jobs.sh serve-start                 # or keep it running: starts at login
 ```
 
-`--lan` serves the dashboard to your whole network. With `--allow-write`,
-edits from any device other than this Mac need the passcode. Browsers ask
-for it once, and the app takes it in its host dialog. `serve` refuses LAN
-writes until a passcode is set. It answers only requests addressed to this
-machine (its LAN IP, its name, `localhost`, plus any names in
-`serve_hosts`), which blocks DNS-rebinding pages. Ten wrong passcodes in
-ten minutes lock that device out of editing for ten minutes. Reading the
-inventory needs no passcode on your LAN, so don't use `--lan` on a network
-you don't trust. Over plain `http://` the passcode crosses your Wi-Fi in clear
-text, so a TLS front (Caddy) is the safer way to share edits.
+`--lan` serves the dashboard to your whole network, view only: with
+`--allow-write`, only this Mac can edit. Other devices look; to edit from a
+phone, use the web copy (net.aspl.net) signed in as an editor, and the change
+syncs back. `serve` answers only requests addressed to this machine (its LAN
+IP, its name, `localhost`, plus any names in `serve_hosts`), which blocks
+DNS-rebinding pages. Anyone on your LAN can read the inventory, so don't use
+`--lan` on a network you don't trust.
 
 ## Keeping two copies in step (a Raspberry Pi)
 
@@ -471,7 +486,7 @@ text, so a TLS front (Caddy) is the safer way to share edits.
 
 ```bash
 ../deploy.sh pi@192.168.1.50                       # code + venv + services
-../deploy.sh pi@192.168.1.50 --copy-credentials    # also logins, email, passcode, tokens
+../deploy.sh pi@192.168.1.50 --copy-credentials    # also logins, email, tokens
 ../deploy.sh pi@192.168.1.50 apps/netinventory --watch-args "--interval 300 --no-router"
 ```
 
@@ -525,9 +540,10 @@ sync_scanner = yes
 **Behind a reverse proxy** (the homehub Pi serves it through Caddy at
 `/netinv/`): the pages use relative links, so the prefix works. Every
 proxied request arrives from loopback, so a request carrying
-`X-Forwarded-For` is never treated as this machine's own: edits need the
-passcode, are refused outright if none is set, and wrong guesses are counted
-per forwarded client. Add the names the proxy answers to (`netinv.local`) to
+`X-Forwarded-For` is never treated as this machine's own, and the Pi has no
+sign-in proxy: the dashboard and the app there are view only, by design.
+Family members edit on net.aspl.net (or in the app signed in with Microsoft),
+and the agent brings the edit to the Pi within seconds. Add the names the proxy answers to (`netinv.local`) to
 `serve_hosts`. `deploy.sh` refuses a box that already runs
 `netinventory.service` as a system service; homehub updates its copy with
 its own `netinventory/update.sh`.
@@ -543,7 +559,8 @@ The whole picture (diagrams, every job on every machine, logs, and where to
 look when something is off) is in [../docs/architecture.md](../docs/architecture.md).
 
 net.aspl.net runs `netinv serve --allow-write` on a cloud VM, behind the
-Entra ID sign-in, with edits also needing the passcode. It can't reach your
+Entra ID sign-in; only members of the "netinventory editors" group can edit,
+and everyone else who signs in can look. It can't reach your
 network, and nothing on the internet can reach into it: the Pi's `netinv
 agent` makes **one outbound HTTPS connection** and keeps it open (the
 pattern poolhound uses for its pool controller).
@@ -639,7 +656,7 @@ is `online`; one the gateway lists but isn't currently connected is `offline`; o
 only ever seen in an imported export and never confirmed live ages to `defunct`.
 
 **Forgetting a device.** A `defunct` row on the Devices page has a **forget** link
-(with `--allow-write`; the passcode from other devices). It sets the row's
+(with `--allow-write`, for someone who may edit). It sets the row's
 `Forgotten` date: every page, report, alert and the phone app leave the device
 out, and `audit.csv` records who did it. The row itself stays in `devices.csv`,
 because sync never deletes a scanned device; `Forgotten` syncs like a name, so the
@@ -654,8 +671,7 @@ file. On Linux (a Pi), they go to `~/.netinv/credentials.json`, owner-only (or
 `$NETINV_CREDENTIALS`). `deploy.sh --copy-credentials` moves them through
 `creds-export | creds-import` on a pipe, never through a file. For a copy
 that scans nothing (the web copy), send only what it uses:
-`creds-export --only agent,serve`. The edit passcode is stored as a salted
-scrypt hash; a plain one from an older version is converted when serve starts.
+`creds-export --only agent`.
 
 ```bash
 ./netinv.py set-router-password             # internet-password for your gateway
@@ -727,6 +743,8 @@ non-`192.168.1.x` networks work by setting it.
 | `NETINV_AGENT_URL` | `agent_url` | — | Server copy `netinv agent` keeps in step (outbound HTTPS) |
 | `NETINV_AGENT_EVERY` | `agent_every` | `5m` | How often the agent syncs regardless of nudges |
 | `NETINV_SERVE_HOSTS` | `serve_hosts` | — | Extra names `serve` answers to (e.g. `mac-studio.lan`), comma-separated |
+| `NETINV_TRUSTED_PROXIES` | `trusted_proxies` | — | Proxy addresses or networks whose forwarding and sign-in headers serve believes (loopback never counts for sign-in) |
+| `NETINV_EDITOR_GROUPS` | `editor_groups` | — | Entra group object ids whose signed-in members may edit, comma-separated |
 | `NETINV_CREDENTIALS` | — | `~/.netinv/credentials.json` | Credential file where there's no Keychain (Linux) |
 
 ## Tests

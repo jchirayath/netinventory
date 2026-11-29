@@ -45,51 +45,49 @@ void main() {
       expect(pushRecent(r, 'f'), ['f', 'c', 'a', 'b', 'd']);
     });
 
-    test('host and per-host passcode survive a reload', () async {
+    test('host and recent hosts survive a reload', () async {
       final keys = MemoryStore();
       final s = await Settings.load(secrets: keys);
       expect(s.host, defaultHost);
-      expect(s.passcode, '');
 
-      await s.useHost('192.0.2.4:8787', passcode: 'pi-secret');
-      await s.useHost('http://192.0.2.9:8787', passcode: 'mac-secret');
+      await s.useHost('192.0.2.4:8787');
+      await s.useHost('http://192.0.2.9:8787');
 
       final again = await Settings.load(secrets: keys);
       expect(again.host, 'http://192.0.2.9:8787');
-      expect(again.passcode, 'mac-secret');
       expect(again.recent.take(2), ['http://192.0.2.9:8787', 'http://192.0.2.4:8787']);
-
-      await again.useHost('http://192.0.2.4:8787'); // no passcode given: the saved one
-      expect(again.passcode, 'pi-secret');
     });
 
-    test('passcodes stay out of shared preferences', () async {
-      final s = await Settings.load(secrets: MemoryStore());
-      await s.useHost('192.0.2.4:8787', passcode: 'pi-secret');
-      final prefs = await SharedPreferences.getInstance();
-      for (final k in prefs.getKeys()) {
-        expect('${prefs.get(k)}', isNot(contains('pi-secret')));
-      }
+    test('passcodes saved by older versions are deleted once on load', () async {
+      final keys = MemoryStore()
+        ..data.addAll({
+          'passcode:http://192.0.2.4:8787': 'pi-secret',
+          'passcode:http://192.0.2.9:8787': 'mac-secret',
+          'auth:http://192.0.2.9:8787': 'refresh-token',
+        });
+      await Settings.load(secrets: keys);
+      expect(keys.data.keys, ['auth:http://192.0.2.9:8787']);
+      // only once: a later load leaves the store alone
+      keys.data['passcode:x'] = 'y';
+      await Settings.load(secrets: keys);
+      expect(keys.data, contains('passcode:x'));
     });
 
-    test('an empty passcode forgets it; forgetHost drops host and passcode', () async {
+    test('forgetHost drops the host and its sign-in', () async {
       final keys = MemoryStore();
       final s = await Settings.load(secrets: keys);
-      await s.useHost('192.0.2.4:8787', passcode: 'x');
-      await s.savePasscode('');
-      expect(keys.data, isEmpty);
-      await s.savePasscode('y');
-      await s.useHost('192.0.2.9:8787', passcode: '');
+      await s.useHost('192.0.2.4:8787');
+      keys.data['auth:http://192.0.2.4:8787'] = 't';
+      await s.useHost('192.0.2.9:8787');
       await s.forgetHost('http://192.0.2.4:8787');
       expect(s.recent, isNot(contains('http://192.0.2.4:8787')));
       expect(keys.data, isEmpty);
     });
 
-    test('a broken keychain still loads, with no passcode', () async {
+    test('a broken keychain still loads', () async {
       final s = await Settings.load(secrets: _BrokenStore());
-      expect(s.passcode, '');
-      await s.savePasscode('kept for the session');
-      expect(s.passcode, 'kept for the session');
+      await s.useHost('192.0.2.4:8787');
+      expect(s.host, 'http://192.0.2.4:8787');
     });
   });
 
@@ -193,4 +191,6 @@ class _BrokenStore implements SecretStore {
   Future<void> write(String key, String value) => throw Exception('no keychain');
   @override
   Future<void> delete(String key) => throw Exception('no keychain');
+  @override
+  Future<Iterable<String>> keys() => throw Exception('no keychain');
 }

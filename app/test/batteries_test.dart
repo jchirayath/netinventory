@@ -104,6 +104,39 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('a view-only user gets no edit controls', (tester) async {
+    tester.view.physicalSize = const Size(390 * 3, 844 * 3);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(Brightness.dark),
+      home: Scaffold(
+        body: BatteriesTab(
+          api: Api('http://127.0.0.1:1'),
+          canEdit: false,
+          data: {
+            'devices': devices,
+            'log': [
+              {'Id': 'a1', 'Date': '2026-11-11', 'Device': 'Flume Sensor', 'Event': 'replaced',
+               'Battery': '2x AA', 'Level': '', 'Notes': 'Energizer', 'Source': 'manual'}
+            ],
+          },
+          onChanged: () async {},
+        ),
+      ),
+    ));
+    expect(find.text('Log'), findsNothing);
+    await tester.tap(find.text('Flume Sensor'));
+    await tester.pumpAndSettle();
+    expect(find.text('Change log'), findsOneWidget);
+    expect(find.text('Edit details'), findsNothing);
+    expect(find.text('Log change'), findsNothing);
+    await tester.scrollUntilVisible(find.textContaining('Energizer'), 80,
+        scrollable: find.byType(Scrollable).last);
+    expect(find.byTooltip('Edit'), findsNothing);
+    expect(find.byTooltip('Delete'), findsNothing);
+  });
+
   test('grouping by room: headers in order, unknown last, collapse keeps the header', () {
     final rows = [
       {'device': 'Garage door', 'name': 'Garage Door Lock', 'room': 'Garage', 'type': 'lock',
@@ -144,7 +177,8 @@ void main() {
   });
 
   test('write result flags', () {
-    expect(const WriteResult(401, {}).needsPasscode, isTrue);
+    expect(const WriteResult(403, {'view_only': true}).viewOnly, isTrue);
+    expect(const WriteResult(403, {}).viewOnly, isFalse);
     expect(const WriteResult(200, {}).ok, isTrue);
     expect(const WriteResult(400, {'error': 'device is required'}).error,
         'device is required');

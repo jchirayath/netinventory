@@ -1,8 +1,8 @@
 // What the app remembers between launches: the agent it talks to, the last
 // few agents used (for a quick switch between, say, the Pi at home and this
-// Mac), and each agent's edit passcode. Hosts live in shared preferences;
-// passcodes only in the Keychain, one per host, readable after the first
-// unlock and never synced to iCloud or other devices.
+// Mac). Hosts live in shared preferences; sign-in tokens only in the
+// Keychain, readable after the first unlock and never synced to iCloud or
+// other devices.
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -12,11 +12,14 @@ const defaultHost = String.fromEnvironment('NETINV_HOST',
     defaultValue: 'http://127.0.0.1:8787');
 const maxRecentHosts = 5;
 
-/// Where passcodes are kept. The Keychain in the app; a map in tests.
+/// Where secrets (sign-in tokens) are kept. The Keychain in the app; a map in tests.
 abstract class SecretStore {
   Future<String?> read(String key);
   Future<void> write(String key, String value);
   Future<void> delete(String key);
+
+  /// Every key held, so stale entries can be cleaned out.
+  Future<Iterable<String>> keys();
 }
 
 class KeychainStore implements SecretStore {
@@ -39,6 +42,8 @@ class KeychainStore implements SecretStore {
       _s.write(key: key, value: value);
   @override
   Future<void> delete(String key) => _s.delete(key: key);
+  @override
+  Future<Iterable<String>> keys() async => (await _s.readAll()).keys;
 }
 
 class MemoryStore implements SecretStore {
@@ -49,6 +54,8 @@ class MemoryStore implements SecretStore {
   Future<void> write(String key, String value) async => data[key] = value;
   @override
   Future<void> delete(String key) async => data.remove(key);
+  @override
+  Future<Iterable<String>> keys() async => data.keys.toList();
 }
 
 /// "http://192.0.2.4:8787/" and "192.0.2.4:8787" are the same agent.
@@ -71,61 +78,41 @@ class Settings {
   final SecretStore _secrets;
   String host;
   List<String> recent;
-  String passcode;
 
-  Settings._(this._prefs, this._secrets, this.host, this.recent, this.passcode);
-
-  static String _secretKey(String host) => 'passcode:$host';
+  Settings._(this._prefs, this._secrets, this.host, this.recent);
 
   static Future<Settings> load({SecretStore? secrets}) async {
     final prefs = await SharedPreferences.getInstance();
     final store = secrets ?? KeychainStore();
     final host = prefs.getString('host') ?? defaultHost;
     final recent = prefs.getStringList('recentHosts') ?? [host];
-    return Settings._(
-      prefs,
-      store,
-      host,
-      recent,
-      await _readSecret(store, host),
-    );
+    await dropPasscodes(prefs, store);
+    return Settings._(prefs, store, host, recent);
   }
 
-  static Future<String> _readSecret(SecretStore s, String host) async {
+  /// Agents no longer take an edit passcode (who may edit is decided by
+  /// the server). Delete any the app saved before, once; best-effort.
+  static Future<void> dropPasscodes(
+      SharedPreferences prefs, SecretStore store) async {
+    if (prefs.getBool('passcodesDropped') == true) return;
     try {
-      return await s.read(_secretKey(host)) ?? '';
+      for (final k in [...await store.keys()]) {
+        if (k.startsWith('passcode:')) await store.delete(k);
+      }
     } catch (_) {
-      return ''; // no Keychain (tests, an unsigned build): ask when needed
+      // no Keychain (tests, an unsigned build): nothing to clean
     }
+    await prefs.setBool('passcodesDropped', true);
   }
 
-  /// Switch to [rawHost]; its saved passcode comes with it unless [passcode]
-  /// is given (an empty one forgets it).
-  Future<void> useHost(String rawHost, {String? passcode}) async {
+  /// Switch to [rawHost].
+  Future<void> useHost(String rawHost) async {
     final h = normalizeHost(rawHost);
     if (h.isEmpty) return;
     host = h;
     recent = pushRecent(recent, h);
     await _prefs.setString('host', h);
     await _prefs.setStringList('recentHosts', recent);
-    if (passcode != null) {
-      await savePasscode(passcode);
-    } else {
-      this.passcode = await _readSecret(_secrets, h);
-    }
-  }
-
-  Future<void> savePasscode(String code) async {
-    passcode = code;
-    try {
-      if (code.isEmpty) {
-        await _secrets.delete(_secretKey(host));
-      } else {
-        await _secrets.write(_secretKey(host), code);
-      }
-    } catch (_) {
-      // kept for this session only
-    }
   }
 
   /// Where sign-in tokens are kept too.
@@ -143,13 +130,12 @@ class Settings {
     }
   }
 
-  /// Drop a host from the quick-switch list, with its passcode and sign-in.
+  /// Drop a host from the quick-switch list, with its sign-in.
   Future<void> forgetHost(String h) async {
     recent = recent.where((x) => x != h).toList();
     await _prefs.setStringList('recentHosts', recent);
     await setAuthConfig(h, null);
     try {
-      await _secrets.delete(_secretKey(h));
       await _secrets.delete('auth:$h');
     } catch (_) {}
   }

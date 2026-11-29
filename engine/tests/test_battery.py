@@ -1,5 +1,6 @@
-"""Unit tests for battery tracking (battery.py), its API, and the LAN
-passcode. Synthetic data only; the server binds to 127.0.0.1."""
+"""Unit tests for battery tracking (battery.py), its API, and who may edit
+(this machine, or an Entra editor vouched for by a trusted proxy). Synthetic
+data only; the server binds to 127.0.0.1."""
 import argparse
 import datetime as dt
 import json
@@ -320,7 +321,7 @@ class TestCredsCopy(unittest.TestCase):
             for p in env(src):
                 p.start()
             connectors.kc_set("tuya", "access_id", "id1")
-            connectors.kc_set("serve", "passcode", "hunter22")
+            connectors.kc_set("serve", "passcode", "left-by-an-old-version")
             with open(os.path.join(src, ".netinv_blink.json"), "w") as f:
                 f.write('{"token": "t"}')
             out = io.StringIO()
@@ -336,7 +337,8 @@ class TestCredsCopy(unittest.TestCase):
                     mock.patch("builtins.print"):
                 netinv.cmd_creds(argparse.Namespace(action="import"))
             self.assertEqual(connectors.kc_get("tuya", "access_id"), "id1")
-            self.assertEqual(connectors.kc_get("serve", "passcode"), "hunter22")
+            # the old edit passcode is gone: an export no longer carries it
+            self.assertIsNone(connectors.kc_get("serve", "passcode"))
             self.assertIsNone(connectors.kc_get("not-a-provider", "a"))
             tok = os.path.join(dst, ".netinv_blink.json")
             self.assertEqual(os.stat(tok).st_mode & 0o777, 0o600)
@@ -352,14 +354,15 @@ class TestCredsCopy(unittest.TestCase):
 class _ServerCase(unittest.TestCase):
     """A real server on a spare port, with the data files in a temp dir."""
 
-    def start(self, allow_write=True, passcode="", local=True):
+    def start(self, allow_write=True, local=True, editors="", trusted=""):
         self.tmp = tempfile.TemporaryDirectory()
         paths = {"BATTERY_LOG": "battery_log.csv", "BATTERY_HISTORY": "battery_history.csv",
                  "MONITORS_CSV": "monitors.csv", "MONITOR_STATE": "monitor_state.json",
                  "AUDIT_LOG": "audit.csv"}
         self.patches = [mock.patch.object(netinv, k, os.path.join(self.tmp.name, v))
                         for k, v in paths.items()]
-        self.patches.append(mock.patch.object(netinv, "serve_passcode", return_value=passcode))
+        self.patches.append(mock.patch.object(netinv, "EDITOR_GROUPS", editors))
+        self.patches.append(mock.patch.object(netinv, "TRUSTED_PROXIES", trusted))
         if local is not None:                      # None: the real loopback/proxy check
             self.patches.append(mock.patch.object(netinv, "_local_client", return_value=local))
         for p in self.patches:
@@ -379,10 +382,8 @@ class _ServerCase(unittest.TestCase):
         if hasattr(self, "tmp"):
             self.tmp.cleanup()
 
-    def post(self, path, body, passcode=None):
-        h = {"Content-Type": "application/json"}
-        if passcode is not None:
-            h["X-Netinv-Passcode"] = passcode
+    def post(self, path, body, headers=None):
+        h = {"Content-Type": "application/json", **(headers or {})}
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers=h)
         try:
             with urllib.request.urlopen(req, timeout=10) as r:
@@ -390,8 +391,9 @@ class _ServerCase(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read() or b"{}")
 
-    def get(self, path):
-        with urllib.request.urlopen(self.base + path, timeout=10) as r:
+    def get(self, path, headers=None):
+        req = urllib.request.Request(self.base + path, headers=headers or {})
+        with urllib.request.urlopen(req, timeout=10) as r:
             return r.read().decode()
 
 
@@ -414,11 +416,13 @@ class TestServer(_ServerCase):
         self.assertEqual(self.post("/api/battery-log", {"device": ""})[0], 400)
 
     def test_battery_device_endpoint(self):
-        self.start(passcode="hunter22", local=False)
-        code, j = self.post("/api/battery-device", {"device": "nope", "name": "x"}, "hunter22")
-        self.assertEqual(code, 404)                    # behind the passcode, then validated
-        with mock.patch("time.sleep"):
-            self.assertEqual(self.post("/api/battery-device", {"device": "nope"})[0], 401)
+        self.start()
+        code, j = self.post("/api/battery-device", {"device": "nope", "name": "x"})
+        self.assertEqual(code, 404)
+
+    def test_battery_device_endpoint_is_view_only_for_others(self):
+        self.start(local=False)
+        self.assertEqual(self.post("/api/battery-device", {"device": "nope"})[0], 403)
 
     def test_page_has_auth_helper_and_no_placeholders(self):
         self.start()
@@ -441,45 +445,32 @@ class TestServer(_ServerCase):
         self.start(allow_write=False)
         self.assertEqual(self.post("/api/battery-log", {"device": "x"})[0], 403)
 
-    def test_passcode_from_another_device(self):
-        self.start(passcode="hunter22", local=False)
-        with mock.patch("time.sleep"):
-            code, j = self.post("/api/battery-log", {"device": "x"})
-            self.assertEqual((code, j.get("auth")), (401, True))
-            self.assertEqual(self.post("/api/battery-log", {"device": "x"}, "wrong")[0], 401)
-        self.assertEqual(self.post("/api/battery-log", {"device": "x"}, "hunter22")[0], 200)
-
-    def test_wrong_passcodes_lock_out(self):
-        self.start(passcode="hunter22", local=False)
-        with mock.patch("time.sleep"):
-            for _ in range(netinv.PasscodeGuard.MAX):
-                self.post("/api/battery-log", {"device": "x"}, "guess")
-            # locked now, even with the right passcode
-            self.assertEqual(self.post("/api/battery-log", {"device": "x"}, "hunter22")[0], 429)
+    def test_other_devices_are_view_only(self):
+        self.start(local=False)
+        code, j = self.post("/api/battery-log", {"device": "x"})
+        self.assertEqual((code, j.get("view_only")), (403, True))
+        self.assertIn("view only", j["error"])
+        self.assertNotIn("auth", j)                 # nothing to type in: no prompt
 
     def test_lockout_is_per_client(self):
-        g = netinv.PasscodeGuard()
+        g = netinv.MissGuard()
         with mock.patch("time.sleep"):
             for _ in range(g.MAX):
                 g.fail("10.0.0.66")
         self.assertTrue(g.locked("10.0.0.66"))
-        self.assertFalse(g.locked("10.0.0.7"))             # everyone else can still edit
+        self.assertFalse(g.locked("10.0.0.7"))             # everyone else is unaffected
 
-    def test_cross_site_form_post_is_not_a_miss(self):
-        # A text/plain form post from another site must be refused before the
-        # passcode check, so it can't use up anyone's attempts.
-        self.start(passcode="hunter22", local=False)
-        with mock.patch.object(netinv.PasscodeGuard, "fail") as fail:
-            req = urllib.request.Request(self.base + "/api/battery-log", data=b"device=x",
-                                         headers={"Content-Type": "text/plain"})
-            with self.assertRaises(urllib.error.HTTPError) as cm:
-                urllib.request.urlopen(req, timeout=10)
-            self.assertEqual(cm.exception.code, 415)
-            cm.exception.close()
-            fail.assert_not_called()
+    def test_cross_site_form_post_is_refused_first(self):
+        self.start(local=False)
+        req = urllib.request.Request(self.base + "/api/battery-log", data=b"device=x",
+                                     headers={"Content-Type": "text/plain"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(cm.exception.code, 415)
+        cm.exception.close()
 
     def test_dns_rebinding_host_refused(self):
-        self.start(passcode="hunter22", local=True)
+        self.start(local=True)
         port = self.srv.server_address[1]
         for path, data in (("/api/batteries", None), ("/api/battery-log", b'{"device":"x"}')):
             req = urllib.request.Request(self.base + path, data=data, headers={
@@ -501,17 +492,17 @@ class TestServer(_ServerCase):
         self.assertFalse(h.ok(""))
 
     def test_rejection_reads_the_body_first(self):
-        # A large body refused with 401 must still be read, so the client
-        # gets the 401 instead of a connection reset mid-upload.
+        # A large body refused with 403 must still be read, so the client
+        # gets the 403 instead of a connection reset mid-upload.
         import socket
-        self.start(passcode="hunter22", local=False)
+        self.start(local=False)
         body = json.dumps({"device": "x", "notes": "y" * 200_000}).encode()
         with mock.patch("time.sleep"), socket.create_connection(
                 ("127.0.0.1", self.srv.server_address[1]), timeout=10) as s:
             s.sendall(b"POST /api/battery-log HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
                       b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n"
                       % (self.srv.server_address[1], len(body)) + body)
-            self.assertIn(b" 401 ", s.recv(200))
+            self.assertIn(b" 403 ", s.recv(200))
 
     def test_oversized_body_refused(self):
         self.start()
@@ -528,10 +519,9 @@ class TestServer(_ServerCase):
             code = 413          # some stacks see the close before the reply
         self.assertEqual(code, 413)
 
-    def _post_via_proxy(self, body, passcode=None, xff="192.168.1.50"):
-        h = {"Content-Type": "application/json", "X-Forwarded-For": xff}
-        if passcode is not None:
-            h["X-Netinv-Passcode"] = passcode
+    def _post_via_proxy(self, body, xff="192.168.1.50", **headers):
+        h = {"Content-Type": "application/json", "X-Forwarded-For": xff,
+             **{k.replace("_", "-"): v for k, v in headers.items()}}
         req = urllib.request.Request(self.base + "/api/battery-log", data=json.dumps(body).encode(),
                                      headers=h)
         try:
@@ -543,24 +533,59 @@ class TestServer(_ServerCase):
 
     def test_proxied_request_is_not_local(self):
         # Caddy on the Pi connects from loopback for every LAN client.
-        self.start(passcode="hunter22", local=None)
+        self.start(local=None)
         self.assertEqual(self.post("/api/battery-log", {"device": "x"})[0], 200)  # truly local
-        with mock.patch("time.sleep"):
-            self.assertEqual(self._post_via_proxy({"device": "x"}), 401)
-        self.assertEqual(self._post_via_proxy({"device": "x"}, "hunter22"), 200)
-
-    def test_proxied_write_without_passcode_configured_refused(self):
-        self.start(passcode="", local=None)
         self.assertEqual(self._post_via_proxy({"device": "x"}), 403)
-        self.assertEqual(self.post("/api/battery-log", {"device": "x"})[0], 200)  # this machine
 
-    def test_proxy_lockout_keys_on_forwarded_client(self):
-        self.start(passcode="hunter22", local=None)
-        with mock.patch("time.sleep"):
-            for _ in range(netinv.PasscodeGuard.MAX):
-                self._post_via_proxy({"device": "x"}, "guess", xff="192.168.1.66")
-        self.assertEqual(self._post_via_proxy({"device": "x"}, "hunter22", xff="192.168.1.66"), 429)
-        self.assertEqual(self._post_via_proxy({"device": "x"}, "hunter22", xff="192.168.1.7"), 200)
+    # betty: Caddy (a trusted proxy) adds who signed in with Entra and their groups
+    FAMILY = "0b1e7c9a-family"
+    PROXY = {"editors": FAMILY, "trusted": "127.0.0.1/32", "local": None}
+
+    def _signed(self, email, groups, **kw):
+        return self._post_via_proxy({"device": "x"}, X_Auth_Request_Email=email,
+                                    X_Auth_Request_Groups=groups, **kw)
+
+    def test_editor_group_member_may_edit(self):
+        self.start(**self.PROXY)
+        self.assertEqual(self._signed("kid@aspl.net", f"other-group,{self.FAMILY.upper()}"), 200)
+
+    def test_signed_in_outside_the_group_is_view_only(self):
+        self.start(**self.PROXY)
+        self.assertEqual(self._signed("guest@aspl.net", "other-group"), 403)
+        self.assertEqual(self._signed("", self.FAMILY), 403)        # no identity, no edit
+
+    def test_identity_headers_ignored_from_an_untrusted_proxy(self):
+        # The Pi: its Caddy passes LAN clients' own headers through from
+        # loopback, so a LAN device must not be able to claim the group.
+        self.start(editors=self.FAMILY, trusted="", local=None)
+        self.assertEqual(self._signed("kid@aspl.net", self.FAMILY), 403)
+        self.assertEqual(netinv.signed_in("127.0.0.1", {"X-Auth-Request-Email": "a@b"}),
+                         ("", set()))
+
+    def test_api_me(self):
+        self.start(**self.PROXY)
+        self.assertEqual(json.loads(self.get("/api/me")), {"can_edit": True, "user": ""})
+        me = json.loads(self.get("/api/me", {"X-Forwarded-For": "10.0.0.5",
+                                             "X-Auth-Request-Email": "guest@aspl.net",
+                                             "X-Auth-Request-Groups": "other"}))
+        self.assertEqual(me, {"can_edit": False, "user": "guest@aspl.net"})
+        me = json.loads(self.get("/api/me", {"X-Forwarded-For": "10.0.0.5",
+                                             "X-Auth-Request-Email": "kid@aspl.net",
+                                             "X-Auth-Request-Groups": self.FAMILY}))
+        self.assertEqual(me, {"can_edit": True, "user": "kid@aspl.net"})
+
+    def test_api_me_on_a_read_only_server(self):
+        self.start(allow_write=False)
+        self.assertFalse(json.loads(self.get("/api/me"))["can_edit"])
+
+    def test_pages_hide_edit_controls_from_viewers(self):
+        self.start(**self.PROXY)
+        viewer = {"X-Forwarded-For": "10.0.0.5"}
+        for page in ("/", "/rooms", "/batteries", "/traffic"):
+            self.assertIn("const WRITABLE=true", self.get(page), page)
+            self.assertIn("const WRITABLE=false", self.get(page, viewer), page)
+        self.assertIn(netinv.VIEW_ONLY_NOTE, self.get("/batteries", viewer))
+        self.assertIn(netinv.VIEW_ONLY_NOTE, self.get("/rooms", viewer))
 
     def test_client_key(self):
         self.assertEqual(netinv._client_key("127.0.0.1", {"X-Forwarded-For": "1.2.3.4, 10.0.0.9"}),
@@ -569,15 +594,15 @@ class TestServer(_ServerCase):
                          "192.168.1.5")                       # a direct client can't forge it
         self.assertEqual(netinv._client_key("127.0.0.1", {}), "127.0.0.1")
 
-    def test_this_mac_needs_no_passcode(self):
-        self.start(passcode="hunter22", local=True)
+    def test_this_machine_may_edit(self):
+        self.start(local=True)
         self.assertEqual(self.post("/api/battery-log", {"device": "x"})[0], 200)
 
-    def test_lan_writes_without_passcode_refused(self):
+    def test_lan_serve_needs_no_passcode_to_start(self):
         args = argparse.Namespace(host="127.0.0.1", port=0, allow_write=True, lan=True)
-        with mock.patch.object(netinv, "serve_passcode", return_value=""), \
-                self.assertRaises(SystemExit):
-            netinv.make_server(args)
+        with mock.patch("builtins.print"):
+            srv = netinv.make_server(args)
+        srv.server_close()
 
 
 class TestAgent(_ServerCase):
@@ -589,7 +614,7 @@ class TestAgent(_ServerCase):
         self.patches_extra = [mock.patch.object(netinv, "agent_token", return_value=token)]
         for p in self.patches_extra:
             p.start()
-        self.start(passcode="pass-for-tests", local=True)
+        self.start(local=True)
         self.patches += self.patches_extra
         p = mock.patch.object(netinv, "DATA_DIR", self.tmp.name)
         p.start()

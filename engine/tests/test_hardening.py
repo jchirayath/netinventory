@@ -1,5 +1,5 @@
 """Tests for the fixes from the engineering-standard review: atomic writes,
-the hashed passcode, security headers, the audit trail, honest alerts and
+who may edit, security headers, the audit trail, honest alerts and
 battery detection, a blind scan, sync's local conflict check, one name key,
 and the static snapshot. Synthetic data only."""
 import argparse
@@ -57,42 +57,17 @@ class TestStore(unittest.TestCase):
             self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
 
 
-class TestPasscode(unittest.TestCase):
-    def test_hash_verifies_and_hides_the_passcode(self):
-        h = netinv.passcode_hash("correct horse")
-        self.assertTrue(h.startswith("scrypt$"))
-        self.assertNotIn("correct", h)
-        self.assertNotEqual(h, netinv.passcode_hash("correct horse"))   # salted
-        self.assertTrue(netinv.passcode_ok("correct horse", h))
-        self.assertFalse(netinv.passcode_ok("correct horsE", h))
-        self.assertFalse(netinv.passcode_ok("x", "scrypt$zz$broken"))
-
-    def test_plain_value_from_an_older_version_still_works(self):
-        self.assertTrue(netinv.passcode_ok("old-plain-1", "old-plain-1"))
-        self.assertFalse(netinv.passcode_ok("old-plain-2", "old-plain-1"))
-
-    def test_upgrade_stores_a_hash(self):
-        with mock.patch("connectors.kc_set") as kc_set:
-            v = netinv._upgrade_passcode("plain-pass-1")
-        self.assertTrue(netinv.passcode_ok("plain-pass-1", v))
-        kc_set.assert_called_once_with("serve", "passcode", v)
-        with mock.patch("connectors.kc_set") as kc_set:
-            self.assertEqual(netinv._upgrade_passcode(v), v)        # already a hash
-            self.assertEqual(netinv._upgrade_passcode(""), "")
-        kc_set.assert_not_called()
-
-
 class TestCredsOnly(unittest.TestCase):
     def test_export_only_named_providers(self):
-        store_ = {("agent", "token"): "tok", ("serve", "passcode"): "pc",
+        store_ = {("agent", "token"): "tok",
                   ("tuya", "api_key"): "vendor-secret"}
         out = io.StringIO()
         with mock.patch("connectors.kc_get", lambda p, f: store_.get((p, f))), \
                 mock.patch.object(sys, "stdout", out), \
                 mock.patch.object(out, "isatty", return_value=False, create=True):
-            netinv.cmd_creds(argparse.Namespace(action="export", only="agent,serve"))
+            netinv.cmd_creds(argparse.Namespace(action="export", only="agent"))
         data = json.loads(out.getvalue())
-        self.assertEqual(sorted(data["creds"]), ["agent", "serve"])
+        self.assertEqual(sorted(data["creds"]), ["agent"])
         self.assertEqual(data["tokens"], {})
         self.assertNotIn("vendor-secret", out.getvalue())
 
@@ -108,13 +83,15 @@ class TestServeHardening(_ServerCase):
             html = r.read().decode()
         self.assertNotIn('onclick="rename(', html)    # no value inside an inline handler
 
-    def test_audit_records_edits_and_refusals(self):
-        self.start(passcode="hunter22", local=False)
-        self.assertEqual(self.post("/api/battery-log", {"device": "Garage Lock"}, "hunter22")[0],
-                         200)
-        with mock.patch("time.sleep"):
-            self.assertEqual(self.post("/api/battery-log", {"device": "Garage Lock"}, "nope")[0],
-                             401)
+    def test_audit_records_who_edited(self):
+        self.start(editors="family", trusted="127.0.0.1/32", local=None)
+        signed = {"X-Forwarded-For": "10.0.0.5", "X-Auth-Request-Groups": "family"}
+        self.assertEqual(self.post("/api/battery-log", {"device": "Garage Lock"},
+                                   {**signed, "X-Auth-Request-Email": "kid@aspl.net"})[0], 200)
+        self.assertEqual(self.post("/api/battery-log", {"device": "Garage Lock"})[0], 200)
+        # a viewer's refusal stays in the access log only
+        self.assertEqual(self.post("/api/battery-log", {"device": "Garage Lock"},
+                                   {"X-Forwarded-For": "10.0.0.6"})[0], 403)
         # the line is written just after the reply goes out: give it a moment
         import time
         for _ in range(100):
@@ -122,16 +99,17 @@ class TestServeHardening(_ServerCase):
             if len(rows) >= 2:
                 break
             time.sleep(0.02)
-        self.assertEqual([(r["Action"], r["Target"], r["Status"]) for r in rows],
-                         [("battery-log", "Garage Lock", "200"),
-                          ("battery-log", "Garage Lock", "401")])
-        self.assertTrue(all(r["Who"] for r in rows))
+        time.sleep(0.1)
+        rows = store.read_rows(netinv.AUDIT_LOG, ["Who", "Action", "Target", "Status"])
+        self.assertEqual([(r["Who"], r["Action"], r["Target"], r["Status"]) for r in rows],
+                         [("kid@aspl.net", "battery-log", "Garage Lock", "200"),
+                          ("this machine", "battery-log", "Garage Lock", "200")])
 
-    def test_refusals_without_a_passcode_attempt_are_not_audited(self):
-        self.start(passcode="hunter22", local=False)
+    def test_refusals_are_not_audited(self):
+        self.start(local=False)
         import urllib.error
         import urllib.request
-        for _ in range(5):                 # wrong Content-Type: 415, no passcode needed
+        for _ in range(5):                 # wrong Content-Type: 415
             req = urllib.request.Request(self.base + "/api/battery-log", data=b"{}",
                                          headers={"Content-Type": "text/plain"})
             with self.assertRaises(urllib.error.HTTPError):

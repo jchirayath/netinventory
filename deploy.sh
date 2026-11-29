@@ -7,7 +7,7 @@
 # Usage:  ./deploy.sh user@host [path] [options]
 #           path                  where it lives there (default: netinventory, in $HOME)
 #           --copy-credentials    also copy cloud logins, the email settings, the
-#                                 serve passcode and cached login tokens, over the
+#                                 agent token and cached login tokens, over the
 #                                 ssh pipe (stored in Keychain on a Mac, else in
 #                                 ~/.netinv/credentials.json, owner-only)
 #           --watch-args "..."    watch arguments there (default: --interval 300
@@ -113,9 +113,8 @@ WantedBy=default.target
 EOF
 }
 unit netinv-watch "netinventory watch" "watch $WATCH_ARGS"
-SERVE_ARGS="serve --lan"
-.venv/bin/python -c 'import connectors,sys; sys.exit(0 if connectors.kc_get("serve","passcode") else 1)' \
-  && SERVE_ARGS="serve --lan --allow-write"
+# The LAN can look; only this box itself edits (serve's can_edit).
+SERVE_ARGS="serve --lan --allow-write"
 unit netinv-serve "netinventory dashboard" "$SERVE_ARGS"
 systemctl --user daemon-reload
 systemctl --user enable netinv-watch >/dev/null 2>&1
@@ -150,7 +149,7 @@ fi
 if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != yes ]; then
   echo "  ! to keep running after you log out and across reboots: sudo loginctl enable-linger $USER"
 fi
-[ "$SERVE_ARGS" = "serve --lan" ] && echo "  (dashboard is read-only there: no passcode stored; deploy with --copy-credentials, or run netinv set-passcode there)"
+echo "  (other devices on the LAN can view the dashboard, not edit it)"
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 echo "  dashboard: http://${IP:-<pi-ip>}:8787/batteries"
 REMOTE

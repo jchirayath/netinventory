@@ -1,7 +1,7 @@
 // Live test of the app's API client against a running agent. Skipped unless
 // NETINV_E2E is set to the agent's LAN address (e.g. http://192.168.1.5:8787)
-// and NETINV_E2E_PASS to its passcode; the agent must run
-// `netinv serve --lan --allow-write` on a throwaway copy of the data.
+// the agent must run `netinv serve --lan --allow-write` on a throwaway copy
+// of the data, and let this client edit.
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -9,21 +9,18 @@ import 'package:netinventory/api.dart';
 
 void main() {
   final base = Platform.environment['NETINV_E2E'] ?? '';
-  final pass = Platform.environment['NETINV_E2E_PASS'] ?? '';
   final skip = base.isEmpty ? 'set NETINV_E2E to run against a live agent' : null;
 
   setUpAll(() => HttpOverrides.global = null); // flutter_test blocks real HTTP
 
-  test('reads batteries, needs the passcode to write, then edits and deletes', () async {
+  test('reads batteries and who may edit, then logs, edits and deletes', () async {
     final api = Api(base);
     final data = await api.batteries();
     expect((data['devices'] as List).isNotEmpty, isTrue);
 
-    final entry = {'device': 'Flume Sensor', 'event': 'checked', 'notes': 'app e2e'};
-    final denied = await api.logBattery(entry);
-    expect(denied.needsPasscode, isTrue, reason: 'status ${denied.status}');
+    expect((await api.me()).canEdit, isTrue);
 
-    api.passcode = pass;
+    final entry = {'device': 'Flume Sensor', 'event': 'checked', 'notes': 'app e2e'};
     final ok = await api.logBattery(entry);
     expect(ok.ok, isTrue, reason: ok.error);
     final id = '${(ok.body['entry'] as Map)['Id']}';
@@ -42,7 +39,7 @@ void main() {
   }, skip: skip);
 
   test('reads board, monitors and events; moves a device and puts it back', () async {
-    final api = Api(base, passcode: pass);
+    final api = Api(base);
     final board = await api.board();
     expect(await api.monitors(), isA<List>());
     expect(await api.events(), isA<List>());

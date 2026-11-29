@@ -161,12 +161,16 @@ class BatteriesTab extends StatefulWidget {
   final Map<String, dynamic> data; // /api/batteries
   final String? error; // the load failed: say so, not "no devices"
   final Future<void> Function() onChanged;
+
+  /// False for a view-only user: no Log, Edit details or entry edits.
+  final bool canEdit;
   const BatteriesTab(
       {super.key,
       required this.api,
       required this.data,
       this.error,
-      required this.onChanged});
+      required this.onChanged,
+      this.canEdit = true});
 
   @override
   State<BatteriesTab> createState() => _BatteriesTabState();
@@ -186,10 +190,6 @@ class _BatteriesTabState extends State<BatteriesTab> {
 
   void _say(String msg) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-
-  /// Run a write; when the agent wants the passcode, ask once and retry.
-  Future<WriteResult> _write(Future<WriteResult> Function() send) =>
-      writeWithPasscode(context, widget.api, send);
 
   String _explain(WriteResult r) => explainWrite(r);
 
@@ -292,7 +292,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
       'level': lvl.text.trim(),
       'notes': notes.text.trim(),
     };
-    final r = await _write(() => entry == null
+    final r = await (entry == null
         ? widget.api.logBattery(body)
         : widget.api.editBattery('${entry['Id']}', body));
     if (!mounted) return;
@@ -365,8 +365,8 @@ class _BatteriesTabState extends State<BatteriesTab> {
       ),
     );
     if (saved != true || !mounted) return;
-    final r = await _write(() => widget.api.setBatteryDevice(device,
-        name: name.text.trim(), room: room, type: type, tracked: tracked));
+    final r = await widget.api.setBatteryDevice(device,
+        name: name.text.trim(), room: room, type: type, tracked: tracked);
     if (!mounted) return;
     _say(r.ok ? 'Saved ${name.text.trim()}' : 'Not saved: ${_explain(r)}');
     if (r.ok) await widget.onChanged();
@@ -387,7 +387,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
       ),
     );
     if (yes != true || !mounted) return;
-    final r = await _write(() => widget.api.deleteBattery('${e['Id']}'));
+    final r = await widget.api.deleteBattery('${e['Id']}');
     if (!mounted) return;
     _say(r.ok ? 'Deleted' : 'Not deleted: ${_explain(r)}');
     if (r.ok) await widget.onChanged();
@@ -422,6 +422,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
                 child: Text(batteryName(s),
                     style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
               ),
+              if (widget.canEdit)
               TextButton.icon(
                 icon: const Icon(Icons.edit_rounded, size: 16),
                 label: const Text('Edit details'),
@@ -504,6 +505,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
               const Text('Change log',
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
               const Spacer(),
+              if (widget.canEdit)
               FilledButton.tonalIcon(
                 icon: const Icon(Icons.add_rounded, size: 18),
                 label: const Text('Log change'),
@@ -532,7 +534,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
                         '${e['Source'] == 'auto' ? '(detected) ' : ''}${e['Notes']}',
                         style: TextStyle(
                             fontSize: 12, color: cs.onSurface.withValues(alpha: .6))),
-                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                trailing: !widget.canEdit ? null : Row(mainAxisSize: MainAxisSize.min, children: [
                   IconButton(
                       tooltip: 'Edit',
                       icon: const Icon(Icons.edit_rounded, size: 17),
@@ -654,12 +656,14 @@ class _BatteriesTabState extends State<BatteriesTab> {
               ]),
             ),
           ),
-          const SizedBox(width: 6),
-          FilledButton.icon(
-            icon: const Icon(Icons.battery_charging_full_rounded, size: 18),
-            label: const Text('Log'),
-            onPressed: () => _openForm(),
-          ),
+          if (widget.canEdit) ...[
+            const SizedBox(width: 6),
+            FilledButton.icon(
+              icon: const Icon(Icons.battery_charging_full_rounded, size: 18),
+              label: const Text('Log'),
+              onPressed: () => _openForm(),
+            ),
+          ],
         ]),
       ),
       const Divider(),

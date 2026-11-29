@@ -123,6 +123,11 @@ AGENT_EVERY = _cfg("agent_every", "NETINV_AGENT_EVERY", "5m")
 # Reverse proxies (addresses or CIDRs) whose X-Forwarded-For names the real
 # client, besides loopback: e.g. the Docker network Caddy reaches serve over.
 TRUSTED_PROXIES = _cfg("trusted_proxies", "NETINV_TRUSTED_PROXIES", "")
+# Who may edit through a sign-in proxy (net.aspl.net: Entra ID through
+# oauth2-proxy): the ids of groups, comma-separated, matched against the
+# X-Auth-Request-Groups the proxy adds. Believed only from trusted_proxies
+# (an explicit entry, not loopback). Unset, only this machine edits.
+EDITOR_GROUPS = _cfg("editor_groups", "NETINV_EDITOR_GROUPS", "")
 
 
 def subnet_prefix(subnet=None):
@@ -2731,8 +2736,7 @@ def cmd_creds(args):
     JSON on stdout, for `deploy.sh --copy-credentials` to pipe over ssh;
     creds-import: store that JSON here. Never written to a file in transit."""
     import connectors
-    providers = dict(connectors.PROVIDERS, email=EMAIL_FIELDS, serve=[("passcode", True, "")],
-                     agent=[("token", True, "")])
+    providers = dict(connectors.PROVIDERS, email=EMAIL_FIELDS, agent=[("token", True, "")])
     if args.action == "export":
         if sys.stdout.isatty():
             sys.exit("  refusing to print secrets to a terminal; pipe it (deploy.sh does)")
@@ -3956,9 +3960,10 @@ _PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"),
               ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"))
 
 
-def render_page(page, active, writable=False):
+def render_page(page, active, writable=False, ro_note=None):
     """A page template -> its HTML: the theme and the logo header in, the
-    writable flag and passcode helpers filled."""
+    writable flag and the write helper filled. ro_note replaces the pages'
+    read-only hints (which say how to turn writes on)."""
     from urllib.parse import quote
     icon = ('<link rel=icon href="data:image/svg+xml,'
             + quote(_logo(32), safe=" =:/") + '">')
@@ -3966,11 +3971,14 @@ def render_page(page, active, writable=False):
                    + f'>{label}</a>' for key, href, label in _PAGE_TABS)
     header = (f'<header class=top><a class=brand href="./">{_logo(30)}'
               f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav></header>')
-    return (page.replace("__THEME__", _THEME_CSS)
+    html = (page.replace("__THEME__", _THEME_CSS)
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)
             .replace("__WRITABLE__", "true" if writable else "false")
             .replace("__AUTHJS__", _AUTH_JS))
+    for hint in _RO_HINTS if ro_note is not None else ():
+        html = html.replace(hint, ro_note)
+    return html
 
 
 _DASHBOARD = """<!doctype html><meta charset=utf-8><title>netinventory</title>
@@ -4672,14 +4680,14 @@ async function load(force){if(!force&&(dragId!=null||editing||menu.style.display
 load();setInterval(load,15000)</script>"""
 
 
-class PasscodeGuard:
-    """Wrong-passcode limiter, per client address and shared by every
-    request thread: MAX misses from one address within WINDOW seconds lock
-    that address (only) out of edits for WINDOW seconds, and each miss costs
-    its sender a DELAY (outside the lock, so other clients aren't held up)."""
+class MissGuard:
+    """Wrong-token limiter, per client address and shared by every request
+    thread: MAX misses from one address within WINDOW seconds lock that
+    address (only) out for WINDOW seconds, and each miss costs its sender a
+    DELAY (outside the lock, so other clients aren't held up)."""
     MAX, WINDOW, DELAY = 10, 600, 1.0
 
-    def __init__(self, what="passcodes", locks="its edits"):
+    def __init__(self, what="agent tokens", locks="its agent sync"):
         import threading
         self.what, self.locks = what, locks       # for the log line
         self._lock = threading.Lock()
@@ -4735,7 +4743,7 @@ class HostCheck:
 
 
 def _client_key(addr, headers):
-    """Who to count wrong passcodes against. Behind a reverse proxy on this
+    """Who to count wrong tokens against (and log a refusal under). Behind a reverse proxy on this
     machine every request comes from loopback, so use the address the proxy
     reports (the last X-Forwarded-For entry, the one the proxy itself added).
     A direct client's own X-Forwarded-For is ignored: it could forge it.
@@ -4747,19 +4755,11 @@ def _client_key(addr, headers):
 
 
 def _trusted_proxy(addr):
-    import ipaddress
-    if addr in ("127.0.0.1", "::1"):
-        return True
-    try:
-        ip = ipaddress.ip_address(addr)
-        return any(ip in ipaddress.ip_network(n.strip(), strict=False)
-                   for n in TRUSTED_PROXIES.split(",") if n.strip())
-    except ValueError:
-        return False
+    return addr in ("127.0.0.1", "::1") or _proxy_vouches(addr)
 
 
 def _local_client(addr, headers=None):
-    """True for a request from this machine itself, which needs no passcode.
+    """True for a request from this machine itself, which may always edit.
     Not when a reverse proxy forwarded it (Caddy on the Pi always adds
     X-Forwarded-For): the proxy connects from loopback for every LAN
     client. A local caller adding the header only loses its exemption."""
@@ -4769,52 +4769,46 @@ def _local_client(addr, headers=None):
     return addr in ("127.0.0.1", "::1")
 
 
-def serve_passcode():
-    """What checks the passcode other devices need to edit through serve: a
-    scrypt verifier (see passcode_hash), a plain passcode stored by an older
-    version, or '' when none is set."""
-    import connectors
-    return connectors.kc_get("serve", "passcode") or ""
-
-
-_SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
-
-
-def passcode_hash(p):
-    """A salted scrypt verifier, so the stored value is never the passcode."""
-    import hashlib
-    salt = os.urandom(16)
-    h = hashlib.scrypt(p.encode(), salt=salt, **_SCRYPT)
-    return f"scrypt${salt.hex()}${h.hex()}"
-
-
-def passcode_ok(given, stored):
-    """Constant-time check of a passcode against what serve_passcode() holds."""
-    import hashlib
-    import hmac
-    if stored.startswith("scrypt$"):
-        try:
-            _, salt, want = stored.split("$")
-            got = hashlib.scrypt(given.encode(), salt=bytes.fromhex(salt), **_SCRYPT)
-            return hmac.compare_digest(got.hex(), want)
-        except ValueError:
-            return False
-    return hmac.compare_digest(given.encode(), stored.encode())
-
-
-def _upgrade_passcode(stored):
-    """Store a plain passcode left by an older version as a verifier.
-    Returns what serve should check against from now on."""
-    if not stored or stored.startswith("scrypt$"):
-        return stored
-    import connectors
-    verifier = passcode_hash(stored)
+def _proxy_vouches(addr):
+    """True when addr is a sign-in proxy listed in trusted_proxies. Loopback
+    doesn't count: the Pi's Caddy forwards LAN clients from loopback and
+    passes their own headers through, so they could claim any identity."""
+    import ipaddress
     try:
-        connectors.kc_set("serve", "passcode", verifier)
-    except (OSError, subprocess.CalledProcessError) as e:
-        print(f"  ! couldn't store the passcode as a hash ({e}); still checking it",
-              file=sys.stderr)
-    return verifier
+        ip = ipaddress.ip_address(addr)
+        return any(ip in ipaddress.ip_network(n.strip(), strict=False)
+                   for n in TRUSTED_PROXIES.split(",") if n.strip())
+    except ValueError:
+        return False
+
+
+def signed_in(addr, headers):
+    """(email, groups) the sign-in proxy vouches for, or ('', set()). The
+    proxy (Caddy on betty) strips these headers from what clients send and
+    sets them from the Entra session, so they're believed only from it."""
+    if headers is None or not _proxy_vouches(addr):
+        return "", set()
+    email = (headers.get("X-Auth-Request-Email") or headers.get("X-Auth-Request-User")
+             or "").strip()
+    groups = {g.strip().lower() for g in (headers.get("X-Auth-Request-Groups") or "").split(",")
+              if g.strip()}
+    return email, groups
+
+
+def editor_groups():
+    return {g.strip().lower() for g in EDITOR_GROUPS.split(",") if g.strip()}
+
+
+def can_edit(addr, headers):
+    """(may this request edit, who it is). This machine always may; anyone
+    else only when signed in through the proxy as a member of an
+    editor_groups group. Everyone else can look but not change."""
+    if _local_client(addr, headers):
+        return True, "this machine"
+    email, groups = signed_in(addr, headers)
+    if email and groups & editor_groups():
+        return True, email
+    return False, email or _client_key(addr, headers or {})
 
 
 # Sent with every response from serve. No CORS header (see _send). The pages
@@ -4872,37 +4866,12 @@ def _lan_ip():
         return ""
 
 
-def cmd_set_passcode(args):
-    import getpass
-    import connectors
-    p = getpass.getpass("Passcode for edits from other devices (blank = remove): ")
-    if not p:
-        connectors.kc_delete("serve", "passcode")
-        print("  passcode removed; serve --lan --allow-write will refuse to start")
-        return
-    if len(p) < 8:
-        sys.exit("  ! use at least 8 characters")
-    if getpass.getpass("Again: ") != p:
-        sys.exit("  ! the two entries differ")
-    connectors.kc_set("serve", "passcode", passcode_hash(p))
-    print("  stored (as a salted hash). Restart serve; each phone or browser asks for it once.")
-
-
-# Shared by every page: send a write, and when the server wants the passcode
-# (a device other than this Mac, see cmd_serve) ask for it once and keep it
-# in this browser. Paths are made relative, so the pages also work under a
-# reverse proxy's prefix (homehub serves them at /netinv/).
-_AUTH_JS = """function getPass(){try{return localStorage.getItem('netinvPass')||''}catch(e){return ''}}
-function setPass(p){try{localStorage.setItem('netinvPass',p)}catch(e){}}
-async function apiPost(path,body){
- path=path.replace(/^\\//,'');
- for(let i=0;i<3;i++){
-  const h={'Content-Type':'application/json'};const pc=getPass();if(pc)h['X-Netinv-Passcode']=pc;
-  const r=await fetch(path,{method:'POST',headers:h,body:JSON.stringify(body)});
-  if(r.status!=401)return r;
-  const p=prompt(i?'Wrong passcode. Try again:':'Passcode to make changes (set it with: netinv set-passcode):');
-  if(p==null)return r;setPass(p)}
- return fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Netinv-Passcode':getPass()},
+# Shared by every page: send a write. Paths are made relative, so the pages
+# also work under a reverse proxy's prefix (homehub serves them at /netinv/).
+# Who may edit is the server's call (can_edit): a refusal comes back as a 403
+# with its reason, which each page shows like any other error.
+_AUTH_JS = """async function apiPost(path,body){
+ return fetch(path.replace(/^\\//,''),{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify(body)})}"""
 
 
@@ -5315,6 +5284,7 @@ def api_payload(path):
 
 # The pages' read-only hints say how to make them writable; a static copy
 # never can be, so they say where the snapshot came from instead.
+VIEW_ONLY_NOTE = "View only: changes need a sign-in in the netinventory editors group."
 _RO_HINTS = ("Read-only: start with\n <code>netinv serve --allow-write</code> to move devices.",
              "Read-only: start the server with --allow-write to log changes here, "
              "or use: netinv battery log \"<device>\"")
@@ -5335,9 +5305,7 @@ def export_site(out):
     banner = (f'<div style="background:var(--warn-bg);color:var(--fair);padding:6px 12px;'
               f'border-bottom:1px solid var(--warn-line);margin:0 -16px">{note}</div>')
     for rel, (page, active) in pages.items():
-        html = render_page(page, active)
-        for hint in _RO_HINTS:
-            html = html.replace(hint, note)
+        html = render_page(page, active, ro_note=note)
         # Every page says it's a snapshot (the dashboard has no read-only
         # hint to replace), and none polls for news that can't come.
         html = html.replace("</style>", "</style>" + banner, 1)
@@ -5363,7 +5331,6 @@ def cmd_export_site(args):
 
 
 def cmd_serve(args):
-    _upgrade_passcode(serve_passcode())  # not in make_server: tests build servers
     srv = make_server(args)
     try:
         srv.serve_forever()
@@ -5382,11 +5349,8 @@ def make_server(args):
     if getattr(args, "lan", False):
         args.host = "0.0.0.0"
     local_only = args.host in ("127.0.0.1", "localhost", "::1")
-    # Edits from any device but this Mac need the passcode (set-passcode);
-    # serving writes to the LAN without one would let anyone there edit.
-    passcode = serve_passcode()
-    if allow_write and not local_only and not passcode:
-        sys.exit("  ! --allow-write on the LAN needs a passcode first: netinv set-passcode")
+    # Edits come from this machine, or from editor_groups members signed in
+    # through the proxy (can_edit). Every other device can look, not change.
     # Category edits on the board: types, apps, and a room's floor and aliases.
     CATEGORY_PATHS = ("/api/type-add", "/api/type-edit", "/api/type-delete",
                       "/api/app-add", "/api/app-edit", "/api/app-delete", "/api/room-edit")
@@ -5399,16 +5363,14 @@ def make_server(args):
                    "/api/room-rename", "/api/traffic-run", *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
-    verify_slots = threading.BoundedSemaphore(2)   # concurrent passcode (scrypt) checks
     import hmac
     write_lock = threading.Lock()
-    guard = PasscodeGuard()
     hosts = None                         # HostCheck, once the port is bound (below)
     # The agent (the Pi) connects to /api/agent/* with this token; unset, those
     # paths don't exist. `changed` wakes its stream after an edit made here.
     agent_secret = agent_token()
     # its own count: token misses never lock out edits
-    agent_guard = PasscodeGuard("agent tokens", "its agent sync")
+    agent_guard = MissGuard("agent tokens", "its agent sync")
     changed = threading.Condition()
     generation = [0]
 
@@ -5442,8 +5404,8 @@ def make_server(args):
             super().send_error(code, *a, **kw)
 
         def log_request(self, code="-", size="-"):
-            # Refusals and errors only: a 401/403/421/429 is someone without
-            # the passcode or token, a 5xx is a bug. The query string is left
+            # Refusals and errors only: a 401/403/421/429 is a viewer trying to
+            # edit or someone without the agent token, a 5xx is a bug. The query string is left
             # out; nothing secret travels in it, and it keeps lines short.
             # A garbled request is answered before headers/path exist.
             if str(code)[:1] in ("4", "5"):
@@ -5453,6 +5415,9 @@ def make_server(args):
                     log(f"serve: {who} {getattr(self, 'command', '-')} {path} -> {code}")
                 except Exception:  # noqa: BLE001  (logging must never break a reply)
                     pass
+
+        def _may_edit(self):
+            return allow_write and can_edit(self.client_address[0], self.headers)[0]
 
         def _host_ok(self):
             """Answer only requests addressed to this machine: a page on another
@@ -5476,9 +5441,17 @@ def make_server(args):
                     "/rooms": (_ROOMS_PAGE, "rooms"), "/batteries": (_BATTERY_PAGE, "batteries"),
                     "/traffic": (_TRAFFIC_PAGE, "traffic")}.get(path)
             if page:
-                # inject whether writes are enabled so the UI shows edit controls
-                html = render_page(*page, writable=allow_write)
+                # inject whether this visitor may edit, so the UI shows edit controls
+                html = (render_page(*page, writable=True) if self._may_edit()
+                        else render_page(*page, ro_note=VIEW_ONLY_NOTE) if allow_write
+                        else render_page(*page))
                 _send(self, 200, html.encode(), "text/html; charset=utf-8")
+                return
+            if path == "/api/me":
+                # what the app needs to show or hide its edit controls
+                who = signed_in(self.client_address[0], self.headers)[0]
+                _send(self, 200, _json.dumps({"can_edit": self._may_edit(),
+                                              "user": who}).encode(), "application/json")
                 return
             if path == "/api/battery":
                 from urllib.parse import parse_qs, urlparse
@@ -5521,22 +5494,19 @@ def make_server(args):
             if path not in WRITE_PATHS and path != "/api/agent/sync":
                 return                   # unknown paths: the access log has them
             status = str(self._status or "")
-            if not (status.startswith("2") or status == "401"):
-                # Edits that happened, and wrong passcodes (the lockout caps
-                # those at ~10 per client per 10 min). Other refusals need no
-                # passcode to send, so they stay in the access log: here they
-                # could flood the file and rotate the real edits out of it.
+            if not status.startswith("2"):
+                # Edits that happened. Refusals stay in the access log: here
+                # they could flood the file and rotate the real edits out of it.
                 return
             if path == "/api/agent/sync" and (self._status != 200 or not self._audit_detail):
                 # Only the agent's own imports of edits. Tokenless probes from
                 # the internet (401/429) are in the access log; recording them
                 # here would let a stranger push the real edits out of the file.
                 return
-            local = _local_client(self.client_address[0], self.headers)
-            who = "this machine" if local else _client_key(self.client_address[0],
-                                                           self.headers)
             if path == "/api/agent/sync":
-                who += " (agent)"
+                who = _client_key(self.client_address[0], self.headers) + " (agent)"
+            else:              # the signed-in editor's email, or "this machine"
+                who = can_edit(self.client_address[0], self.headers)[1]
             target = ""
             try:
                 req = _json.loads(self._raw or b"{}")
@@ -5602,36 +5572,17 @@ def make_server(args):
                     _send(self, 403, b'{"error":"cross-origin write rejected"}',
                           "application/json")
                     return
-            # The passcode, checked only after the same-origin gates above, so a
-            # cross-site form post can't count as a miss and lock anyone out.
-            client = _client_key(self.client_address[0], self.headers)
-            local = _local_client(self.client_address[0], self.headers)
-            if not local and not passcode:
-                # e.g. bound to 127.0.0.1 behind a reverse proxy with no passcode set
-                _send(self, 403, b'{"error":"edits from other devices need a passcode: '
-                                 b'netinv set-passcode"}', "application/json")
+            # Who may edit, checked after the same-origin gates above.
+            ok, _who = can_edit(self.client_address[0], self.headers)
+            if not ok:
+                msg = ("view only: you're signed in, but only the netinventory editors "
+                       "group can make changes" if signed_in(self.client_address[0],
+                                                             self.headers)[0]
+                       else "view only: changes are made on this machine, or signed in "
+                            "on net.aspl.net")
+                _send(self, 403, _json.dumps({"error": msg, "view_only": True}).encode(),
+                      "application/json")
                 return
-            if passcode and not local:
-                if guard.locked(client):
-                    _send(self, 429, b'{"error":"too many wrong passcodes; try again later"}',
-                          "application/json")
-                    return
-                given = self.headers.get("X-Netinv-Passcode", "")
-                # scrypt takes ~16 MB a check: at most two at a time, so a burst
-                # of wrong guesses queues (and meets the lockout, re-checked
-                # inside) instead of exhausting a Pi's memory.
-                with verify_slots:
-                    locked_now = guard.locked(client)
-                    ok = not locked_now and passcode_ok(given, passcode)
-                if locked_now:
-                    _send(self, 429, b'{"error":"too many wrong passcodes; try again later"}',
-                          "application/json")
-                    return
-                if not ok:
-                    guard.fail(client)
-                    _send(self, 401, b'{"error":"passcode required","auth":true}',
-                          "application/json")
-                    return
             try:
                 req = _json.loads(raw or b"{}")
                 if not isinstance(req, dict):
@@ -5695,7 +5646,7 @@ def make_server(args):
 
         def _agent_ok(self):
             """Bearer token from the agent, compared in constant time; wrong
-            ones count toward the same per-client lockout as passcodes."""
+            ones count toward a per-client lockout."""
             if not agent_secret:
                 self.send_error(404)
                 return False
@@ -5963,12 +5914,14 @@ def make_server(args):
     print(f"  netinventory API on http://{args.host}:{args.port}  "
           f"(/, /rooms, /batteries, /api/devices, /api/summary, /api/alerts, /api/events, "
           f"/api/board, /api/batteries, /api/battery?device=)")
+    eg = editor_groups()
     print(f"  writes: {'ENABLED' if allow_write else 'disabled (read-only)'}"
-          + (f"; other devices need the passcode" if allow_write and passcode else ""))
+          + ("; from this machine" + (f" and {len(eg)} editor group(s) via the sign-in proxy"
+                                      if eg else "") if allow_write else ""))
     if not local_only:
         ip = _lan_ip()
         print(f"  on your network: http://{ip or '<this-mac-ip>'}:{args.port}/batteries")
-        print("  ! the inventory is readable by anyone on the LAN (edits need the passcode)")
+        print("  ! the inventory is readable by anyone on the LAN (they can't edit)")
     return srv
 
 
@@ -6219,15 +6172,13 @@ def main():
                          "and log battery changes (default: read-only)")
     sv.add_argument("--lan", action="store_true",
                     help="serve to the whole network (same as --host 0.0.0.0); "
-                         "with --allow-write, edits need the passcode (set-passcode)")
+                         "other devices can look but not edit")
     sv.set_defaults(func=cmd_serve)
 
     ex = sub.add_parser("export-site", help="write a read-only static copy of the "
                         "dashboard, room board and batteries (for ./deploy-betty.sh)")
     ex.add_argument("out", help="directory to write into")
     ex.set_defaults(func=cmd_export_site)
-    spc = sub.add_parser("set-passcode", help="passcode other devices need to edit via serve")
-    spc.set_defaults(func=cmd_set_passcode)
 
     sy = sub.add_parser("sync", help="merge edits with another copy (user@host[:path] or a "
                                      "directory); battery log, monitors, rooms, names, notes")

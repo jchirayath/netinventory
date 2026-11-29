@@ -404,9 +404,9 @@ class TestTrafficServer(test_battery._ServerCase):
         self.assertEqual(self.post("/api/traffic-run", {})[0], 409)
         self.assertEqual(self.api()["running"]["via"], "pi@host")
 
-    def test_other_devices_need_the_passcode(self):
-        self.start(via="pi@host", passcode="hunter22", local=False)
-        self.assertEqual(self.post("/api/traffic-run", {})[0], 401)
+    def test_other_devices_cannot_run_it(self):
+        self.start(via="pi@host", local=False)
+        self.assertEqual(self.post("/api/traffic-run", {})[0], 403)
 
 
 class TestRunTrafficLock(unittest.TestCase):

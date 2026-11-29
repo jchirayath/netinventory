@@ -11,8 +11,8 @@
 #         ./scan-jobs.sh status
 #         ./scan-jobs.sh logs                 (follow the log; Ctrl-C to quit)
 #         ./scan-jobs.sh serve-start [args]   the dashboard as a LaunchAgent too
-#                                             (default: --lan --allow-write once a
-#                                             passcode is set, else --allow-write)
+#                                             (default: --allow-write, this Mac only;
+#                                             add --lan to let the LAN look, not edit)
 #         ./scan-jobs.sh serve-stop | serve-status
 set -euo pipefail
 
@@ -96,15 +96,9 @@ serve_loaded() { launchctl print "$DOMAIN/$SERVE_LABEL" >/dev/null 2>&1; }
 
 serve_start() {
   local args=("$@") py; py="$(python_bin)"
-  if [ ${#args[@]} -eq 0 ]; then
-    # LAN writes need a passcode (serve refuses them without one)
-    if (cd "$ENGINE" && "$py" -c 'import netinv,sys; sys.exit(0 if netinv.serve_passcode() else 1)'); then
-      args=(--lan --allow-write)
-    else
-      args=(--allow-write)
-      echo "No passcode set, so the dashboard is this Mac only. For your phone: netinv set-passcode, then serve-start again."
-    fi
-  fi
+  # Edits come from this Mac only (other devices can look, never edit);
+  # family members edit on net.aspl.net, and sync brings the change here.
+  [ ${#args[@]} -eq 0 ] && args=(--allow-write)
   serve_stop quiet
   write_agent "$SERVE_LABEL" "$SERVE_PLIST" "$SERVE_LOG" "$py" netinv.py serve "${args[@]}"
   launchctl bootstrap "$DOMAIN" "$SERVE_PLIST"

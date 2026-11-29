@@ -77,8 +77,9 @@ Map? boardDeviceForMac(Map board, String mac) {
   final m = mac.toUpperCase();
   if (m.isEmpty) return null;
   for (final d in (board['devices'] as List?) ?? const []) {
-    if (((d as Map)['macs'] as List? ?? []).any((x) => '$x'.toUpperCase() == m))
+    if (((d as Map)['macs'] as List? ?? []).any((x) => '$x'.toUpperCase() == m)) {
       return d;
+    }
   }
   return null;
 }
@@ -175,21 +176,25 @@ Future<bool> editBoardDevice(
   if (newName.isNotEmpty && newName != d['name']) {
     steps.add(('name', () => api.renameBoard(id, newName)));
   }
-  if (room != (rooms.contains(d['room']) ? d['room'] : ''))
+  if (room != (rooms.contains(d['room']) ? d['room'] : '')) {
     steps.add(('room', () => api.setRoom(id, room)));
-  if (type != (types.contains(d['type']) ? d['type'] : ''))
+  }
+  if (type != (types.contains(d['type']) ? d['type'] : '')) {
     steps.add(('type', () => api.setType(id, type)));
-  if (app != (apps.any((a) => a['key'] == d['app']) ? d['app'] : ''))
+  }
+  if (app != (apps.any((a) => a['key'] == d['app']) ? d['app'] : '')) {
     steps.add(('app', () => api.setApp(id, app)));
+  }
   if (steps.isEmpty) return false;
 
   final warnings = <String>[];
   for (final (what, send) in steps) {
     if (!context.mounted) return true;
-    final r = await writeWithPasscode(context, api, send);
+    final r = await send();
     if (!r.ok) {
-      if (context.mounted)
+      if (context.mounted) {
         say(context, 'Could not change the $what: ${explainWrite(r)}');
+      }
       return what != steps.first.$1; // earlier steps did save
     }
     if (what == 'name') {
@@ -199,8 +204,9 @@ Future<bool> editBoardDevice(
       );
     }
   }
-  if (context.mounted)
+  if (context.mounted) {
     say(context, warnings.isEmpty ? 'Saved' : 'Saved. ${warnings.join(' ')}');
+  }
   return true;
 }
 
@@ -229,12 +235,16 @@ class RoomsTab extends StatefulWidget {
   final Map<String, dynamic> board; // /api/board
   final String? error;
   final Future<void> Function() onChanged;
+
+  /// False for a view-only user: devices open no edit sheet.
+  final bool canEdit;
   const RoomsTab({
     super.key,
     required this.api,
     required this.board,
     this.error,
     required this.onChanged,
+    this.canEdit = true,
   });
 
   @override
@@ -379,10 +389,13 @@ class _RoomsTabState extends State<RoomsTab> {
       if ('${d['ip'] ?? ''}'.isNotEmpty) '${d['ip']}',
     ].join('  ·  ');
     return InkWell(
-      onTap: () async {
-        if (await editBoardDevice(context, widget.api, widget.board, d))
-          widget.onChanged();
-      },
+      onTap: !widget.canEdit
+          ? null
+          : () async {
+              if (await editBoardDevice(context, widget.api, widget.board, d)) {
+                widget.onChanged();
+              }
+            },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
         decoration: BoxDecoration(
@@ -422,11 +435,12 @@ class _RoomsTabState extends State<RoomsTab> {
                 ],
               ),
             ),
-            Icon(
-              Icons.chevron_right_rounded,
-              size: 18,
-              color: cs.onSurface.withValues(alpha: .3),
-            ),
+            if (widget.canEdit)
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: cs.onSurface.withValues(alpha: .3),
+              ),
           ],
         ),
       ),

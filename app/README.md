@@ -11,8 +11,7 @@ band, category and signal), a rollup summary, a **Rooms** tab (every device by
 room, as on the web rooms board), a **Batteries** tab for levels and battery
 changes, and an **Activity** tab with alerts, monitors and the event history.
 Names, rooms, types, apps and battery entries are written back when the agent
-allows edits. The app remembers its agent and keeps each agent's passcode in
-the Keychain.
+lets you edit; otherwise the app is view only. The app remembers its agent.
 
 <p align="center">
   <img src="../assets/screenshots/app-devices.png" alt="Device list" width="820">
@@ -31,8 +30,8 @@ serve from a Raspberry Pi (`netinv serve` exposes
   (`http://<pi>/netinv`; a path prefix works).
 
 The host is saved, and the last five hosts used are offered in the host dialog
-for a one-tap switch (the Pi at home, this Mac). Each host's passcode is kept
-in the Keychain (this device only, never synced), not in preferences.
+for a one-tap switch (the Pi at home, this Mac). Sign-in tokens are kept in
+the Keychain (this device only, never synced), not in preferences.
 
 **Away from home**, use `https://net.aspl.net`. It sits behind Microsoft
 (Entra ID) sign-in: the app reads the sign-in settings the host publishes at
@@ -48,7 +47,9 @@ network keeps the sign-in; one Microsoft refuses asks you to sign in again),
 and sends it as a bearer token; betty's gate checks it and strips it before
 the request reaches the agent. The first sign-in needs the app consented in
 Entra once (Enterprise applications → netinventory mobile → Grant admin
-consent); without it Microsoft returns AADSTS65001 and the app says so. Edits still need the passcode. Sign out
+consent); without it Microsoft returns AADSTS65001 and the app says so. Only members
+of the Entra "netinventory editors" group may edit there; everyone else
+signs in view only. Sign out
 from the host dialog. A LAN agent publishes no sign-in settings, so nothing
 changes there. The betty side (the `oauth2-proxy-netinv` gate) lives in the
 podcasthost repo; see `docs/architecture.md`.
@@ -65,10 +66,12 @@ flutter run -d macos        # or: flutter run -d <iphone>
 
 Renaming a device or logging a battery change from the app needs the agent's
 opt-in write path: `netinv serve --allow-write`. Without it the write returns
-403 and the app says so rather than failing silently. From an iPhone, run the
-agent with `netinv serve --lan --allow-write`, and enter its passcode
-(`netinv set-passcode`) in the host dialog; the app also asks for it when a
-write comes back 401.
+403 and the app says so rather than failing silently. Who may edit is the
+agent's call: the app asks `GET /api/me` (`{"can_edit", "user"}`) on each
+refresh and, when editing isn't allowed, hides the edit controls and shows
+**View only** in the header. An older agent without `/api/me` is treated as
+editable, and a write it refuses shows its reason. A refused write (403
+`{"error", "view_only": true}`) shows the agent's message.
 
 The **Batteries** tab lists battery devices worst first, with level, battery
 type, last change and next expected change. Each shows its name, room, type,
@@ -124,10 +127,10 @@ the signal ("Weak — likely cause of drops & failed DHCP"), and inline rename.
 ```
 lib/
 ├── main.dart      → view logic (group/sort/filter — unit-tested), screens
-├── api.dart       → API client: host, passcode, reads and writes (WriteResult)
-├── settings.dart  → saved host, recent hosts, per-host passcode in the Keychain
+├── api.dart       → API client: host, reads and writes (WriteResult), /api/me
+├── settings.dart  → saved host, recent hosts; drops passcodes older versions kept
 ├── auth.dart      → Microsoft sign-in: discovery, AppAuth, tokens in the Keychain, refresh
-├── edit.dart      → passcode prompt and retry for writes, error wording
+├── edit.dart      → error wording for refused writes, the View only note
 ├── board.dart     → Rooms tab, its section/search logic, the device edit sheet
 ├── activity.dart  → Activity tab: alerts, monitors, events
 ├── batteries.dart → Batteries tab, its grouping/filtering logic, log and details forms

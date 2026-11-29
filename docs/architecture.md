@@ -49,10 +49,10 @@ flowchart LR
   W -- "LAN sweep, SSDP,<br/>mDNS, Bluetooth" --> home
   W -- "battery levels, hourly" --> clouds
   W == "ssh sync every 15 min<br/>(scanner mode)" ==> PD
-  phone -- "edits need the passcode" --> C1
+  phone -- "view only" --> C1
   AG == "one outbound HTTPS connection<br/>/api/agent/stream + /api/agent/sync<br/>(bearer token)" ==> C2
   UP -- "git fetch, test, switch" --> gh
-  you -- "Entra, then the passcode for edits" --> C2
+  you -- "Entra; editors group edits" --> C2
 ```
 
 Every arrow starts on the side that opens the connection. Nothing on the internet can
@@ -123,8 +123,8 @@ engine/.venv/bin/python -m pip install -q -U -e './engine[all]'
 launchctl kickstart -k gui/$(id -u)/com.netinventory.serve   # serve, same arguments
 ```
 
-`scan-jobs.sh serve-start` would also restart serve, but it adds `--lan` once a passcode
-is set, which shares the Mac's dashboard with the whole network.
+`scan-jobs.sh serve-start` would also restart serve, but with no arguments it starts it
+without `--lan`, so the dashboard stops being shared with the network.
 
 ## The Pi: the hub
 
@@ -148,17 +148,8 @@ battery levels and events all come from the Mac's sync. The code and data both l
 - The system is read-only (`ProtectSystem=strict`).
 - Home is read-only (`ProtectHome=read-only`), with two writable exceptions:
   - the engine directory, for the CSVs and `audit.csv`
-  - `~/.netinv`, so serve can turn a passcode stored the old way into a salted hash
-    the first time it starts
+  - `~/.netinv`, which serve no longer needs; it can go the next time the unit changes
 - It has no capabilities.
-
-If a log ever says `couldn't store the passcode as a hash`, the second exception is
-missing. To convert the passcode by hand:
-
-```bash
-cd /opt/homehub/netinventory/engine
-.venv/bin/python -c 'import netinv; netinv._upgrade_passcode(netinv.serve_passcode())'
-```
 
 **Nightly self-update.** It connects out to GitHub and does nothing unless `main` has
 moved. When it has, the script checks out the new commit, reinstalls the engine, and runs
@@ -184,7 +175,7 @@ Caddy's site `sites/net.aspl.net.caddy` routes requests like this:
 |---|---|
 | `/api/agent/sync`, `/api/agent/stream` | none in Caddy; serve requires the agent's bearer token |
 | `/.well-known/netinv-auth` | none: public sign-in settings for the phone app (issuer, client id) |
-| everything else | Entra sign-in through `oauth2-proxy-netinv`, then serve; edits also need the passcode |
+| everything else | Entra sign-in through `oauth2-proxy-netinv`, then serve; only the netinventory editors group can edit |
 
 `oauth2-proxy-netinv` is net.aspl.net's own gate. It accepts the same browser
 session cookie as the proxy that gates betty's other sites, and also a bearer
@@ -192,6 +183,13 @@ ID token from the phone app (the "netinventory mobile" app registration: a
 public client, PKCE, no secret). Only net.aspl.net uses it, so a phone's token
 opens nothing else. Caddy answers a refused token with a JSON 401 instead of
 the login redirect, and strips the token before the request reaches serve.
+It passes the user's email and groups on as `X-Auth-Request-Email` and
+`X-Auth-Request-Groups`, after stripping any a client sent; serve believes them
+only from an address in `NETINV_TRUSTED_PROXIES`, and allows an edit when one
+of the groups is in `NETINV_EDITOR_GROUPS` (the "netinventory editors" group's
+object id). Adding or removing an editor is a change to that group's membership,
+with no redeploy. A browser picks it up at its next sign-in, the app at its next
+token refresh (about an hour).
 The app signs in with the system browser sheet, keeps the refresh token in
 the Keychain, and refreshes the hour-long ID token on its own.
 
@@ -286,9 +284,15 @@ sequenceDiagram
 | Copy | Read | Edit |
 |---|---|---|
 | Mac | this Mac (loopback) | this Mac |
-| Pi | anyone on the home LAN | the passcode (`X-Netinv-Passcode`), from the dashboard or the app |
-| net.aspl.net | after an Entra sign-in | Entra, plus the same passcode |
+| Pi | anyone on the home LAN | nobody on the LAN: the dashboard and the app are view only there, by design |
+| net.aspl.net | after an Entra sign-in | members of the "netinventory editors" Entra group, in a browser or the app |
 | agent token | nothing outside `/api/agent/*` | sync only |
+
+A refused edit gets 403 `{"error": "view only: ...", "view_only": true}`, and pages for
+someone who can't edit show no edit controls, just "View only: changes need a sign-in in
+the netinventory editors group." `GET /api/me` (`{"can_edit": ..., "user": ...}`) tells
+the app whether to show its edit controls. Family members edit on net.aspl.net; the
+agent brings the edit to the Pi within seconds, and the Mac gets it at its next sync.
 
 Other protections serve applies on every copy:
 
@@ -296,17 +300,16 @@ Other protections serve applies on every copy:
 - **Origin and Content-Type checks on every POST:** stops cross-site requests.
 - **Security headers:** a Content-Security-Policy and `X-Frame-Options: DENY`, so no
   other site can frame the pages.
-- **Passcode lockout:** 10 wrong passcodes in 10 minutes locks that client out for 10
-  minutes, counted per client.
-- **Separate token lockout:** wrong agent tokens have their own count.
+- **Token lockout:** wrong agent tokens are counted per visitor, and too many lock that
+  visitor out.
 - **Proxy headers:** `X-Forwarded-For` is trusted only from loopback and
-  `NETINV_TRUSTED_PROXIES`.
+  `NETINV_TRUSTED_PROXIES`; the sign-in headers only from `NETINV_TRUSTED_PROXIES`
+  (loopback doesn't count, because the Pi's Caddy forwards LAN clients from loopback).
 - **Read timeout:** a client that connects and then goes quiet is dropped after 30 s.
 
-The passcode is stored as a salted scrypt hash. A plain value left by an older version
-is converted the first time serve starts. Credentials stay in the macOS Keychain, or in
-an owner-only `credentials.json` on Linux. Sync never carries them, and betty holds only
-the agent token and the passcode hash (`creds-export --only agent,serve`).
+Credentials stay in the macOS Keychain, or in an owner-only `credentials.json` on Linux.
+Sync never carries them, and betty holds only the agent token
+(`creds-export --only agent`).
 
 The full list of assets, attackers, boundaries and known gaps is in
 [threat-model.md](threat-model.md).
@@ -335,15 +338,14 @@ journald, `docker logs` or the Mac's log file as they happen.
 address), so a guesser or a bug is visible while successful reads cost the SD card
 nothing.
 
-**The audit trail:** every edit through serve, and every wrong passcode, adds a line to
-`audit.csv` in the data directory. Other refusals (a cross-site request, a wrong
-content type) need no passcode to send, so they go only to the log, where they can't
-push real edits out of the file. Wrong passcodes are capped by the lockout.
+**The audit trail:** every edit through serve adds a line to `audit.csv` in the data
+directory. Refusals (view only, a cross-site request, a wrong content type) go only to
+the log, where they can't push real edits out of the file.
 
 | Column | Holds |
 |---|---|
 | Time | when |
-| Who | this machine, the client's address, or the agent |
+| Who | the signed-in editor's email, `this machine`, or `<addr> (agent)` |
 | Action | e.g. `battery-log`, `rename` |
 | Target | the device, MAC or entry |
 | Status | the HTTP answer |
@@ -359,7 +361,7 @@ Past 1 MB it moves to `audit.csv.1` and a new one starts.
 | Pi dashboard stale | Mac: `./scan-jobs.sh logs` for `sync with` lines; is the watch running (`./scan-jobs.sh status`)? |
 | Everything shows its old status | Mac log: `the scan heard nothing` means the Mac can't see the network |
 | net.aspl.net stale | its `synced from the Pi` time; then on the Pi, `journalctl -u netinventory-agent -n 50` |
-| Edits refused with 401 | the passcode; after 10 misses wait 10 minutes. `audit.csv` shows who was refused |
+| Edits refused with 403 "view only" | on net.aspl.net: is the user in the netinventory editors group, and have they signed in again since being added (the app: within an hour)? Is `NETINV_EDITOR_GROUPS` set (a `deploy-betty.sh` run says so)? On the Pi, edits from LAN devices aren't possible, by design |
 | Who changed this? | `audit.csv` on the copy where the edit was made |
 | Pi on old code | `journalctl -t netinventory-update`; `git -C /opt/homehub/netinventory log -1` |
 | betty on old code | `engine/deploy-betty.sh --check`; the `REVISION` file next to the code on betty |

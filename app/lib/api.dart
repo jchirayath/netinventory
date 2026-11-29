@@ -13,9 +13,8 @@ class WriteResult {
   /// The Entra gate in front of the agent wants a (new) sign-in.
   bool get needsSignIn => status == 401 && body['error'] == signInAgain;
 
-  /// The agent asked for the passcode (an edit from a device other than the
-  /// Mac running `netinv serve --lan --allow-write`).
-  bool get needsPasscode => status == 401 && !needsSignIn;
+  /// The server lets this user view but not edit (403 `view_only`).
+  bool get viewOnly => status == 403 && body['view_only'] == true;
   String get error => '${body['error'] ?? 'HTTP $status'}';
 }
 
@@ -40,15 +39,19 @@ class ApiError implements Exception {
   String toString() => 'HTTP $status';
 }
 
+/// Who the server says this user is, from GET /api/me.
+class Me {
+  final bool canEdit;
+  final String user;
+  const Me(this.canEdit, this.user);
+
+  /// What an older agent without /api/me means: edits are offered, and the
+  /// server may still refuse one (its error is shown).
+  static const unknown = Me(true, '');
+}
+
 class Api {
   String base;
-
-  /// Sent with every write; the agent only checks it for requests that don't
-  /// come from its own machine. Set with `netinv set-passcode` on the agent.
-  String passcode;
-
-  /// Called when a prompt supplies a passcode that works, so it can be saved.
-  void Function(String)? onPasscode;
 
   /// For an agent behind Microsoft sign-in: a bearer token, or null when the
   /// user must sign in. Unset for a LAN agent.
@@ -56,13 +59,7 @@ class Api {
 
   /// Told when the gate refuses the token, so it can be dropped.
   Future<void> Function()? onSignInRefused;
-  Api(this.base,
-      {this.passcode = '', this.onPasscode, this.bearer, this.onSignInRefused});
-
-  void setPasscode(String p) {
-    passcode = p;
-    onPasscode?.call(p);
-  }
+  Api(this.base, {this.bearer, this.onSignInRefused});
 
   Future<Map<String, String>> _auth() async {
     if (bearer == null) return const {};
@@ -94,7 +91,6 @@ class Api {
           .post(Uri.parse('$base$path'),
               headers: {
                 'Content-Type': 'application/json',
-                if (passcode.isNotEmpty) 'X-Netinv-Passcode': passcode,
                 ...await _auth(),
               },
               body: jsonEncode(body))
@@ -112,6 +108,18 @@ class Api {
       return const WriteResult(401, {'error': signInAgain});
     } catch (_) {
       return const WriteResult(0, {'error': 'could not reach the agent'});
+    }
+  }
+
+  /// Whether this user may edit. An older agent (404) is [Me.unknown].
+  Future<Me> me() async {
+    try {
+      final j = await _get('/api/me');
+      if (j is! Map) return Me.unknown;
+      return Me(j['can_edit'] != false, '${j['user'] ?? ''}');
+    } on ApiError catch (e) {
+      if (e.notFound) return Me.unknown;
+      rethrow;
     }
   }
 
@@ -158,8 +166,8 @@ class Api {
   Future<WriteResult> renameBoard(String id, String name) =>
       _post('/api/rename', {'id': id, 'name': name});
 
-  /// Rename a scanned device by MAC (401 passcode needed, 403 read-only,
-  /// 404 unknown MAC, 0 the agent was unreachable).
+  /// Rename a scanned device by MAC (403 not allowed to edit, 404 unknown
+  /// MAC, 0 the agent was unreachable).
   Future<WriteResult> setName(String mac, String name) =>
       _post('/api/name', {'mac': mac, 'name': name});
 

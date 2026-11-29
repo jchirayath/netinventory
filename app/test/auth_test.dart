@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:netinventory/api.dart';
 import 'package:netinventory/auth.dart';
+import 'package:netinventory/edit.dart';
 import 'package:netinventory/settings.dart';
 
 const issuer = 'https://login.example.com/00000000-0000-0000-0000-000000000000/v2.0';
@@ -195,7 +196,7 @@ void main() {
         await expectLater(bad.summary(), throwsA(isA<SignInRequired>()));
         final w = await bad.setRoom('Lamp', 'Kitchen');
         expect(w.needsSignIn, isTrue);
-        expect(w.needsPasscode, isFalse);
+        expect(w.viewOnly, isFalse);
 
         final none = Api('https://gated.example', bearer: () async => null);
         await expectLater(none.summary(), throwsA(isA<SignInRequired>()));
@@ -205,12 +206,50 @@ void main() {
       expect(refused, 2);
     });
 
-    test("the agent's own 401 still means passcode", () async {
-      final c = MockClient((r) async => http.Response('{"error":"passcode required","auth":true}', 401));
+    test('a write sends no passcode header; a view-only 403 carries its message', () async {
+      final heads = <Map<String, String>>[];
+      final c = MockClient((r) async {
+        heads.add(r.headers);
+        return http.Response(
+            '{"error":"pat@example.com may view but not edit","view_only":true}', 403);
+      });
       await http.runWithClient(() async {
-        final w = await Api('http://192.0.2.4:8787').setRoom('Lamp', 'Kitchen');
-        expect(w.needsPasscode, isTrue);
+        final w = await Api('https://gated.example', bearer: () async => 'good')
+            .setRoom('Lamp', 'Kitchen');
+        expect(w.viewOnly, isTrue);
         expect(w.needsSignIn, isFalse);
+        expect(explainWrite(w), 'pat@example.com may view but not edit');
+      }, () => c);
+      expect(heads.single.keys.map((k) => k.toLowerCase()),
+          isNot(contains('x-netinv-passcode')));
+      expect(heads.single['Authorization'], 'Bearer good');
+    });
+
+    test('a 403 with no JSON body still reads as a refusal', () {
+      expect(explainWrite(const WriteResult(403, {})), contains('not edit'));
+      expect(explainWrite(const WriteResult(401, {'error': signInAgain})),
+          contains('Sign in'));
+    });
+
+    test('me(): parses, and an older agent (404) can edit', () async {
+      var answer = http.Response('{"can_edit":false,"user":"pat@example.com"}', 200);
+      final c = MockClient((r) async {
+        expect(r.url.path, '/api/me');
+        return answer;
+      });
+      await http.runWithClient(() async {
+        final api = Api('https://gated.example');
+        final m = await api.me();
+        expect(m.canEdit, isFalse);
+        expect(m.user, 'pat@example.com');
+        answer = http.Response('{"can_edit":true,"user":""}', 200);
+        expect((await api.me()).canEdit, isTrue);
+        answer = http.Response('not found', 404);
+        final old = await api.me();
+        expect(old.canEdit, isTrue);
+        expect(old.user, '');
+        answer = http.Response('boom', 500);
+        await expectLater(api.me(), throwsA(isA<ApiError>()));
       }, () => c);
     });
   });
