@@ -103,6 +103,20 @@ class TestStatus(unittest.TestCase):
         recent = dt.date.today().isoformat()
         self.assertEqual(netinv.stale_status(recent), "offline")
 
+    def test_guest_is_an_unnamed_short_visit(self):
+        visit = {"Device": "", "FirstSeen": "2026-11-25T19:41:00", "LastSeen": "2026-11-26"}
+        self.assertTrue(netinv.is_guest(visit))
+        self.assertFalse(netinv.is_guest(dict(visit, Device="Kirti's iPhone")))   # named: yours
+        self.assertFalse(netinv.is_guest(dict(visit, FirstSeen="2026-07-14")))    # keeps coming back
+        self.assertFalse(netinv.is_guest(dict(visit, FirstSeen="")))              # no history to go on
+
+    def test_guests_retire_sooner(self):
+        three_weeks = (dt.date.today() - dt.timedelta(days=21)).isoformat()
+        self.assertEqual(netinv.stale_status(three_weeks), "offline")
+        self.assertEqual(netinv.stale_status(three_weeks, guest=True), "defunct")
+        week = (dt.date.today() - dt.timedelta(days=7)).isoformat()
+        self.assertEqual(netinv.stale_status(week, guest=True), "offline")
+
 
 class TestWifiScan(unittest.TestCase):
     SCAN = (
@@ -386,6 +400,15 @@ class TestApi(unittest.TestCase):
         self.assertEqual(s["online"], 1)
         self.assertEqual(s["by_band"].get("5 GHz"), 1)
         self.assertEqual(s["by_band"].get("Ethernet"), 1)
+
+    def test_guest_flag_and_count(self):
+        m = self._master()            # "b" is unnamed and seen on one day only
+        d = {x["MAC"]: x for x in netinv.api_devices(m)}
+        self.assertTrue(d["AA:BB:CC:00:00:02"]["guest"])
+        self.assertFalse(d["AA:BB:CC:00:00:01"]["guest"])
+        self.assertEqual(netinv.api_summary(m)["guests"], 1)
+        m["b"]["Status"] = "defunct"  # retired guests aren't counted
+        self.assertEqual(netinv.api_summary(m)["guests"], 0)
 
 
 class TestMdns(unittest.TestCase):

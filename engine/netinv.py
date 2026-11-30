@@ -97,6 +97,11 @@ ROUTER_COOLDOWN_FILE = os.path.join(DATA_DIR, ".router_cooldown")
 ROUTER_COOLDOWN_MIN = int(_cfg("router_cooldown_min", "NETINV_ROUTER_COOLDOWN_MIN", "30"))
 # A device not seen for this many days is reported as "defunct".
 STALE_DAYS = int(_cfg("stale_days", "NETINV_STALE_DAYS", "30"))
+# A guest: an unnamed device whose visits all fit inside GUEST_DAYS (a visitor's
+# phone over a holiday). It is retired ("defunct") after GUEST_STALE_DAYS away
+# instead of STALE_DAYS, so visitors don't pile up as unknowns.
+GUEST_DAYS = int(_cfg("guest_days", "NETINV_GUEST_DAYS", "3"))
+GUEST_STALE_DAYS = int(_cfg("guest_stale_days", "NETINV_GUEST_STALE_DAYS", "14"))
 # events.csv join-history retention.
 EVENTS_RETENTION_DAYS = int(_cfg("events_retention_days",
                                  "NETINV_EVENTS_RETENTION_DAYS", "365"))
@@ -1018,7 +1023,7 @@ def merge(master, sightings):
             row["Forgotten"] = ""        # forgotten, but it came back: show it again
             seen_now.add(mac)
         else:
-            row["Status"] = stale_status(row["LastSeen"])
+            row["Status"] = stale_status(row["LastSeen"], is_guest(row))
     return seen_now
 
 
@@ -1029,17 +1034,30 @@ def poll_is_blind(sightings):
     return not any(s["source"] != "listen" for s in sightings)
 
 
-def stale_status(last_seen):
+def stale_status(last_seen, guest=False):
     # No LastSeen means the device has never been confirmed live (only imported
     # from the old export) -> treat as retired/defunct.
     if not last_seen:
         return "defunct"
     try:
-        d = dt.date.fromisoformat(last_seen)
+        d = dt.date.fromisoformat(last_seen[:10])
     except ValueError:
         return "defunct"
     age = (dt.date.today() - d).days
-    return "offline" if age <= STALE_DAYS else "defunct"
+    return "offline" if age <= (GUEST_STALE_DAYS if guest else STALE_DAYS) else "defunct"
+
+
+def is_guest(row):
+    """Probably a visitor: no friendly name, and every sighting falls within
+    GUEST_DAYS of the first. Naming it, or it coming back later, ends that."""
+    if (row.get("Device") or "").strip():
+        return False
+    try:
+        first = dt.date.fromisoformat((row.get("FirstSeen") or "")[:10])
+        last = dt.date.fromisoformat((row.get("LastSeen") or "")[:10])
+    except ValueError:
+        return False
+    return (last - first).days < GUEST_DAYS
 
 
 # --------------------------------------------------------------------------- #
@@ -1539,6 +1557,7 @@ def api_devices(master):
         rssi = rssi_of(r)
         d["rssi"] = rssi
         d["signal"] = signal_class(rssi)
+        d["guest"] = is_guest(r)
         out.append(d)
     return out
 
@@ -1558,6 +1577,7 @@ def api_summary(master):
         "total": len(devs),
         "online": sum(1 for r in devs if r["Status"] == "online"),
         "unnamed": sum(1 for r in devs if not r["Device"]),
+        "guests": sum(1 for r in devs if r["Status"] != "defunct" and is_guest(r)),
         "by_status": tally(lambda r: r["Status"]),
         "by_band": tally(lambda r: band(r["Link"]) or "unknown"),
         "by_category": tally(categorize),
@@ -3465,7 +3485,7 @@ def cmd_report(args):
     # refresh status against STALE_DAYS without scanning
     for row in master.values():
         if row["Status"] != "online":
-            row["Status"] = stale_status(row["LastSeen"])
+            row["Status"] = stale_status(row["LastSeen"], is_guest(row))
     save_master(master)
     write_reports(master)
 
@@ -4083,6 +4103,7 @@ __THEME__</style>
  <span class=chip id=co>Only offline</span>
  <span class=chip id=cu>Only unnamed</span>
  <span class=chip id=cd>Hide defunct</span>
+ <span class=chip id=cg title="unnamed devices seen for under a few days: visitors' phones">Hide guests</span>
  <span class=spacer></span>
  <button class=btn id=rst>Reset</button>
 </div>
@@ -4106,7 +4127,7 @@ const COLS=[
 ];
 const SIGORD={good:0,fair:1,weak:2,'~none':3};
 const SIGLBL={good:'Good signal',fair:'Fair signal',weak:'Weak signal','~none':'Wired / no signal'};
-const ST={q:'',group:'',sorts:[{k:'IP',dir:1}],filt:{},weak:false,off:false,unnamed:false,def:false,collapsed:{},built:false};
+const ST={q:'',group:'',sorts:[{k:'IP',dir:1}],filt:{},weak:false,off:false,unnamed:false,def:false,guest:false,collapsed:{},built:false};
 let D=[];
 const val=(d,c)=>c.g?c.g(d):(c.k==='signal'?d.rssi:d[c.k]);
 const ipn=ip=>(''+ (ip||'')).split('.').reduce((a,p)=>a*256+(parseInt(p,10)||0),0);
@@ -4138,13 +4159,14 @@ function pass(d){
  if(ST.off&&d.Status!='offline')return false;
  if(ST.unnamed&&(''+ (d.Device||'')).trim())return false;
  if(ST.def&&d.Status=='defunct')return false;
+ if(ST.guest&&d.guest)return false;
  for(const k in ST.filt){const fv=ST.filt[k];if(!fv)continue;const c=COLS.find(x=>x.k==k);
   if(c.t=='enum'||c.t=='status'){if((''+ (val(d,c)||''))!=fv)return false}
   else if(c.t=='sig'){const tgt=fv=='~none'?'':fv;if((d.signal||'')!=tgt)return false}
   else{if(!(''+ (val(d,c)||'')).toLowerCase().includes(fv.toLowerCase()))return false}}
  return true}
 function cell(d,c){
- if(c.t=='status')return dot(d.Status)+esc(d.Status)+(WRITABLE&&d.Status=='defunct'
+ if(c.t=='status')return dot(d.Status)+esc(d.Status)+(d.guest?' <span class=pill title="probably a visitor: unnamed and only seen for a few days">guest</span>':'')+(WRITABLE&&d.Status=='defunct'
   ?` <span class=forget title="forget this device: hide it everywhere until it shows up again" data-mac="${esc(d.MAC)}">forget</span>`:'');
  if(c.t=='sig')return sig(d);
  if(c.t=='mac')return `<span class=pill>${esc(d.MAC)}</span>`;
@@ -4200,10 +4222,11 @@ let shownTotal={total:0,online:0,unnamed:0};const shown={set textContent(v){upSu
 function upSum(v){sum.innerHTML=`<b>${v}</b> shown · ${shownTotal.total} total · `+
   `${shownTotal.online} online · <span id=unn style="cursor:pointer;text-decoration:underline dotted" `+
   `title="filter to unnamed">${shownTotal.unnamed} unnamed</span>`+
+  (shownTotal.guests?` (${shownTotal.guests} guests)`:'')+
   (shownTotal.agent_last_sync?` · <span title="this copy is kept in step by the Pi">`+
    `synced from the Pi ${esc(shownTotal.agent_last_sync.replace('T',' '))}</span>`:'');
  const u=document.getElementById('unn');if(u)u.onclick=()=>tog('unnamed')}
-function tog(f){ST[f]=!ST[f];({weak:cw,off:co,unnamed:cu,def:cd})[f].classList.toggle('on',ST[f]);renderBody()}
+function tog(f){ST[f]=!ST[f];({weak:cw,off:co,unnamed:cu,def:cd,guest:cg})[f].classList.toggle('on',ST[f]);renderBody()}
 async function rename(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
  const name=prompt('Device name for '+mac+' (blank to clear):',d.Device||'');
  if(name==null)return;
@@ -4218,8 +4241,8 @@ async function forget(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
   if(!r.ok){const e=await r.json().catch(()=>({}));alert('Forget failed: '+(e.error||r.status));return}
   D=D.filter(x=>x!==d);shownTotal.total=Math.max(0,shownTotal.total-1);renderBody()}
  catch(e){alert('Forget failed: '+e)}}
-function reset(){ST.q='';ST.group='';ST.sorts=[{k:'IP',dir:1}];ST.filt={};ST.weak=ST.off=ST.unnamed=ST.def=false;
- ST.collapsed={};q.value='';gb.value='';[cw,co,cu,cd].forEach(c=>c.classList.remove('on'));
+function reset(){ST.q='';ST.group='';ST.sorts=[{k:'IP',dir:1}];ST.filt={};ST.weak=ST.off=ST.unnamed=ST.def=ST.guest=false;
+ ST.collapsed={};q.value='';gb.value='';[cw,co,cu,cd,cg].forEach(c=>c.classList.remove('on'));
  fr.querySelectorAll('[data-k]').forEach(el=>el.value='');render()}
 hr.addEventListener('click',e=>{const th=e.target.closest('th');if(!th)return;const k=th.dataset.k;
  const cur=ST.sorts.find(s=>s.k==k);
@@ -4227,7 +4250,7 @@ hr.addEventListener('click',e=>{const th=e.target.closest('th');if(!th)return;co
  else{if(ST.sorts.length==1&&cur)cur.dir*=-1;else ST.sorts=[{k,dir:1}]}render()});
 q.addEventListener('input',()=>{ST.q=q.value;renderBody()});
 gb.addEventListener('change',()=>{ST.group=gb.value;renderBody()});
-cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');rst.onclick=reset;
+cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');cg.onclick=()=>tog('guest');rst.onclick=reset;
 // ---- one device's history: online periods over 30 days, and its events ----
 const pt=s=>s?new Date(s):null;           // 'YYYY-MM-DDTHH:MM:SS' = local time
 const DAY=864e5;
