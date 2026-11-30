@@ -401,6 +401,21 @@ class TestApi(unittest.TestCase):
         self.assertEqual(s["by_band"].get("5 GHz"), 1)
         self.assertEqual(s["by_band"].get("Ethernet"), 1)
 
+    def test_last_seen_to_the_minute_from_the_join_history(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "events.csv")
+            with open(log, "w") as f:
+                f.write("Timestamp;Event;MAC;IP;Vendor;Hostname;Band;Device;Source\n"
+                        "2025-12-31T09:00:00;join;aa:bb:cc:00:00:02;;;;;;scan\n"
+                        "2026-01-01T23:15:42;leave;AA:BB:CC:00:00:02;;;;;;scan\n"
+                        "2025-12-30T08:00:00;leave;AA:BB:CC:00:00:01;;;;;;scan\n")
+            with mock.patch.object(netinv, "EVENTS_LOG", log):
+                devs = {x["MAC"]: x for x in netinv.api_devices(self._master())}
+        self.assertEqual(devs["AA:BB:CC:00:00:02"]["last_seen_at"], "2026-01-01T23:15:42")
+        # LastSeen (2026-01-01) is newer than its last event: the date wins
+        self.assertEqual(devs["AA:BB:CC:00:00:01"]["last_seen_at"], "2026-01-01")
+
     def test_guest_flag_and_count(self):
         m = self._master()            # "b" is unnamed and seen on one day only
         d = {x["MAC"]: x for x in netinv.api_devices(m)}

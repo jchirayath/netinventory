@@ -1546,11 +1546,42 @@ def group_rssi(rows):
     return min(vals) if vals else None
 
 
+_LAST_EVENT = {"key": None, "map": {}}
+
+
+def last_event_times():
+    """MAC -> timestamp of its latest join/leave/update in events.csv. Cached
+    on the file's size and mtime, so a dashboard refresh doesn't re-read it."""
+    try:
+        st = os.stat(EVENTS_LOG)
+    except OSError:
+        return {}
+    key = (st.st_mtime_ns, st.st_size)
+    if _LAST_EVENT["key"] != key:
+        m = {}
+        with open(EVENTS_LOG, newline="") as f:
+            for r in csv.DictReader(f, delimiter=";"):
+                mac, ts = (r.get("MAC") or "").upper(), r.get("Timestamp") or ""
+                if mac and ts > m.get(mac, ""):
+                    m[mac] = ts
+        _LAST_EVENT.update(key=key, map=m)
+    return _LAST_EVENT["map"]
+
+
+def last_seen_at(row, events):
+    """When the device was last seen, to the minute where the join history
+    knows it ('YYYY-MM-DDTHH:MM:SS'); else LastSeen's date."""
+    ts, day = events.get(row["MAC"].upper(), ""), row.get("LastSeen", "")
+    return day if day > ts[:10] else (ts or day)
+
+
 def api_devices(master):
     """Inventory as a list of JSON-ready dicts (sorted by IP)."""
     out = []
+    events = last_event_times()
     for r in sorted(master.values(), key=lambda x: ip_key(x["IP"])):
         d = {k: r.get(k, "") for k in FIELDS}
+        d["last_seen_at"] = last_seen_at(r, events)
         d["category"] = categorize(r)
         d["band"] = band(r["Link"])
         d["link_class"] = link_class(r["Link"])
@@ -4122,7 +4153,7 @@ const COLS=[
  {k:'Vendor',l:'Vendor',t:'text'},
  {k:'MAC',l:'MAC',t:'mac'},
  {k:'Hostname',l:'Host',t:'text'},
- {k:'LastSeen',l:'Last seen',t:'text'},
+ {k:'LastSeen',l:'Last seen',t:'text',g:d=>d.Status=='online'?'9999 now':(d.last_seen_at||d.LastSeen||'')},
  {k:'Source',l:'Source',t:'enum'},
 ];
 const SIGORD={good:0,fair:1,weak:2,'~none':3};
@@ -4165,11 +4196,21 @@ function pass(d){
   else if(c.t=='sig'){const tgt=fv=='~none'?'':fv;if((d.signal||'')!=tgt)return false}
   else{if(!(''+ (val(d,c)||'')).toLowerCase().includes(fv.toLowerCase()))return false}}
  return true}
+// "now", "today 10:12", "yesterday 23:15", "Nov 27 23:15 (3d ago)"
+function seen(d){if(d.Status=='online')return 'now';
+ const s=d.last_seen_at||d.LastSeen||'';if(!s)return '';
+ const t=new Date(s.length>10?s:s+'T00:00:00'),n=new Date();
+ const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()).getTime();
+ const dd=Math.round((day(n)-day(t))/864e5),hm=s.length>10?' '+s.slice(11,16):'';
+ if(dd==0)return 'today'+hm;if(dd==1)return 'yesterday'+hm;
+ return t.toLocaleDateString(undefined,{month:'short',day:'numeric'})+
+  (t.getFullYear()!=n.getFullYear()?' '+t.getFullYear():'')+hm+(dd<60?` (${dd}d ago)`:'')}
 function cell(d,c){
  if(c.t=='status')return dot(d.Status)+esc(d.Status)+(d.guest?' <span class=pill title="probably a visitor: unnamed and only seen for a few days">guest</span>':'')+(WRITABLE&&d.Status=='defunct'
   ?` <span class=forget title="forget this device: hide it everywhere until it shows up again" data-mac="${esc(d.MAC)}">forget</span>`:'');
  if(c.t=='sig')return sig(d);
  if(c.t=='mac')return `<span class=pill>${esc(d.MAC)}</span>`;
+ if(c.k=='LastSeen')return `<span title="${esc(d.last_seen_at||d.LastSeen||'')}">${esc(seen(d))}</span>`;
  if(c.k=='Device'){const base=d.Device?esc(d.Device):`<i>${esc(d.Hostname||'—')}</i>`;
   return base+(WRITABLE?` <span class=edit title="rename" data-mac="${esc(d.MAC)}">&#9998;</span>`:'')}
  return esc(val(d,c))}
