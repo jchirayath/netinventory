@@ -416,6 +416,28 @@ class TestApi(unittest.TestCase):
         # LastSeen (2026-01-01) is newer than its last event: the date wins
         self.assertEqual(devs["AA:BB:CC:00:00:01"]["last_seen_at"], "2026-01-01")
 
+    def test_room_board_last_seen_is_the_latest_of_its_macs(self):
+        import tempfile
+        m = self._master()
+        m["b"].update(Device="Office PC", LastSeen="2025-12-01")   # the PC's Wi-Fi MAC
+        board = {"devices": [{"id": "Office PC", "macs": ["AA:BB:CC:00:00:01", "aa:bb:cc:00:00:02"]},
+                             {"id": "Hue sensor", "macs": []}]}
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "events.csv")
+            with open(log, "w") as f:
+                f.write("Timestamp;Event;MAC;IP;Vendor;Hostname;Band;Device;Source\n"
+                        "2026-01-01T07:30:00;leave;AA:BB:CC:00:00:01;;;;;;scan\n")
+            with mock.patch.object(netinv, "EVENTS_LOG", log):
+                netinv.board_last_seen(board, m)
+        self.assertEqual(board["devices"][0]["last_seen_at"], "2026-01-01T07:30:00")
+        self.assertEqual(board["devices"][1]["last_seen_at"], "")
+
+    def test_pages_share_the_last_seen_formatter(self):
+        for page, name in ((netinv._DASHBOARD, "devices"), (netinv._ROOMS_PAGE, "rooms")):
+            html = netinv.render_page(page, name)
+            self.assertEqual(html.count("function seenAt("), 1, name)
+            self.assertGreater(html.count("seenAt("), 1, name)               # and uses it
+
     def test_guest_flag_and_count(self):
         m = self._master()            # "b" is unnamed and seen on one day only
         d = {x["MAC"]: x for x in netinv.api_devices(m)}

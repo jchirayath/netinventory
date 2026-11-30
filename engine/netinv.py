@@ -1575,6 +1575,17 @@ def last_seen_at(row, events):
     return day if day > ts[:10] else (ts or day)
 
 
+def board_last_seen(board, master):
+    """Give each room-board device its last_seen_at: the latest of its MACs'
+    (a hub-linked sensor's are the hub's)."""
+    events = last_event_times()
+    by_mac = {r["MAC"].upper(): r for r in master.values() if r.get("MAC")}
+    for d in board["devices"]:
+        d["last_seen_at"] = max((last_seen_at(by_mac[m.upper()], events)
+                                 for m in d.get("macs", []) if m.upper() in by_mac), default="")
+    return board
+
+
 def api_devices(master):
     """Inventory as a list of JSON-ready dicts (sorted by IP)."""
     out = []
@@ -4049,7 +4060,7 @@ def render_page(page, active, writable=False, ro_note=None):
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)
             .replace("__WRITABLE__", "true" if writable else "false")
-            .replace("__AUTHJS__", _AUTH_JS))
+            .replace("__AUTHJS__", _AUTH_JS + _SEEN_JS))
     for hint in _RO_HINTS if ro_note is not None else ():
         html = html.replace(hint, ro_note)
     return html
@@ -4196,15 +4207,7 @@ function pass(d){
   else if(c.t=='sig'){const tgt=fv=='~none'?'':fv;if((d.signal||'')!=tgt)return false}
   else{if(!(''+ (val(d,c)||'')).toLowerCase().includes(fv.toLowerCase()))return false}}
  return true}
-// "now", "today 10:12", "yesterday 23:15", "Nov 27 23:15 (3d ago)"
-function seen(d){if(d.Status=='online')return 'now';
- const s=d.last_seen_at||d.LastSeen||'';if(!s)return '';
- const t=new Date(s.length>10?s:s+'T00:00:00'),n=new Date();
- const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()).getTime();
- const dd=Math.round((day(n)-day(t))/864e5),hm=s.length>10?' '+s.slice(11,16):'';
- if(dd==0)return 'today'+hm;if(dd==1)return 'yesterday'+hm;
- return t.toLocaleDateString(undefined,{month:'short',day:'numeric'})+
-  (t.getFullYear()!=n.getFullYear()?' '+t.getFullYear():'')+hm+(dd<60?` (${dd}d ago)`:'')}
+function seen(d){return d.Status=='online'?'now':seenAt(d.last_seen_at||d.LastSeen)}
 function cell(d,c){
  if(c.t=='status')return dot(d.Status)+esc(d.Status)+(d.guest?' <span class=pill title="probably a visitor: unnamed and only seen for a few days">guest</span>':'')+(WRITABLE&&d.Status=='defunct'
   ?` <span class=forget title="forget this device: hide it everywhere until it shows up again" data-mac="${esc(d.MAC)}">forget</span>`:'');
@@ -4491,11 +4494,13 @@ function card(d,col){
  const todo=!d.type||d.type=='TODO';
  // The type badge is the type picker: click it to set the type.
  const ty=`<span class="ty${todo?' todo':''}"${WRITABLE?' title="set type"':''}>${todo?'TODO':esc(d.type.replace('_',' '))}</span>`;
+ const ls=d.status!='online'&&d.last_seen_at?'last seen '+seenAt(d.last_seen_at):'';
  const tip=[d.unnamed?'unnamed: right-click to name':'',d.name&&d.device&&d.name!=d.device?d.device:'',
-  d.seen_as,d.vendor,d.ip,...d.macs].filter(Boolean).join(' · ');
+  d.seen_as,d.vendor,d.ip,...d.macs,ls].filter(Boolean).join(' · ');
  const sub=d.seen_as&&d.seen_as.toLowerCase()!=label(d).toLowerCase()?`<span class=sub>${esc(d.seen_as)}</span>`:'';
  const nw=d.via&&!d.device?['via '+d.via,d.ip].filter(Boolean)
   :[d.via?'via '+d.via:'',d.ip,...d.macs].filter(Boolean);
+ if(ls)nw.unshift(ls);
  if(mode()!='room')nw.unshift(d.room?'⌂ '+d.room:'⌂ no room');
  if(mode()!='app')nw.push(appLabel(d.app));
  const net=nw.length?`<span class=net>${nw.map(esc).join(' · ')}</span>`:'';
@@ -4978,6 +4983,19 @@ def _lan_ip():
 # also work under a reverse proxy's prefix (homehub serves them at /netinv/).
 # Who may edit is the server's call (can_edit): a refusal comes back as a 403
 # with its reason, which each page shows like any other error.
+# Shared by the pages (injected with __AUTHJS__): a last-seen timestamp
+# ('YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM:SS') as "today 10:12", "yesterday 23:15"
+# or "Nov 27 23:15 (3d ago)".
+_SEEN_JS = """
+function seenAt(s){if(!s)return '';
+ const t=new Date(s.length>10?s:s+'T00:00:00'),n=new Date();
+ const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()).getTime();
+ const dd=Math.round((day(n)-day(t))/864e5),hm=s.length>10?' '+s.slice(11,16):'';
+ if(dd==0)return 'today'+hm;if(dd==1)return 'yesterday'+hm;
+ return t.toLocaleDateString(undefined,{month:'short',day:'numeric'})+
+  (t.getFullYear()!=n.getFullYear()?' '+t.getFullYear():'')+hm+(dd<60?` (${dd}d ago)`:'')}
+"""
+
 _AUTH_JS = """async function apiPost(path,body){
  return fetch(path.replace(/^\\//,''),{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify(body)})}"""
@@ -5395,9 +5413,10 @@ def api_payload(path):
         return api_traffic()
     if path == "/api/board":
         import home
-        return home.board(list(master.values()), home.load_rooms(ROOMS_CSV),
-                          home.load_home(HOME_CSV), home.load_types(TYPES_CSV),
-                          home.load_apps(APPS_CSV))
+        return board_last_seen(
+            home.board(list(master.values()), home.load_rooms(ROOMS_CSV),
+                       home.load_home(HOME_CSV), home.load_types(TYPES_CSV),
+                       home.load_apps(APPS_CSV)), master)
     return None
 
 
