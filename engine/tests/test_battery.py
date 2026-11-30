@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -663,6 +664,12 @@ class TestServer(_ServerCase):
         self.assertIn(netinv.VIEW_ONLY_NOTE, anon)
         self.assertIn(">Sign in</a>", anon)
         self.assertIn("&lt;b&gt;", netinv.view_only_note("<b>@x"))     # escaped
+        # The note is HTML in the page, never inside a script: an apostrophe
+        # ("doesn't") inside a quoted JS string stopped the Batteries page.
+        for html in (page, anon):
+            for js in re.findall(r"<script>(.*?)</script>", html, re.S):
+                self.assertNotIn("View only", js)
+                self.assertNotIn("Sign in", js)
 
     def test_client_key(self):
         self.assertEqual(netinv._client_key("127.0.0.1", {"X-Forwarded-For": "1.2.3.4, 10.0.0.9"}),

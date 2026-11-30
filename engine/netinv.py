@@ -5012,7 +5012,7 @@ __THEME__</style>
 <h2>Change log</h2>
 <div class=wrap><table><thead><tr><th>Date</th><th>Device</th><th>Event</th><th>Battery</th><th>Level</th>
  <th>Notes</th><th>Source</th><th></th></tr></thead><tbody id=lg></tbody></table></div>
-<p class=ro id=ro></p>
+<p class=ro id=ro hidden>Read-only: start the server with --allow-write to log changes here, or use: netinv battery log &quot;&lt;device&gt;&quot;</p>
 <dialog id=dv><div id=dvb></div></dialog>
 <script>
 const WRITABLE=__WRITABLE__;
@@ -5132,7 +5132,7 @@ function render(){
  devs.innerHTML=[...new Set([...B.devices.map(s=>s.device),...B.log.map(e=>e.Device)])].sort()
   .map(d=>`<option value="${esc(d)}">`).join('');
  f_ev.innerHTML=B.events.map(v=>`<option>${esc(v)}</option>`).join('');
- ro.textContent=WRITABLE?'':'Read-only: start the server with --allow-write to log changes here, or use: netinv battery log "<device>"';
+ ro.hidden=WRITABLE;   // the note is HTML (it may hold a sign-in link), never a JS string
  newb.style.display=WRITABLE?'':'none'}
 function openForm(dev,e){form.style.display='block';f_id.value=e?e.Id:'';
  f_dev.value=e?e.Device:(dev||'');f_ev.value=e?e.Event:'replaced';f_date.value=e?e.Date:today();
@@ -5358,7 +5358,7 @@ def view_only_note(who="", page_url=""):
     return note
 _RO_HINTS = ("Read-only: start with\n <code>netinv serve --allow-write</code> to move devices.",
              "Read-only: start the server with --allow-write to log changes here, "
-             "or use: netinv battery log \"<device>\"")
+             "or use: netinv battery log &quot;&lt;device&gt;&quot;")
 
 
 def export_site(out):
