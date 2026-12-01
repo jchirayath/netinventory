@@ -125,6 +125,13 @@ class TestPeopleEndpoint(_ServerCase):
                                                    "on": False})[0], 200)
         self.assertEqual(people.load(netinv.PEOPLE_CSV)[0]["Presence"], "no")
 
+    def test_renaming_a_device_keeps_its_owner(self):
+        self.post("/api/person", {"action": "assign", "person": "Sam", "device": "Alex's iPhone"})
+        with mock.patch.object(netinv, "save_master"), mock.patch.object(netinv, "write_reports"):
+            self.assertEqual(self.post("/api/name", {"mac": "6A:00:00:00:00:01",
+                                                     "name": "Sam's iPhone"})[0], 200)
+        self.assertEqual(people.load(netinv.PEOPLE_CSV)[0]["Device"], "Sam's iPhone")
+
 
 class TestPeoplePage(unittest.TestCase):
     def test_scripts_parse_and_share_the_dialog(self):
@@ -143,6 +150,11 @@ class TestPeoplePage(unittest.TestCase):
                     os.unlink(f.name)
                 self.assertEqual(r.returncode, 0, r.stderr[:300])
         self.assertIn('href="people"', netinv.render_page(netinv._DASHBOARD, "devices"))
+        # every page's device dialog can set the owner
+        for page in (netinv._DASHBOARD, netinv._ROOMS_PAGE, netinv._PEOPLE_PAGE):
+            html = netinv.render_page(page, "x", writable=True)
+            self.assertIn("async function ownerPicker(", html)
+            self.assertRegex(html, r"showHistory\(\{title:[^}]*device:")
 
 
 if __name__ == "__main__":
