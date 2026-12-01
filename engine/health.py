@@ -15,12 +15,26 @@ ALERT_AFTER_H = 24
 # A source not read for this long is "idle": nothing is wrong with it, but
 # its data is old (the gateway when watch runs with router=off).
 IDLE_AFTER_H = 48
+# Sources read every poll go quiet much sooner when something upstream
+# breaks: on net.aspl.net a scan with no news for 20 minutes means the Mac,
+# its sync to the Pi or the Pi's agent has stopped.
+IDLE_AFTER = {"scan": 1 / 3, "internet": 1 / 3, "sync": 1, "ha-presence": 1,
+              "code": 3, "backup": 30}
+# Some failures matter within the hour, not the day.
+ALERT_AFTER = {"sync": 1, "backup": 48}
 
 LABELS = {"gateway": "Xfinity gateway", "scan": "Network scan", "mdns": "mDNS",
           "ssdp": "SSDP", "ha": "Home Assistant", "smartthings": "SmartThings",
           "tuya": "Tuya / Smart Life", "blink": "Blink", "govee": "Govee",
           "govee-app": "Govee app", "flume": "Flume", "kasa": "Kasa", "myq": "myQ",
-          "ble": "Bluetooth", "poolhound": "WaterGuru (poolhound)"}
+          "ble": "Bluetooth", "poolhound": "WaterGuru (poolhound)",
+          "waterguru": "WaterGuru", "wyze": "Wyze", "apple": "Apple (iCloud)",
+          "sync": "Sync to the Pi", "code": "Code version", "backup": "Backups",
+          "internet": "Internet", "ha-presence": "Home Assistant phones"}
+# What each source is for, on the Status page.
+KINDS = {"gateway": "network", "scan": "network", "mdns": "network", "ssdp": "network",
+         "sync": "system", "code": "system", "backup": "system", "internet": "system",
+         "ha-presence": "people"}
 
 
 def _now(now=None):
@@ -77,9 +91,11 @@ def summary(path, now=None):
             continue
         state = s.get("state", "ok")
         tried = _parse(s.get("last_try"))
-        if state == "ok" and tried and (now - tried).total_seconds() > IDLE_AFTER_H * 3600:
+        idle_h = IDLE_AFTER.get(src, IDLE_AFTER_H)
+        if state == "ok" and tried and (now - tried).total_seconds() > idle_h * 3600:
             state = "idle"
         out.append({"source": src, "label": LABELS.get(src, src), "state": state,
+                    "kind": KINDS.get(src, "cloud"),
                     "last_ok": s.get("last_ok", ""), "last_try": s.get("last_try", ""),
                     "failing_since": s.get("failing_since", ""),
                     "message": s.get("message", ""), "count": s.get("count")})
@@ -87,7 +103,7 @@ def summary(path, now=None):
     return sorted(out, key=lambda x: (rank.get(x["state"], 3), x["label"]))
 
 
-def due_alerts(path, now=None, after_h=ALERT_AFTER_H):
+def due_alerts(path, now=None, after_h=None):
     """Sources failing for after_h hours that haven't been alerted on; marks
     them alerted (until they recover), so each outage alerts once."""
     now = _now(now)
@@ -95,7 +111,8 @@ def due_alerts(path, now=None, after_h=ALERT_AFTER_H):
     due = []
     for src, s in d.items():
         since = _parse(s.get("failing_since")) if isinstance(s, dict) else None
-        if since and not s.get("alerted") and (now - since).total_seconds() >= after_h * 3600:
+        wait = after_h if after_h is not None else ALERT_AFTER.get(src, ALERT_AFTER_H)
+        if since and not s.get("alerted") and (now - since).total_seconds() >= wait * 3600:
             s["alerted"] = _iso(now)
             due.append({"source": src, "label": LABELS.get(src, src),
                         "failing_since": s["failing_since"], "message": s.get("message", ""),

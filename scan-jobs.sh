@@ -14,6 +14,9 @@
 #                                             (default: --allow-write, this Mac only;
 #                                             add --lan to let the LAN look, not edit)
 #         ./scan-jobs.sh serve-stop | serve-status
+#         ./scan-jobs.sh update               pull main (only a clean checkout on main)
+#                                             and restart whichever jobs are running
+#         ./scan-jobs.sh auto-update on|off|status   run `update` every night at 03:40
 set -euo pipefail
 
 ENGINE="$(cd "$(dirname "$0")/engine" && pwd)"
@@ -94,6 +97,85 @@ EOF
 
 serve_loaded() { launchctl print "$DOMAIN/$SERVE_LABEL" >/dev/null 2>&1; }
 
+UPDATE_LABEL="com.netinventory.update"
+UPDATE_PLIST="$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"
+UPDATE_LOG="$ENGINE/netinv-update.log"
+
+# plist_args PLIST WORD: the ProgramArguments after WORD, one per line
+plist_args() {
+  "$(python_bin)" -c 'import plistlib,sys
+a = plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"]
+print("\n".join(a[a.index(sys.argv[2]) + 1:]))' "$1" "$2"
+}
+
+# Pull main and restart the jobs that are running, with the arguments they
+# run with. Refuses a checkout that isn't a clean main, so it never touches
+# work in progress.
+update() {
+  local repo branch before after
+  repo="$(cd "$ENGINE/.." && pwd)"
+  cd "$repo"
+  echo "== $(date '+%Y-%m-%d %H:%M:%S') update $repo"
+  branch="$(git symbolic-ref --short -q HEAD || true)"
+  if [ "$branch" != main ]; then
+    echo "Not updating: the checkout is on '${branch:-a detached HEAD}', not main."; return 1
+  fi
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "Not updating: the checkout has uncommitted changes."; return 1
+  fi
+  before="$(git rev-parse --short HEAD)"
+  git fetch -q origin main
+  if ! git merge -q --ff-only origin/main; then
+    echo "Not updating: main has commits origin/main doesn't."; return 1
+  fi
+  after="$(git rev-parse --short HEAD)"
+  [ "$before" = "$after" ] && echo "Code: $after (no change)" || echo "Code: $before -> $after"
+  local args=() a
+  if loaded && [ -f "$PLIST" ]; then
+    while IFS= read -r a; do [ -n "$a" ] && args+=("$a"); done < <(plist_args "$PLIST" watch)
+    start "${args[@]}"
+  fi
+  if serve_loaded && [ -f "$SERVE_PLIST" ]; then
+    args=()
+    while IFS= read -r a; do [ -n "$a" ] && args+=("$a"); done < <(plist_args "$SERVE_PLIST" serve)
+    serve_start "${args[@]}"
+  fi
+}
+
+auto_update() {
+  case "${1:-status}" in
+    on)
+      launchctl bootout "$DOMAIN/$UPDATE_LABEL" 2>/dev/null || true
+      cat > "$UPDATE_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$UPDATE_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$ENGINE/../scan-jobs.sh</string><string>update</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>40</integer></dict>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$UPDATE_LOG</string>
+  <key>StandardErrorPath</key><string>$UPDATE_LOG</string>
+</dict>
+</plist>
+EOF
+      launchctl bootstrap "$DOMAIN" "$UPDATE_PLIST"
+      echo "Nightly update on (03:40). Log: $UPDATE_LOG" ;;
+    off)
+      launchctl bootout "$DOMAIN/$UPDATE_LABEL" 2>/dev/null || true
+      rm -f "$UPDATE_PLIST"
+      echo "Nightly update off." ;;
+    *)
+      if launchctl print "$DOMAIN/$UPDATE_LABEL" >/dev/null 2>&1; then echo "Nightly update: on (03:40)"; else echo "Nightly update: off"; fi
+      [ -f "$UPDATE_LOG" ] && tail -n 4 "$UPDATE_LOG"
+      return 0 ;;
+  esac
+}
+
 serve_start() {
   local args=("$@") py; py="$(python_bin)"
   # Edits come from this Mac only (other devices can look, never edit);
@@ -165,5 +247,7 @@ case "${1:-}" in
   serve-start|serve-restart) shift; serve_start "$@" ;;
   serve-stop)   serve_stop ;;
   serve-status) serve_status ;;
-  *)       sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  update)  update ;;
+  auto-update) shift; auto_update "$@" ;;
+  *)       sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

@@ -122,6 +122,9 @@ overwrites a name you set.
 ./netinv.py agent [https://net.aspl.net] [--once]                 # keep a web copy in step, outbound only
 ./netinv.py agent-token [--generate]                             # the agent's shared token
 ../deploy.sh user@host [--copy-credentials]                      # install/update on a Pi
+./netinv.py backup [--list]                                      # back up now (watch does it daily)
+./netinv.py restore YYYY-MM-DD [file ...]                        # put a day's backup back
+../scan-jobs.sh update | auto-update on|off                      # pull main, restart the jobs
 
 # Credentials and settings
 ./netinv.py set-router-password                                  # router login (Keychain)
@@ -648,6 +651,43 @@ and the name it should have in each smart-home app.
 ```
 
 The dashboard's `/rooms` board edits the same files.
+
+## The Status page
+
+The **Status** tab lists every data source and how it's doing: the LAN scan,
+the gateway, each cloud integration, Home Assistant's phone trackers, the sync
+to the Pi, the code version, the backups and the internet. A failing one shows
+since when and why (an expired token, a changed password); one with no news for
+longer than it should (the scan after 20 minutes) shows as out of date, which
+on net.aspl.net means the Mac, its sync or the Pi's agent has stopped.
+
+**Check now** checks one source on the spot, on the Mac that scans. On the Pi or
+net.aspl.net the request syncs to the Mac, which runs it at its next sync.
+**Refresh all** reads every integration, batteries included, at the watch's next
+poll. A failing source is emailed once a day after it starts failing (the sync
+after an hour), and the Devices page's banner links here.
+
+What watch does for this page, each with a setting in `~/.netinv/config`:
+
+- **Internet**: a TCP check of three public resolvers every poll, outages kept
+  90 days (an outage of `internet_alert_min` minutes is emailed once it's over),
+  and a rough download speed every `speed_every` (6h; 25 MB a test; `off`).
+- **Code**: about hourly it compares the running commit with `origin/main`.
+  `./scan-jobs.sh update` pulls a clean `main` and restarts the jobs;
+  `./scan-jobs.sh auto-update on` does that every night at 03:40.
+- **Backups**: one `backups/netinv-YYYY-MM-DD.tar.gz` a day of the household's
+  files (names, rooms, people, monitors, history), kept `backup_keep_days` (30).
+  The Pi's agent keeps its own. `netinv restore <date> [files]` puts one back,
+  after saving what's there now as today's backup.
+- **Phones**: Home Assistant's companion-app trackers, every 5 minutes. A person
+  whose phone is asleep on Wi-Fi still counts as home while the tracker says
+  so, unless Wi-Fi hasn't seen them for 12 hours (a stuck tracker).
+- **History**: events older than `events_detail_days` (30) lose their flaps, a
+  drop and return within 15 minutes, so a device that blinks all day keeps its
+  real online periods without thousands of lines.
+
+With `public_url` set, new-device emails link to the device on that site
+(`/?device=<MAC>` opens its dialog: name, room, owner).
 
 ## Status / staleness
 
