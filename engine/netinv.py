@@ -2206,6 +2206,37 @@ def get_router_creds():
     return user, pw
 
 
+def carry_names(master):
+    """A phone that joins on a new private Wi-Fi address keeps its name: an
+    unnamed private (randomized) MAC whose distinctive network name belongs
+    to exactly one named device, all of whose MACs with that name are private
+    too, takes that device's name. (Real-MAC look-alikes, such as an Apple TV
+    and a plug both called 'Living Room', are left to the Devices page.)
+    Returns [(mac, name)]; run before auto_name, which would otherwise name
+    it after its network name."""
+    owners = {}
+    for r in master.values():
+        h = r["Hostname"].strip()
+        if not h or name_quality(h) < 2 or _GENERIC_HOST.match(h):
+            continue
+        owners.setdefault(h.lower(), []).append(r)
+    moved = []
+    for r in master.values():
+        if r["Device"] or not is_local_admin_mac(r["MAC"]):
+            continue
+        rows = [o for o in owners.get(r["Hostname"].strip().lower(), []) if o is not r]
+        names = {o["Device"] for o in rows}
+        if len(names) != 1 or "" in names:
+            continue
+        if not all(is_local_admin_mac(o["MAC"]) for o in rows):
+            continue
+        r["Device"] = rows[0]["Device"]
+        moved.append((r["MAC"], r["Device"]))
+        log(f"named new private address {r['MAC']} '{r['Device']}' (same network "
+            f"name '{r['Hostname']}' as its old address)")
+    return moved
+
+
 def auto_name(master):
     """Fill blank Device names from a high-quality discovered Hostname. Never
     overwrites a name you've set. Returns the number of devices auto-named.
@@ -2257,6 +2288,7 @@ def cmd_update(args):
     if args.cloud:
         import connectors
         cloud_merge(master, connectors.discover(report=source_ok))
+    carry_names(master)
     if args.auto_name:
         named = auto_name(master)
         print(f"  auto-named {named} device(s) from discovery")
@@ -2351,6 +2383,7 @@ def cmd_watch(args):
                 partial_streak = 0
             else:
                 partial_streak = 0
+            carry_names(master)
             auto_name(master)
             save_master(master, base)
             write_reports(master)

@@ -811,6 +811,25 @@ class TestPresence(unittest.TestCase):
         netinv.merge(master, [dict(seen, vendor="Roku, Inc.", source="ssdp")])
         self.assertEqual(master[mac]["Vendor"], "Roku, Inc.")
 
+    def test_a_new_private_address_keeps_its_name(self):
+        old, new = "02:00:5E:00:53:01", "02:00:5E:00:53:02"       # both randomized
+        master = {old: self.row(old, "offline", Device="Sam's Galaxy Phone",
+                                Hostname="sams-galaxy-phone"),
+                  new: self.row(new, "online", Hostname="sams-galaxy-phone")}
+        with mock.patch.object(netinv, "log"):
+            self.assertEqual(netinv.carry_names(master), [(new, "Sam's Galaxy Phone")])
+        self.assertEqual(master[new]["Device"], "Sam's Galaxy Phone")
+
+    def test_real_mac_look_alikes_are_not_merged(self):
+        tv, plug = "00:00:5E:00:53:10", "02:00:5E:00:53:11"     # TV: real MAC
+        master = {tv: self.row(tv, "online", Device="Apple TV (Living Room)", Hostname="Living Room"),
+                  plug: self.row(plug, "online", Hostname="Living Room")}
+        self.assertEqual(netinv.carry_names(master), [])
+        generic = "6A:00:00:00:00:01"                            # 'iPhone' names nobody
+        master = {tv: self.row(tv, "online", Device="Alex's iPhone", Hostname="iPhone"),
+                  generic: self.row(generic, "online", Hostname="iPhone")}
+        self.assertEqual(netinv.carry_names(master), [])
+
     def test_a_partial_poll_marks_nobody_gone(self):
         macs = [f"AA:BB:CC:00:01:{i:02X}" for i in range(20)]
         master = {m: self.row(m, "online") for m in macs}
