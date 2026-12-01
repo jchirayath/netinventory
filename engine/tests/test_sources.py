@@ -428,6 +428,61 @@ class TestWebEndpoints(_ServerCase):
                                    {"source": "smartthings", "fields": {"token": "x"}})[0], 403)
 
 
+class TestWebGuards(_Files):
+    """The website fetches nothing private, runs nothing it can't, and is
+    the website only on a positive answer."""
+    node = "web"
+
+    def test_urls_must_be_public_https(self):
+        for bad in ("http://example.com", "https://127.0.0.1/", "https://169.254.169.254/",
+                    "https://10.0.0.5:8443/", "https://[::1]/", "file:///etc/passwd", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                netinv.check_public_url(bad)
+        with mock.patch("socket.getaddrinfo",
+                        return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+            self.assertEqual(netinv.check_public_url("https://ph.example/"), "https://ph.example/")
+        with mock.patch("socket.getaddrinfo",          # a public name that points inside
+                        return_value=[(2, 1, 6, "", ("172.30.0.3", 443))]):
+            with self.assertRaises(ValueError):
+                netinv.check_public_url("https://ph.example/")
+            with self.assertRaises(ValueError):
+                netinv.set_credentials("waterguru", {"url": "https://ph.example", "token": "t"})
+        self.assertIsNone(connectors.creds("waterguru"))
+
+    def test_the_website_runs_nothing_it_cannot(self):
+        with mock.patch.object(netinv, "node_info", return_value={"lan": False, "libs": {},
+                                                                    "setup": {}}):
+            self.assertTrue(netinv.web_refuses("tuya"))         # needs tinytuya
+            self.assertTrue(netinv.web_refuses("ha-presence"))  # needs the home network
+            self.assertFalse(netinv.web_refuses("code"))        # the scanner's anyway
+            with mock.patch.object(connectors, "creds",
+                                   return_value={"url": "https://10.1.1.1", "token": "t"}):
+                self.assertTrue(netinv.web_refuses("waterguru"))
+            netinv.refresh_source("ha-presence")
+        self.assertIn("can't run it", health.load(netinv.SOURCE_HEALTH)["ha-presence"]["message"])
+
+    def test_redirects_are_checked(self):
+        import urllib.request
+
+        def guard(u):
+            if "inside" in u:
+                raise ValueError("private")
+        h = connectors._GuardedRedirect()
+        req = urllib.request.Request("https://ph.example/api")
+        with mock.patch.object(connectors, "URL_GUARD", guard):
+            with self.assertRaises(Exception):
+                h.redirect_request(req, None, 302, "Found", {}, "https://inside/")
+            self.assertIsNotNone(h.redirect_request(req, None, 302, "Found", {},
+                                                    "https://ph.example/b"))
+
+    def test_no_answer_is_the_pi_not_the_website(self):
+        with mock.patch.object(netinv, "SYNC_TARGET", ""), \
+                mock.patch.object(netinv, "AGENT_URL", ""), \
+                mock.patch.object(netinv, "agent_token", return_value="t"), \
+                mock.patch.object(netinv, "_on_home_network", return_value=None):
+            self.assertEqual(netinv._infer_node(), "hub")
+
+
 class TestPage(unittest.TestCase):
     def test_sources_tab_badge_and_page_script(self):
         import shutil

@@ -2904,7 +2904,10 @@ def node_pass(clocks, on_change=None):
         if src in sources.FIXED or not src_here(src):
             continue
         try:
-            if src == "internet":
+            if web_refuses(src):
+                if due("refused:" + src, 3600):
+                    wrote = True
+            elif src == "internet":
                 if INTERNET_CHECK:
                     internet_pass()
                     wrote = True
@@ -2957,6 +2960,8 @@ def collect_source(src):
     import connectors
     import sources
     data = {}
+    if web_refuses(src):
+        return {}
     if src == "gateway":
         user, pw = gateway_creds()
         if not pw:
@@ -2985,6 +2990,25 @@ def collect_source(src):
         except (TypeError, ValueError) as e:
             warn(f"{src}: results not kept: {e}")
     return data
+
+
+def web_refuses(src):
+    """On the website: whether src must not run here, recorded as why. Never
+    more than this copy can run, and never toward a private address."""
+    import connectors
+    import sources
+    if NODE != "web" or src in SCANNER_CHECKS:
+        return False
+    ok, why = sources.can_run(src, dict(node_info(), node=NODE))
+    url = (connectors.creds(src) or {}).get("url") if ok else None
+    try:
+        if ok and url:
+            check_public_url(url)
+    except ValueError as e:
+        ok, why = False, str(e)
+    if not ok:
+        source_ok(src, False, message=f"the website can't run it: {why}")
+    return not ok
 
 
 def remote_gateway_pass(master, applied):
@@ -3026,7 +3050,9 @@ def refresh_source(src, master=None):
     import health
     if not refreshable(src):
         raise ValueError(f"{src} can't be checked on demand")
-    if src == "traffic":
+    if web_refuses(src):
+        pass
+    elif src == "traffic":
         if not traffic_can_run():
             source_ok("traffic", False, message=f"{node_label(NODE)} can't capture: "
                                                 "set traffic_via in its config")
@@ -3048,7 +3074,7 @@ def refresh_source(src, master=None):
             source_ok("ha-presence", False,
                       message=f"Home Assistant isn't set up on {node_label(NODE)}")
     elif NODE != "scanner":
-        collect_source(src)
+        collect_source(src)            # on the website: checked there (check_public_url)
     elif src == "gateway":
         creds = gateway_creds()
         if not creds[1]:
@@ -3103,7 +3129,9 @@ def _infer_node():
             return "scanner"
     except Exception:  # noqa: BLE001
         return "scanner"
-    return "hub" if _on_home_network() else "web"
+    # "web" lets signed-in editors store accounts, so it takes a positive
+    # answer: an outgoing address, and not a home one. No answer: the Pi.
+    return "web" if _on_home_network() is False else "hub"
 
 
 def node_label(node):
@@ -3194,7 +3222,7 @@ def _bluetooth_here():
 
 def _on_home_network():
     """Whether this machine has an address on SUBNET (a UDP 'connect' sends
-    nothing; it only picks the outgoing address)."""
+    nothing; it only picks the outgoing address). None when it can't tell."""
     import ipaddress
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -3202,7 +3230,29 @@ def _on_home_network():
             return ipaddress.ip_address(s.getsockname()[0]) in ipaddress.ip_network(SUBNET,
                                                                                     strict=False)
     except (OSError, ValueError):
-        return False
+        return None
+
+
+def check_public_url(url):
+    """The website fetches only https URLs whose host resolves to public
+    addresses: an editor's account URL must not point it at the server's own
+    network (other containers, the cloud's metadata service). Raises
+    ValueError. (Each redirect is checked too: connectors.URL_GUARD.)"""
+    import ipaddress
+    from urllib.parse import urlparse
+    u = urlparse(str(url or ""))
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError("the website only fetches https:// URLs")
+    try:
+        infos = socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError) as e:
+        raise ValueError(f"{u.hostname} doesn't resolve: {e}") from e
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if not ip.is_global:
+            raise ValueError(f"{u.hostname} is a private or local address; the website "
+                             "only fetches public ones")
+    return url
 
 
 def node_info():
@@ -3273,6 +3323,10 @@ def set_credentials(src, values):
         if len(v) > 4096 or any(ord(c) < 32 for c in v):
             raise ValueError(f"{k}: one line of at most 4096 characters")
         vals[k] = v
+    if NODE == "web":                   # see check_public_url
+        for k in ("url",):
+            if k in vals:
+                check_public_url(vals[k])
     if src == "gateway" and "user" not in vals and not credential_stored(src, "user"):
         vals["user"] = "admin"          # the gateway's usual login
     missing = [f for f in names if f not in vals and not credential_stored(src, f)]
@@ -8675,6 +8729,8 @@ def main():
 # The copy this process is (scanner, hub or web): see _infer_node.
 NODE = _infer_node()
 sources_mod.NODE = NODE
+if NODE == "web":
+    __import__("connectors").URL_GUARD = check_public_url
 
 
 if __name__ == "__main__":

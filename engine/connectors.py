@@ -32,6 +32,29 @@ import subprocess
 import urllib.error
 import urllib.request
 
+# Set on the website (netinv.check_public_url): every URL taken from a stored
+# account, and every redirect from it, is checked before it is fetched.
+URL_GUARD = None
+
+
+class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if URL_GUARD:
+            try:
+                URL_GUARD(newurl)
+            except ValueError as e:
+                raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect: {e}",
+                                             headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_account_url(req, timeout=20):
+    """urlopen for a URL from a stored account (the host isn't ours)."""
+    if URL_GUARD:
+        URL_GUARD(req.full_url)
+    return urllib.request.build_opener(_GuardedRedirect).open(req, timeout=timeout)
+
+
 # provider -> ordered (field, is_secret, prompt) describing required credentials
 PROVIDERS = {
     "tuya": [
@@ -1417,7 +1440,7 @@ def battery_waterguru(c):
     req = urllib.request.Request(c["url"].rstrip("/") + "/api/agent/pod",
                                  headers={"Authorization": f"Bearer {c['token']}",
                                           "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with _open_account_url(req, timeout=20) as r:
         return waterguru_readings(json.loads(r.read()))
 
 
