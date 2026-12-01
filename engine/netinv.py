@@ -69,6 +69,8 @@ SOURCE_HEALTH = os.path.join(DATA_DIR, "source_health.json")
 SIGNAL_HISTORY = os.path.join(DATA_DIR, "signal_history.csv")
 SIGNAL_FIELDS = ("Time", "MAC", "RSSI", "Link")
 SIGNAL_KEEP_DAYS = 30
+# Possible matches someone said are "not the same" (one row per MAC group).
+PAIRS_DISMISSED = os.path.join(DATA_DIR, "pairs_dismissed.csv")
 # Who owns which devices, for who's home (people.py).
 PEOPLE_CSV = os.path.join(DATA_DIR, "people.csv")
 BATTERY_LOG = os.path.join(DATA_DIR, "battery_log.csv")         # see battery.py
@@ -3589,10 +3591,35 @@ def settle_carried(mac, action):
     return 200, {"ok": True, "mac": row["MAC"], "name": row["Device"]}
 
 
+def pair_key(macs):
+    """One key per MAC group, whatever the order or spelling."""
+    return ",".join(sorted(norm_mac(m) for m in macs))
+
+
+def dismissed_pairs():
+    import store
+    return {r["Key"] for r in store.read_rows(PAIRS_DISMISSED, ("Key", "When"))}
+
+
+def dismiss_pair(macs):
+    """Remember that these MACs are not one device. (code, body)."""
+    import store
+    if not isinstance(macs, list) or not 2 <= len(macs) <= 8 or not all(
+            isinstance(m, str) and norm_mac(m).count(":") == 5 for m in macs):
+        return 400, {"error": "macs: 2-8 MAC addresses"}
+    rows = store.read_rows(PAIRS_DISMISSED, ("Key", "When"))
+    key = pair_key(macs)
+    if key not in {r["Key"] for r in rows}:
+        rows.append({"Key": key, "When": now_stamp()})
+        store.write_rows(PAIRS_DISMISSED, ("Key", "When"), rows)
+    return 200, {"ok": True, "key": key}
+
+
 def api_pairs(master):
     """GET /api/pairs: likely same-device MAC groups for the Devices page,
     then names carry_names gave new private addresses (kind 'carried'),
-    which want confirming."""
+    which want confirming. Groups dismissed as "not the same" are left out."""
+    gone = dismissed_pairs()
     carried = [{"kind": "carried", "name": r["Device"], "macs": [r["MAC"]],
                 "host": r["Hostname"], "confidence": "unconfirmed",
                 "from": (re.search(re.escape(CARRIED_NOTE) + r" (\S+)", r["Notes"]) or ["", ""])[1],
@@ -3605,7 +3632,8 @@ def api_pairs(master):
              "rows": [{"MAC": r["MAC"], "IP": r["IP"], "link": link_class(r["Link"]),
                        "Vendor": r["Vendor"], "Device": r["Device"],
                        "Hostname": r["Hostname"], "Status": r["Status"]} for r in p["rows"]]}
-            for p in pair_suggestions(master)]
+            for p in pair_suggestions(master)
+            if pair_key([r["MAC"] for r in p["rows"]]) not in gone]
 
 
 def cmd_pairs(args):
@@ -4752,7 +4780,7 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
   `<span class=why>both report the network name “${esc(p.host)}” (${esc(p.confidence)})</span>`+
   (WRITABLE?`<input value="${esc(p.name)}" maxlength=64 aria-label="name for the linked device">`+
    `<button class=btn data-act=link>Link as one device</button>`:'')+
-  `<button class=btn data-act=no title="hide this suggestion in this browser">Not the same</button></div>`).join('')+`</details>`;
+  `<button class=btn data-act=no title="${WRITABLE?'hide this suggestion for everyone':'hide this suggestion in this browser'}">Not the same</button></div>`).join('')+`</details>`;
  pairs.hidden=false;
  pairs.querySelectorAll('.pg').forEach(el=>{const p=P[+el.dataset.i];
   if(p.kind=='carried'){el.querySelectorAll('[data-act=confirm],[data-act=undo]').forEach(b=>b.onclick=async()=>{
@@ -4760,8 +4788,12 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
     try{const r=await apiPost('/api/carried',{mac:p.macs[0],action:b.dataset.act});
      if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));b.disabled=false;return}
      await load();loadPairs()}catch(e){alert('Failed: '+e);b.disabled=false}});return}
-  el.querySelector('[data-act=no]').onclick=()=>{
-   try{localStorage.setItem(PKEY,JSON.stringify([...dismissed(),psig(p)]))}catch(e){}loadPairs()};
+  el.querySelector('[data-act=no]').onclick=async()=>{
+   if(WRITABLE){try{const r=await apiPost('/api/pair-dismiss',{macs:p.macs});
+     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));return}}
+    catch(e){alert('Failed: '+e);return}}
+   else{try{localStorage.setItem(PKEY,JSON.stringify([...dismissed(),psig(p)]))}catch(e){}}
+   loadPairs()};
   const b=el.querySelector('[data-act=link]');if(!b)return;
   b.onclick=async()=>{const name=el.querySelector('input').value.trim();if(!name)return;
    b.disabled=true;
@@ -6178,7 +6210,7 @@ def make_server(args):
     # on another machine, so it takes the same gates as an edit.
     WRITE_PATHS = ("/api/name", "/api/forget", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
-                   "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person",
+                   "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person", "/api/pair-dismiss",
                    *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
@@ -6430,6 +6462,9 @@ def make_server(args):
                     self._carried(req)
                 elif path == "/api/person":
                     self._person(req)
+                elif path == "/api/pair-dismiss":
+                    code, body = dismiss_pair(req.get("macs"))
+                    _send(self, code, _json.dumps(body).encode(), "application/json")
                 elif path == "/api/rename":
                     self._rename(req)
                 elif path in ("/api/type", "/api/app", "/api/delete"):

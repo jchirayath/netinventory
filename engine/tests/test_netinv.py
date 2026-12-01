@@ -1469,6 +1469,13 @@ class TestLinkPairs(_ServerCase):
         self.assertEqual(code, 200)
         self.assertEqual({r["Device"] for r in self.saved[-1].values()}, {"Office Desktop"})
 
+    def test_not_the_same_hides_it_for_everyone(self):
+        with mock.patch.object(netinv, "PAIRS_DISMISSED", os.path.join(self.tmp.name, "pd.csv")):
+            macs = list(reversed(list(self.master)))                     # any order
+            self.assertEqual(self.post("/api/pair-dismiss", {"macs": macs})[0], 200)
+            self.assertEqual(json.loads(self.get("/api/pairs")), [])
+            self.assertEqual(self.post("/api/pair-dismiss", {"macs": macs[:1]})[0], 400)
+
     def test_link_is_all_or_nothing(self):
         code, _ = self.post("/api/name", {"macs": ["00:00:5E:00:53:21", "AA:AA:AA:AA:AA:AA"],
                                           "name": "Office Desktop"})
