@@ -2961,7 +2961,7 @@ def api_status():
             "internet": status.internet_summary(INTERNET_JSON),
             "version": running_version(), "runs_here": runs_checks_here(),
             "backups": status.list_backups(BACKUP_DIR)[:BACKUP_KEEP_DAYS + 5],
-            "backup_dir": BACKUP_DIR, "now": now_stamp().replace(" ", "T")}
+            "now": now_stamp().replace(" ", "T")}
 
 
 def health_alerts(do_email=False, do_notify=False):
@@ -3398,6 +3398,15 @@ def deliver_monitor_alerts(alerts, master, home_rows, do_email, do_notify, pendi
     return queue
 
 
+def _redact(text, spec):
+    """text without the sync target's user@host, host or path."""
+    host = spec.split(":", 1)[0]
+    for s in sorted({spec, host, host.split("@")[-1], *spec.split(":", 1)[1:]} - {""},
+                    key=len, reverse=True):
+        text = text.replace(s, "the other copy")
+    return text[:200]
+
+
 def run_sync(spec, dry_run=False, scanner=None):
     """Sync with another copy; a failure is printed, never raised, so a
     Pi that's down can't stop the watch. Returns the changed files or None."""
@@ -3414,11 +3423,13 @@ def run_sync(spec, dry_run=False, scanner=None):
         except Exception as e:  # noqa: BLE001
             error(f"sync with {spec}: {e}")
             if not dry_run:
-                source_ok("sync", False, message=f"{spec}: {e}")
+                # source_health.json goes to every copy and its viewers: the
+                # reason, never the target's user, address or path
+                source_ok("sync", False, message=_redact(str(e), spec))
             return None
     if not dry_run:
         source_ok("sync", True, count=len(changed or ()),
-                  message=f"{spec}: " + (f"{len(changed)} file(s) merged" if changed else "in step"))
+                  message=f"{len(changed)} file(s) merged" if changed else "in step")
     if dry_run:
         log(f"sync with {spec} (dry run, nothing written): "
             + (f"{len(changed)} file(s) would merge" if changed else "in step"))

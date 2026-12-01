@@ -252,6 +252,12 @@ class TestRefresh(_Files):
         h = health.load(netinv.SOURCE_HEALTH)["sync"]
         self.assertEqual(h["state"], "failing")
         self.assertIn("refusing", h["message"])
+        with mock.patch("sync.sync", side_effect=RuntimeError(
+                "ssh pi@host: connection refused for pi@host:/x")), mock.patch("builtins.print"):
+            netinv.run_sync("pi@host:/x")
+        msg = health.load(netinv.SOURCE_HEALTH)["sync"]["message"]
+        self.assertNotIn("host", msg)                 # every viewer reads this
+        self.assertNotIn("/x", msg)
         with mock.patch("sync.sync", return_value={"people.csv": (False, True)}), \
                 mock.patch("builtins.print"):
             netinv.run_sync("pi@host:/x")
@@ -347,7 +353,7 @@ class TestPageAndEmail(unittest.TestCase):
             html = netinv.render_page(netinv._STATUS_PAGE, "status", writable=writable)
             self.assertNotRegex(html, r"__[A-Z]+__")
             self.assertIn('href="status" class=on', html)
-            for js in re.findall(r"<script>(.*?)</script>", html, re.S):
+            for js in re.findall(r"<script>(.*?)</script>", html, re.S | re.I):
                 with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
                     f.write(js)
                 try:
