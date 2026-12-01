@@ -9016,8 +9016,14 @@ def main():
 # The copy this process is (scanner, hub or web): see _infer_node.
 NODE = _infer_node()
 sources_mod.NODE = NODE
-if NODE == "web":
+if NODE in ("web", "hub"):
+    # accounts here can come from the website: account URLs are fetched over
+    # https from public addresses only, pinned to the address checked, every
+    # redirect checked (connectors._open_account_url). The Pi reads Home
+    # Assistant on the home network (its URL checked when it arrives:
+    # check_relayed_url).
     __import__("connectors").PUBLIC_ONLY = True
+    __import__("connectors").HA_ON_LAN = NODE == "hub"
 
 
 if __name__ == "__main__":

@@ -505,6 +505,15 @@ class TestWebGuards(_Files):
                 Conn("ph.example", 443).connect()                # switched since: refused
         del socket
 
+    def test_the_pi_reads_home_assistant_on_the_lan_and_nothing_else(self):
+        inside = [(2, 1, 6, "", ("192.168.1.30", 443))]
+        with mock.patch.object(connectors, "PUBLIC_ONLY", True), \
+                mock.patch.object(connectors, "HA_ON_LAN", True), \
+                mock.patch("socket.getaddrinfo", return_value=inside):
+            connectors._guard_account({"url": "http://192.168.1.30:8123"}, "ha")   # allowed
+            with self.assertRaises(ValueError):
+                connectors._guard_account({"url": "https://ph.lan"}, "waterguru")
+
     def test_no_answer_is_the_pi_not_the_website(self):
         with mock.patch.object(netinv, "SYNC_TARGET", ""), \
                 mock.patch.object(netinv, "AGENT_URL", ""), \
