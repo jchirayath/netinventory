@@ -193,6 +193,7 @@ class TestRouterLoginFailure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(netinv, "ROUTER_COOKIES", os.path.join(d, "c.txt")), \
                 mock.patch.object(netinv, "ROUTER_COOLDOWN_FILE", os.path.join(d, "cd")), \
+                mock.patch.object(netinv, "SOURCE_HEALTH", os.path.join(d, "health.json")), \
                 mock.patch("urllib.request.build_opener", return_value=opener), \
                 mock.patch("sys.stdout", new_callable=io.StringIO) as out:
             self.assertEqual(netinv.router_scan("admin", "wrong"), [])
@@ -1477,7 +1478,7 @@ class TestLinkPairs(_ServerCase):
             self.assertEqual(self.post("/api/pair-dismiss", {"macs": macs[:1]})[0], 400)
 
     def test_link_is_all_or_nothing(self):
-        code, _ = self.post("/api/name", {"macs": ["00:00:5E:00:53:21", "AA:AA:AA:AA:AA:AA"],
+        code, _ = self.post("/api/name", {"macs": ["00:00:5E:00:53:21", "00:00:5E:00:53:FF"],
                                           "name": "Office Desktop"})
         self.assertEqual(code, 404)
         self.assertEqual(self.saved, [])
