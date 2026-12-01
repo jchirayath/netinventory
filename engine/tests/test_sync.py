@@ -194,6 +194,26 @@ class TestEndToEnd(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(a, "monitors.csv")))
             self.assertFalse(os.path.exists(os.path.join(a, ".sync")))
 
+    def test_an_older_copy_refusing_a_new_file_doesnt_stop_the_rest(self):
+        class Older(sync.LocalTarget):          # its code predates people.csv
+            def import_(self, files):
+                if "people.csv" in files:
+                    raise RuntimeError("ssh pi: ... ValueError: refusing to write 'people.csv'")
+                super().import_(files)
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            with open(os.path.join(a, "monitors.csv"), "w") as f:
+                f.write(csvtext(["Device", "Enabled"], ("NAS", "yes")))
+            with open(os.path.join(a, "people.csv"), "w") as f:
+                f.write(csvtext(["Person", "Device", "Presence"], ("Sam", "Sam's Phone", "yes")))
+            said = []
+            sync.sync(a, Older(b), log=said.append)
+            self.assertTrue(os.path.exists(os.path.join(b, "monitors.csv")))   # the rest went
+            self.assertFalse(os.path.exists(os.path.join(b, "people.csv")))
+            self.assertTrue(any("people.csv" in s and "older" in s for s in said))
+            # once the other copy is updated, the skipped file goes over
+            sync.sync(a, sync.LocalTarget(b), log=lambda *_: None)
+            self.assertTrue(os.path.exists(os.path.join(b, "people.csv")))
+
     def test_import_refuses_unknown_files(self):
         with tempfile.TemporaryDirectory() as a:
             with self.assertRaises(ValueError):
