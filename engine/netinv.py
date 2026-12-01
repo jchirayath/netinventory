@@ -4263,7 +4263,16 @@ def cmd_sync(args):
         return
     if args.action == "import":
         import sync
-        sync.import_dir(DATA_DIR, {k: v for k, v in json.load(sys.stdin).items()})
+        data = json.load(sys.stdin)
+        if isinstance(data, dict) and data.get(sync.GUARDED):
+            # only if nothing changed here since the export it merged from
+            try:
+                sync.agent_import(DATA_DIR, data.get("files"), data.get("expect"))
+            except sync.Conflict as e:
+                print(f"CONFLICT: {e}", file=sys.stderr)
+                sys.exit(3)
+            return
+        sync.import_dir(DATA_DIR, {k: v for k, v in data.items()})   # an older copy's
         return
     spec = args.target or SYNC_TARGET
     if not spec:
