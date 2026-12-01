@@ -1373,5 +1373,49 @@ class TestExportSite(unittest.TestCase):
                 self.assertIn("Read-only snapshot taken", f.read())
 
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_battery import _ServerCase  # noqa: E402
+
+
+class TestLinkPairs(_ServerCase):
+    """The Devices page's 'looks like one device' panel: /api/pairs, and
+    /api/name with several MACs (all or nothing)."""
+
+    def setUp(self):
+        self.master = {}
+        for mac, ip, link, dev in (("D4:A2:CD:FF:4E:A3", "10.0.0.44", "Ethernet", "Dell GEV"),
+                                   ("04:F0:EE:A1:4B:22", "10.0.0.199", "Wi-Fi 5 GHz", "")):
+            r = {k: "" for k in netinv.FIELDS}
+            r.update(MAC=mac, IP=ip, Link=link, Device=dev, Hostname="GCHM2KC4E", Status="online")
+            self.master[mac] = r
+        self.saved = []
+        for name, fn in (("load_master", lambda: {k: dict(v) for k, v in self.master.items()}),
+                         ("save_master", lambda m: self.saved.append(m)),
+                         ("write_reports", lambda m: None)):
+            p = mock.patch.object(netinv, name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        self.start()
+
+    def test_pairs_suggests_the_shared_name(self):
+        p = json.loads(self.get("/api/pairs"))
+        self.assertEqual(len(p), 1)
+        self.assertEqual(p[0]["name"], "Dell GEV")
+        self.assertEqual(p[0]["confidence"], "strong")      # wired + Wi-Fi
+        self.assertEqual(sorted(p[0]["macs"]), sorted(self.master))
+
+    def test_link_names_every_mac(self):
+        code, j = self.post("/api/name", {"macs": list(self.master), "name": "Dell GEV"})
+        self.assertEqual(code, 200)
+        self.assertEqual({r["Device"] for r in self.saved[-1].values()}, {"Dell GEV"})
+
+    def test_link_is_all_or_nothing(self):
+        code, _ = self.post("/api/name", {"macs": ["04:F0:EE:A1:4B:22", "AA:AA:AA:AA:AA:AA"],
+                                          "name": "Dell GEV"})
+        self.assertEqual(code, 404)
+        self.assertEqual(self.saved, [])
+        self.assertEqual(self.post("/api/name", {"macs": "04:F0:EE:A1:4B:22", "name": "x"})[0], 400)
+
+
 if __name__ == "__main__":
     unittest.main()

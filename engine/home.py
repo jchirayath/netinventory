@@ -511,6 +511,16 @@ def new_row(master_row, room):
             "Native": native, "Expose": default_expose(typ), "Via": "", "AppNames": ""}
 
 
+# Curly and straight quotes count as the same: a Mac reports
+# "Jacob’s Mac Studio", a person types "Jacob's Mac Studio".
+_QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
+
+
+def same_name(s):
+    """A device name for matching: curly quotes straightened, ends trimmed."""
+    return (s or "").translate(_QUOTES).strip()
+
+
 def _key(h):
     """A home.csv row's id: its Device, or its Name for devices with no
     network presence (e.g. Zigbee bulbs)."""
@@ -549,6 +559,10 @@ def board(master_rows, rooms, home, types=None, catalog=None):
         if prev is None or (" " in host and " " not in prev[0]):
             seen_as[dev] = (host, r.get("IP", ""))
     room_set = {r["Room"].lower(): r["Room"] for r in rooms}
+    # home.csv may spell a scanned name with other quotes; resolve it to the
+    # devices.csv spelling so the card finds its MACs and status.
+    spelled = {same_name(d): d for d in status}
+    canon = lambda d: spelled.get(same_name(d), d) if d else d   # noqa: E731
 
     def net(dev, via=False):
         host, ip = seen_as.get(dev, ("", ""))
@@ -562,16 +576,18 @@ def board(master_rows, rooms, home, types=None, catalog=None):
         if not key or key in seen:
             continue
         seen.add(key)
+        dev = canon(h["Device"])
+        seen.add(dev)
         # A hub-linked sensor with no network presence of its own shows the
         # hub's address and status; one with its own MAC (a Blink camera on
         # Wi-Fi, paired to a sync module) keeps its own and just notes the hub.
         via = h.get("Via", "")
-        src = h["Device"] or via
+        src = dev or canon(via)
         # A row's own AppNames count too: a cloud may list a device with no
         # MAC (Blink doorbells, Minis), so a scan cannot.
-        reported = {**parse_app_names(h.get("AppNames", "")), **apps.get(h["Device"], {})}
+        reported = {**parse_app_names(h.get("AppNames", "")), **apps.get(dev, {})}
         # The brand often lives only in Description ('Kasa HS200 wall switch').
-        scanned = first.get(h["Device"], {})
+        scanned = first.get(dev, {})
         hay = {"Device": h["Device"] or h["Name"], "Hostname": scanned.get("Hostname", ""),
                "Vendor": " ".join([scanned.get("Vendor", ""), h["Description"]])}
         app, app_set = device_app(h.get("Native", ""), reported, hay, catalog)

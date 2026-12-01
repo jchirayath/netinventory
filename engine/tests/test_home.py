@@ -340,6 +340,20 @@ class TestBoard(unittest.TestCase):
         self.assertEqual(home.board(master, ROOMS, rows)["platforms"],
                          ["blink", "govee", "smartthings"])
 
+    def test_board_matches_names_whatever_the_quotes(self):
+        # devices.csv says Jacob's (straight); the room row was typed Jacob’s (curly)
+        master = [{"Device": "Jacob's Mac Studio", "MAC": "AA:00:00:00:00:01",
+                   "Status": "online", "IP": "10.0.0.8"},
+                  {"Device": "Jacob's Mac Studio", "MAC": "AA:00:00:00:00:02",
+                   "Status": "offline", "IP": "10.0.0.9"}]
+        rows = [row(Device="Jacob’s Mac Studio", Name="Office Mac Studio")]
+        devs = home.board(master, ROOMS, rows)["devices"]
+        self.assertEqual(len(devs), 1)                      # no extra unassigned card
+        d = devs[0]
+        self.assertEqual((d["name"], d["status"]), ("Office Mac Studio", "online"))
+        self.assertEqual(sorted(d["macs"]), ["AA:00:00:00:00:01", "AA:00:00:00:00:02"])
+        self.assertEqual(d["device"], "Jacob’s Mac Studio")  # the row's own spelling, for edits
+
     def test_guess_app_brand_before_parent_company(self):
         g = lambda dev, vendor="", host="": home.guess_app(  # noqa: E731
             {"Device": dev, "Vendor": vendor, "Hostname": host})

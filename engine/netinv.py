@@ -3187,21 +3187,18 @@ def cmd_fingerprint(args):
         print("  wrote fingerprint hints to Notes")
 
 
-def cmd_pairs(args):
-    """Show (or apply) suggested same-device MAC groupings."""
-    master = load_master()
+def pair_suggestions(master, by_mac=False):
+    """MAC groups that look like one device (a wired + Wi-Fi box, a phone on a
+    new private address), each with a suggested shared name and a confidence:
+    [{method, confidence, host, names, name, rows}]. Used by `pairs` and
+    /api/pairs."""
     groups = [("hostname", g) for g in suggest_pairs(master)]
-    if args.by_mac:
+    if by_mac:
         seen = {frozenset(r["MAC"] for r in g) for _, g in groups}
         for g in suggest_pairs_by_mac(master):
             if frozenset(r["MAC"] for r in g) not in seen:
                 groups.append(("mac-seq", g))
-    if not groups:
-        print("  no multi-MAC devices detected"
-              + ("" if args.by_mac else " by shared hostname (try --by-mac)"))
-        return
-
-    applied = 0
+    out = []
     for method, grp in groups:
         host = next((r["Hostname"] for r in grp if r["Hostname"]), "")
         names = sorted({r["Device"] for r in grp if r["Device"]})
@@ -3209,6 +3206,34 @@ def cmd_pairs(args):
         suggested = suggested or grp[0]["Hostname"] or grp[0]["MAC"]
         links = sorted({link_class(r["Link"]) for r in grp if link_class(r["Link"])})
         conf = "strong" if len(links) > 1 else ("ok" if method == "hostname" else "weak")
+        out.append({"method": method, "confidence": conf, "host": host,
+                    "names": names, "name": suggested, "rows": grp})
+    return out
+
+
+def api_pairs(master):
+    """GET /api/pairs: likely same-device MAC groups for the Devices page."""
+    return [{"name": p["name"], "confidence": p["confidence"], "host": p["host"],
+             "macs": [r["MAC"] for r in p["rows"]],
+             "rows": [{"MAC": r["MAC"], "IP": r["IP"], "link": link_class(r["Link"]),
+                       "Vendor": r["Vendor"], "Device": r["Device"],
+                       "Hostname": r["Hostname"], "Status": r["Status"]} for r in p["rows"]]}
+            for p in pair_suggestions(master)]
+
+
+def cmd_pairs(args):
+    """Show (or apply) suggested same-device MAC groupings."""
+    master = load_master()
+    groups = pair_suggestions(master, args.by_mac)
+    if not groups:
+        print("  no multi-MAC devices detected"
+              + ("" if args.by_mac else " by shared hostname (try --by-mac)"))
+        return
+
+    applied = 0
+    for p in groups:
+        method, conf, host, names = p["method"], p["confidence"], p["host"], p["names"]
+        grp, suggested = p["rows"], p["name"]
         print(f"\n  [{method}/{conf}] {host or grp[0]['Vendor']}"
               + (f"  (named: {', '.join(names)})" if names else ""))
         for r in grp:
@@ -4108,9 +4133,17 @@ tr.dim td{color:var(--faint)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .sig-good{color:var(--good)}.sig-fair{color:var(--fair)}.sig-weak{color:var(--weak);font-weight:600}
 tbody tr[data-mac]{cursor:pointer}
+.pairs{border:1px solid var(--warn-line);background:var(--warn-bg);border-radius:8px;padding:8px 12px;margin:0 0 .6rem}
+.pairs summary{cursor:pointer}
+.pairs .pg{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
+.pairs .pg:first-of-type{border-top:0}
+.pairs .pm{font:11.5px ui-monospace,Menlo,monospace;color:var(--muted)}
+.pairs input{padding:3px 6px;border-radius:5px;min-width:14rem}
+.pairs .why{color:var(--muted);font-size:12px}
 __HISTCSS__
 __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
+<div id=pairs class=pairs hidden></div>
 <div class=bar>
  <input id=q placeholder="search all fields…">
  <label>Group <select id=gb>
@@ -4272,13 +4305,39 @@ q.addEventListener('input',()=>{ST.q=q.value;renderBody()});
 gb.addEventListener('change',()=>{ST.group=gb.value;renderBody()});
 cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');cg.onclick=()=>tog('guest');rst.onclick=reset;
 __HISTJS__
+// ---- MACs that look like one device (wired + Wi-Fi, or a new private address) ----
+const PKEY='netinv.pairs.dismissed';
+function dismissed(){try{return JSON.parse(localStorage.getItem(PKEY)||'[]')}catch(e){return []}}
+const psig=p=>p.macs.slice().sort().join(',');
+async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}catch(e){return}
+ const no=dismissed();P=P.filter(p=>!no.includes(psig(p)));
+ if(!P.length){pairs.hidden=true;return}
+ const open=pairs.querySelector('details')?.open;
+ pairs.innerHTML=`<details${open?' open':''}><summary><b>${P.length}</b> possible match${P.length>1?'es':''}: `+
+  `devices that look like one device on two connections or addresses (review)</summary>`+P.map((p,i)=>
+  `<div class=pg data-i=${i}><span>${p.rows.map(r=>`${esc(r.Device||r.Hostname||'(unnamed)')} `+
+   `<span class=pm>${esc(r.MAC)} · ${esc(r.link||'link unknown')}${r.IP?' · '+esc(r.IP):''}</span>`).join(' &nbsp;+&nbsp; ')}</span>`+
+  `<span class=why>both report the network name “${esc(p.host)}” (${esc(p.confidence)})</span>`+
+  (WRITABLE?`<input value="${esc(p.name)}" maxlength=64 aria-label="name for the linked device">`+
+   `<button class=btn data-act=link>Link as one device</button>`:'')+
+  `<button class=btn data-act=no title="hide this suggestion in this browser">Not the same</button></div>`).join('')+`</details>`;
+ pairs.hidden=false;
+ pairs.querySelectorAll('.pg').forEach(el=>{const p=P[+el.dataset.i];
+  el.querySelector('[data-act=no]').onclick=()=>{
+   try{localStorage.setItem(PKEY,JSON.stringify([...dismissed(),psig(p)]))}catch(e){}loadPairs()};
+  const b=el.querySelector('[data-act=link]');if(!b)return;
+  b.onclick=async()=>{const name=el.querySelector('input').value.trim();if(!name)return;
+   b.disabled=true;
+   try{const r=await apiPost('/api/name',{macs:p.macs,name});
+    if(!r.ok){const e=await r.json().catch(()=>({}));alert('Link failed: '+(e.error||r.status));b.disabled=false;return}
+    await load();loadPairs()}catch(e){alert('Link failed: '+e);b.disabled=false}}})}
 function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
  showHistory({title:d.Device||d.Hostname||mac,status:d.Status,
   meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
  if(!ST.built){buildFilters();ST.built=true}render()}
-load();setInterval(load,15000)</script>"""
+load();setInterval(load,15000);loadPairs()</script>"""
 
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
@@ -5446,7 +5505,8 @@ load();setInterval(load,60000)</script>"""
 
 
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
-             "/api/monitors", "/api/batteries", "/api/board", "/api/traffic")
+             "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
+             "/api/pairs")
 
 
 def api_payload(path):
@@ -5457,6 +5517,8 @@ def api_payload(path):
         return api_devices(master)
     if path == "/api/summary":
         return api_summary(master)
+    if path == "/api/pairs":
+        return api_pairs(master)
     if path == "/api/alerts":
         return evaluate_alerts(master)
     if path == "/api/events":
@@ -6107,18 +6169,26 @@ def make_server(args):
                   "application/json")
 
         def _name(self, req):
-            mac, name = req.get("mac", ""), req.get("name", "")
+            # {"mac", "name"}, or {"macs": [...], "name"} to link several MACs
+            # as one device (all or nothing).
+            name = req.get("name", "")
+            macs = req.get("macs") if "macs" in req else [req.get("mac", "")]
+            if (not isinstance(macs, list) or not 1 <= len(macs) <= 8
+                    or not all(isinstance(m, str) for m in macs) or not isinstance(name, str)):
+                _send(self, 400, b'{"error":"mac or macs (1-8) and name required"}',
+                      "application/json")
+                return
             master = load_master()
             # create=False: the UI only renames devices the scanner already knows
-            if apply_name(master, [mac], name, create=False) != 1:
+            if apply_name(master, macs, name, create=False) != len(macs):
                 _send(self, 404, b'{"error":"unknown MAC"}', "application/json")
                 return
             save_master(master)
             write_reports(master)
-            row = master[norm_mac(mac)]
+            row = master[norm_mac(macs[0])]
             _send(self, 200,
-                  _json.dumps({"ok": True, "mac": row["MAC"],
-                               "name": row["Device"]}).encode(),
+                  _json.dumps({"ok": True, "mac": row["MAC"], "name": row["Device"],
+                               "macs": [master[norm_mac(m)]["MAC"] for m in macs]}).encode(),
                   "application/json")
 
         def _forget(self, req):
