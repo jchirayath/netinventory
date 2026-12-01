@@ -154,6 +154,9 @@ class TestPeoplePage(unittest.TestCase):
         for page in (netinv._DASHBOARD, netinv._ROOMS_PAGE, netinv._PEOPLE_PAGE):
             html = netinv.render_page(page, "x", writable=True)
             self.assertIn("async function ownerPicker(", html)
+            self.assertIn("async function deviceEditor(", html)     # room / type / app / name
+            self.assertRegex(html, r"showHistory\(\{title:[^}]*board:")
+            self.assertIn("const onDeviceChange=", html)            # the page refreshes after
             self.assertRegex(html, r"showHistory\(\{title:[^}]*device:")
 
 

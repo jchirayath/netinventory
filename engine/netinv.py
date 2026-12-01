@@ -4814,8 +4814,9 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Link failed: '+(e.error||r.status));b.disabled=false;return}
     await load();loadPairs()}catch(e){alert('Link failed: '+e);b.disabled=false}}})}
 function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
- showHistory({title:d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',
+ showHistory({title:d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',board:d.Device||'mac:'+mac,
   meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
+const onDeviceChange=()=>load();
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
  if(!ST.built){buildFilters();ST.built=true}render();renderFlaky()}
@@ -4895,12 +4896,12 @@ pp.addEventListener('click',e=>{const a=e.target.closest('[data-act]');
  if(a&&a.dataset.act=='unassign'){edit({action:'unassign',device:d.device});return}
  if(a&&a.dataset.act=='presence'){edit({action:'presence',device:d.device,on:a.checked});return}
  if(e.target.closest('label'))return;
- showHistory({title:d.device,status:d.status,device:d.device,meta:[P[+li.dataset.i].person,d.category],macs:d.macs,
+ showHistory({title:d.device,status:d.status,device:d.device,board:d.device,meta:[P[+li.dataset.i].person,d.category],macs:d.macs,
   nomac:'This device has no network address recorded, so there is no history.'})});
 newp.addEventListener('submit',e=>{e.preventDefault();if(np.value.trim()&&nd.value)
  edit({action:'assign',person:np.value.trim(),device:nd.value}).then(()=>{np.value=''})});
 hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
-const onOwnerChange=()=>load();
+const onDeviceChange=()=>load();
 async function load(){[P,DEV]=await Promise.all([fetch('api/people').then(r=>r.json()),fetch('api/devices').then(r=>r.json())]);render()}
 load();setInterval(load,60000)</script>"""
 
@@ -5234,7 +5235,7 @@ g.addEventListener('click',e=>{const el=e.target.closest('.dev');
  const d=B.devices.find(x=>x.id==el.dataset.id);if(d)showCard(d)});
 function showCard(d){const lu=localUrl(d);
  const an=Object.entries(d.apps||{}).map(([p,n])=>`${esc(p)}: ${esc(n)}`).join('<br>');
- showHistory({title:label(d),status:d.status,device:d.device||'',
+ showHistory({title:label(d),status:d.status,device:d.device||'',board:d.id,
   meta:[d.type&&d.type!='TODO'?d.type.replace('_',' '):'',d.room?'⌂ '+d.room:'no room',appLabel(d.app)],
   facts:[['Status',esc(d.status||'unknown')+(d.status!='online'&&d.last_seen_at?' · last seen '+esc(seenAt(d.last_seen_at)):'')],
    ['Device',d.device&&d.device!=label(d)?esc(d.device):''],['Seen on the network as',esc(d.seen_as||'')],
@@ -5337,6 +5338,7 @@ if(!WRITABLE){ro.style.display='block';addf.style.display='none'}
 addEventListener('hashchange',render);
 // The 15 s refresh waits while something is being dragged, edited or picked;
 // load(true) is a save asking for the new state now.
+const onDeviceChange=()=>load(true);
 async function load(force){if(!force&&(dragId!=null||editing||menu.style.display=='block'))return;
  B=await (await fetch('api/board')).json();render()}
 load();setInterval(load,15000)</script>"""
@@ -5600,7 +5602,8 @@ _HISTORY_CSS = r"""dialog#hv{border-radius:12px;padding:0;width:min(52rem,calc(1
 #hv .none{color:var(--muted);padding:8px 0}
 #hv .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle}
 #hv dl.facts{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0 0 12px}
-#hv dl.facts dt{color:var(--muted)}#hv dl.facts dd{margin:0;overflow-wrap:anywhere}
+#hv dl.facts dt{color:var(--muted);align-self:center}
+#hv dl.facts select,#hv dl.facts input{padding:3px 6px;border-radius:5px;max-width:100%}#hv dl.facts dd{margin:0;overflow-wrap:anywhere}
 #hv .macs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px}
 #hv .mc{border:1px solid var(--line);border-radius:12px;padding:2px 9px;cursor:pointer;
  font:11.5px ui-monospace,Menlo,monospace;color:var(--muted)}
@@ -5658,10 +5661,12 @@ async function showHistory(info,mac){
  const pick=macs.length>1?`<div class=macs>${macs.map(m=>
   `<span class="mc${m==mac?' on':''}" data-mac="${esc(m)}">${esc(m)}</span>`).join('')}</div>`:'';
  hvb.innerHTML=head+`<div class=bd>${facts?`<dl class=facts>${facts}</dl>`:''}`+
+  (info.board?`<dl class=facts id=hved><dt>Room</dt><dd><span class=dim>…</span></dd></dl>`:'')+
   (info.device?`<dl class=facts><dt>Owner</dt><dd id=hvown><span class=dim>…</span></dd></dl>`:'')+`${pick}`+
   `<div id=hvh><div class=none>${mac?'loading…':esc(info.nomac||'No network address of its own, so no online history.')}</div></div></div>`;
  if(!hv.open)hv.showModal();hvx.onclick=()=>hv.close();
  hvb.querySelectorAll('.macs .mc').forEach(c=>c.onclick=()=>showHistory(info,c.dataset.mac));
+ if(info.board)deviceEditor(info);
  if(info.device)ownerPicker(info);
  if(!mac)return;
  const box=document.getElementById('hvh');
@@ -5677,6 +5682,41 @@ async function showHistory(info,mac){
   `<h3>Online, last ${h.days} days</h3>${timeline(h)}`+
   (h.signal&&h.signal.length>1?`<h3>Wi-Fi signal, last ${h.days} days</h3>${signalChart(h)}`:'')+
   `<h3>Events</h3>${eventsTable(h)}`}
+// Its name, room, type and app (the Rooms board's own calls): editors change them here.
+async function deviceEditor(info){const box=document.getElementById('hved');if(!box)return;
+ let G;try{const r=await fetch('api/board');if(!r.ok)throw r.status;G=await r.json()}catch(e){box.remove();return}
+ const d=G.devices.find(x=>x.id==info.board);if(!d){box.remove();return}
+ const tyl=t=>(!t||t=='TODO')?'TODO':t.replace(/_/g,' '),apps=G.apps||[];
+ const appl=k=>k?((apps.find(a=>a.key==k)||{}).label||k):'No app';
+ const cur=d.name||d.device||'';
+ if(!WRITABLE){box.innerHTML=`<dt>Name</dt><dd>${esc(cur||'(unnamed)')}</dd><dt>Room</dt><dd>${esc(d.room||'Unassigned')}</dd>`+
+  `<dt>Type</dt><dd>${esc(tyl(d.type))}</dd><dt>App</dt><dd>${esc(appl(d.app))}</dd>`;return}
+ const opt=(v,l,c)=>`<option value="${esc(v)}"${v==c?' selected':''}>${esc(l)}</option>`;
+ box.innerHTML=`<dt>Name</dt><dd><input data-f=name value="${esc(cur)}" maxlength=64 placeholder="give it a name"> `+
+  `<button class=btn data-f=save type=button>${cur?'Rename':'Name it'}</button></dd>`+
+  (d.unnamed?'<dt></dt><dd class=dim>Name it first; then it can go in a room.</dd>':
+  `<dt>Room</dt><dd><select data-f=room>${opt('','Unassigned',d.room||'')}${G.rooms.map(r=>opt(r,r,d.room)).join('')}</select></dd>`+
+  `<dt>Type</dt><dd><select data-f=type>${opt('','TODO',d.type=='TODO'?'':d.type)}${G.types.map(t=>opt(t,tyl(t),d.type)).join('')}</select></dd>`+
+  `<dt>App</dt><dd><select data-f=app>${opt('','No app',d.app||'')}${apps.map(a=>opt(a.key,a.label,d.app)).join('')}</select>`+
+  `${d.app&&!d.app_set?' <span class=dim>(guessed)</span>':''}</dd>`)+`<dt></dt><dd class=dim id=hvsay></dd>`;
+ const say=t=>{const e=document.getElementById('hvsay');if(e)e.textContent=t};
+ const send=async(path,body,done)=>{say('saving…');
+  try{const r=await apiPost(path,body),j=await r.json().catch(()=>({}));
+   if(!r.ok)throw new Error(j.error||r.status);
+   say(done+(j.warnings&&j.warnings.length?' · '+j.warnings.join('; '):''));
+   if(typeof onDeviceChange=='function')onDeviceChange();return j}
+  catch(e){say('Failed: '+e.message);return null}};
+ const on=(f,fn)=>{const el=box.querySelector(`[data-f=${f}]`);if(el)el.addEventListener('change',()=>fn(el.value))};
+ on('room',v=>send('/api/room',{id:d.id,room:v},'Moved to '+(v||'Unassigned')));
+ on('type',v=>send('/api/type',{id:d.id,type:v},'Type: '+tyl(v)));
+ on('app',v=>send('/api/app',{id:d.id,app:v||'none'},'App: '+appl(v)));
+ const inp=box.querySelector('[data-f=name]'),btn=box.querySelector('[data-f=save]');
+ const rename=async()=>{const name=inp.value.trim();if(!name||name==cur)return;
+  const j=await send('/api/rename',{id:d.id,name},'Renamed');if(!j)return;
+  info.board=j.id;if(!j.id.startsWith('name:'))info.device=j.id;info.title=name;
+  const t=hvb.querySelector('.hd b');if(t)t.innerHTML=hvDot(info.status)+esc(name);
+  deviceEditor(info);if(info.device)ownerPicker(info)};
+ btn.onclick=rename;inp.addEventListener('keydown',e=>{if(e.key=='Enter')rename()})}
 // Who the device belongs to (People): editors pick a person, nobody, or a new one.
 async function ownerPicker(info){const box=document.getElementById('hvown');if(!box)return;
  let P=[];try{const r=await fetch('api/people');if(r.ok)P=await r.json()}catch(e){}
@@ -5692,7 +5732,7 @@ async function ownerPicker(info){const box=document.getElementById('hvown');if(!
   if(!who&&!own)return;
   try{const r=await apiPost('/api/person',body);
    if(!r.ok){const e=await r.json().catch(()=>({}));say('');alert('Failed: '+(e.error||r.status));sel.value=own;return}
-   say(who?'saved: '+who:'saved');if(typeof onOwnerChange=='function')onOwnerChange();
+   say(who?'saved: '+who:'saved');if(typeof onDeviceChange=='function')onDeviceChange();
    ownerPicker(info)}catch(e){alert('Failed: '+e);sel.value=own}}}
 // Signal over time (gateway reads): a line, with bands for good / fair / weak.
 function signalChart(h){
@@ -5982,7 +6022,7 @@ _TRAFFIC_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory traffi
 <style>
 :root{--head:var(--surface-2);--high:var(--weak);--medium:var(--fair);--low:#60a5fa;--info:var(--muted)}
 *{box-sizing:border-box}
-body{font:13px system-ui;margin:1rem;color:var(--text);max-width:84rem}
+body{font:13px system-ui;margin:1rem;color:var(--text)}
 h1{font-size:1.2rem;margin:.2rem 0}h2{font-size:1rem;margin:1.3rem 0 .4rem}
 #sum{color:var(--muted);margin:.2rem 0 .6rem}
 .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.5rem}
