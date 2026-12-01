@@ -335,7 +335,7 @@ class TestGoveeApp(unittest.TestCase):
                     return {"data": {"devices": [govee_dev("S", "H5054", {"battery": 50},
                                                            {"online": True, "gwonline": True})]}}
                 return {"status": 401, "message": "token expired"}
-            with mock.patch.object(connectors, "GOVEE_TOKEN_FILE", tok), \
+            with mock.patch.object(connectors, "token_path", lambda p: tok), \
                     mock.patch.object(connectors, "_govee_app_call", fake):
                 devs = connectors.govee_app_devices({"email": "a@example.com", "password": "p"})
             self.assertEqual(len(devs), 1)

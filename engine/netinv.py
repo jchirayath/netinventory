@@ -3288,7 +3288,9 @@ GATEWAY_FIELDS = [("user", False, "Gateway admin user (usually admin)"),
 # The sources that need no account, in the page's order.
 BUILTIN_ORDER = ("gateway", "mdns", "ssdp", "ble", "internet", "ha-presence", "kasa", "traffic")
 # Login tokens a provider caches next to its credentials (copied with them).
-PROVIDER_TOKENS = {"blink": "~/.netinv_blink.json", "govee-app": "~/.netinv_govee.json"}
+# Login tokens a provider caches next to its credentials (connectors.token_path),
+# copied with them under these (older) names.
+PROVIDER_TOKENS = ("blink", "govee-app")
 
 
 def _infer_node():
@@ -3552,9 +3554,8 @@ def delete_source(src):
     else:
         for f, _s, _p in fields:
             connectors.kc_delete(src, f)
-    tok = PROVIDER_TOKENS.get(src)
-    if tok and os.path.exists(os.path.expanduser(tok)):
-        os.remove(os.path.expanduser(tok))
+    if src in PROVIDER_TOKENS and os.path.exists(connectors.token_path(src)):
+        os.remove(connectors.token_path(src))
     health.forget(SOURCE_HEALTH, src)
     write_node_info()
 
@@ -3570,10 +3571,9 @@ def credentials_bundle(src):
     if not got:
         raise ValueError(f"{src} isn't set up on this copy")
     out = {"creds": {src: got}, "tokens": {}}
-    tok = PROVIDER_TOKENS.get(src)
-    if tok and os.path.exists(os.path.expanduser(tok)):
-        with open(os.path.expanduser(tok)) as f:
-            out["tokens"][os.path.basename(os.path.expanduser(tok))] = f.read()
+    if src in PROVIDER_TOKENS and os.path.exists(connectors.token_path(src)):
+        with open(connectors.token_path(src)) as f:
+            out["tokens"][connectors.TOKEN_NAMES[src]] = f.read()
     return out
 
 
@@ -4374,7 +4374,7 @@ def cmd_agent(args):
 
 
 # Login tokens cached outside the credential store, copied along with it.
-TOKEN_FILES = ("~/.netinv_blink.json", "~/.netinv_govee.json")
+# (the login tokens: connectors.token_path, named connectors.TOKEN_NAMES in transit)
 
 
 def cmd_creds(args):
@@ -4397,11 +4397,11 @@ def cmd_creds(args):
             got = {f: v for f, *_ in fields if (v := connectors.kc_get(p, f))}
             if got:
                 out["creds"][p] = got
-        for t in TOKEN_FILES:
-            path = os.path.expanduser(t)
+        for prov, name in connectors.TOKEN_NAMES.items():
+            path = connectors.token_path(prov)
             if os.path.exists(path) and not only:
                 with open(path) as f:
-                    out["tokens"][os.path.basename(path)] = f.read()
+                    out["tokens"][name] = f.read()
         json.dump(out, sys.stdout)
         return
     data = json.load(sys.stdin)
@@ -4418,13 +4418,10 @@ def cmd_creds(args):
             if f in names:
                 connectors.kc_set(p, f, v)
                 n += 1
+    by_name = {name: prov for prov, name in connectors.TOKEN_NAMES.items()}
     for name, text in (data.get("tokens") or {}).items():
-        if name not in {os.path.basename(t) for t in TOKEN_FILES}:
-            continue
-        path = os.path.expanduser("~/" + name)
-        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            f.write(text)
-        os.chmod(path, 0o600)
+        if name in by_name and isinstance(text, str):
+            connectors.save_token(by_name[name], text)
     print(f"  stored {n} credential field(s) and {len(data.get('tokens') or {})} login token(s)")
 
 

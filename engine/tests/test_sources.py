@@ -853,6 +853,40 @@ class TestSyncRace(unittest.TestCase):
             self.assertEqual(open(path).read(), old)
 
 
+class TestLoginTokens(unittest.TestCase):
+    def test_tokens_live_next_to_the_credentials_and_older_ones_move_there(self):
+        with tempfile.TemporaryDirectory() as home:
+            store_dir = os.path.join(home, ".netinv")
+            with mock.patch.dict(os.environ, {"HOME": home, "NETINV_CREDENTIALS":
+                                              os.path.join(store_dir, "credentials.json")}):
+                legacy = os.path.join(home, ".netinv_blink.json")
+                with open(legacy, "w") as f:
+                    f.write('{"token": "t"}')
+                p = connectors.token_path("blink")
+                self.assertEqual(p, os.path.join(store_dir, "blink-token.json"))
+                self.assertFalse(os.path.exists(legacy))            # moved
+                self.assertEqual(open(p).read(), '{"token": "t"}')
+                q = connectors.save_token("govee-app", '{"email": "a", "token": "g"}')
+                self.assertEqual(os.stat(q).st_mode & 0o777, 0o600)
+                # it travels under the old name, and lands at the new place
+                with mock.patch("sys.stdout.isatty", return_value=False), \
+                        mock.patch("connectors.kc_get", return_value=None), \
+                        mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                    netinv.cmd_creds(mock.Mock(action="export", only=""))
+                tokens = json.loads(out.getvalue())["tokens"]
+                self.assertEqual(sorted(tokens), [".netinv_blink.json", ".netinv_govee.json"])
+
+    def test_a_read_only_home_still_reads_the_old_token(self):
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home, "NETINV_CREDENTIALS":
+                                              os.path.join(home, ".netinv", "credentials.json")}):
+                legacy = os.path.join(home, ".netinv_blink.json")
+                with open(legacy, "w") as f:
+                    f.write("{}")
+                with mock.patch("os.replace", side_effect=OSError("read-only")):
+                    self.assertEqual(connectors.token_path("blink"), legacy)
+
+
 class TestHubPages(_Files):
     node = "hub"
 

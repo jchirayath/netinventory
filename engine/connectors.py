@@ -224,6 +224,38 @@ def _cred_save(d):
     os.replace(tmp, path)
 
 
+# Cached login tokens (Blink's, the Govee app's) live next to the credential
+# store: ~/.netinv/ (the Pi's sandboxed sources service can write there; it
+# can't write in ~), /data on the website. Older copies kept them in ~ under
+# these names, which are still the names they travel under (creds-export).
+TOKEN_NAMES = {"blink": ".netinv_blink.json", "govee-app": ".netinv_govee.json"}
+
+
+def token_path(provider):
+    """Where provider's cached login token lives. A token an older copy left
+    in ~ is moved here the first time; if it can't be (a read-only ~), it is
+    read where it is."""
+    new = os.path.join(os.path.dirname(_cred_file()), f"{provider}-token.json")
+    legacy = os.path.expanduser("~/" + TOKEN_NAMES[provider])
+    if not os.path.exists(new) and os.path.exists(legacy):
+        try:
+            os.makedirs(os.path.dirname(new), mode=0o700, exist_ok=True)
+            os.replace(legacy, new)
+        except OSError:
+            return legacy
+    return new
+
+
+def save_token(provider, text):
+    """Write provider's login token, owner-only."""
+    path = token_path(provider)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+    os.chmod(path, 0o600)      # the mode above only applies to a new file
+    return path
+
+
 def kc_set(provider, account, secret):
     if not _keychain():
         d = _cred_load()
@@ -565,7 +597,8 @@ def blink_login_interactive():
     except ImportError:
         print("  ! blink: ./.venv/bin/python -m pip install blinkpy aiohttp")
         return
-    token_path = os.path.expanduser("~/.netinv_blink.json")
+    token_file = token_path("blink")
+    os.makedirs(os.path.dirname(token_file), mode=0o700, exist_ok=True)
 
     async def _run():
         async with ClientSession() as session:
@@ -587,8 +620,8 @@ def blink_login_interactive():
                 if not await blink.send_2fa_code(code):
                     print("  ! blink: code rejected or setup failed; run blink-login again")
                     return
-            await blink.save(token_path)
-            os.chmod(token_path, 0o600)          # a login token: owner-only
+            await blink.save(token_file)
+            os.chmod(token_file, 0o600)          # a login token: owner-only
             cams = list(blink.cameras.items())
             print(f"  success — token cached, {len(cams)} camera(s):")
             for name, cam in cams:
@@ -618,14 +651,14 @@ def blink_run(c, work):
     except ImportError:
         print("  ! blink: `pip install blinkpy aiohttp` first")
         return None
-    token_path = os.path.expanduser("~/.netinv_blink.json")
+    token_file = token_path("blink")
     code = os.environ.get("NETINV_BLINK_2FA", "").strip()
 
     async def _run():
         async with ClientSession() as session:
             blink = Blink(session=session)
-            if os.path.exists(token_path):
-                blink.auth = Auth(await json_load(token_path), session=session,
+            if os.path.exists(token_file):
+                blink.auth = Auth(await json_load(token_file), session=session,
                                   no_prompt=True)
             else:
                 blink.auth = Auth({"username": c["email"], "password": c["password"]},
@@ -642,10 +675,11 @@ def blink_run(c, work):
                 print("  ! blink: login or setup failed; run `netinv blink-login`")
                 return None
             try:
-                await blink.save(token_path)  # refreshed token -> no 2FA next time
-                os.chmod(token_path, 0o600)
+                os.makedirs(os.path.dirname(token_file), mode=0o700, exist_ok=True)
+                await blink.save(token_file)  # refreshed token -> no 2FA next time
+                os.chmod(token_file, 0o600)
             except OSError as e:
-                print(f"  ! blink: couldn't save the login token to {token_path} ({e}); "
+                print(f"  ! blink: couldn't save the login token to {token_file} ({e}); "
                       "the next run will ask for 2FA again")
             return await work(blink)
 
@@ -1148,7 +1182,6 @@ def kasa_rename(ip, alias, timeout=4, port=KASA_PORT):
 # --------------------------------------------------------------------------- #
 GOVEE_APP = "https://app2.govee.com"
 GOVEE_APP_VERSION = "7.4.10"
-GOVEE_TOKEN_FILE = os.path.expanduser("~/.netinv_govee.json")
 
 
 class GoveeCodeRequired(RuntimeError):
@@ -1203,15 +1236,13 @@ def govee_app_login(c, code=None):
     token = (j.get("client") or {}).get("token")
     if not token:
         raise RuntimeError(f"Govee login failed: {j.get('message') or j.get('status') or j}")
-    with open(os.open(GOVEE_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump({"email": c["email"], "token": token}, f)
-    os.chmod(GOVEE_TOKEN_FILE, 0o600)     # the mode above only applies to a new file
+    save_token("govee-app", json.dumps({"email": c["email"], "token": token}))
     return token
 
 
 def _govee_cached_token(email):
     try:
-        with open(GOVEE_TOKEN_FILE) as f:
+        with open(token_path("govee-app")) as f:
             d = json.load(f)
         return d["token"] if d.get("email") == email else None
     except (OSError, ValueError, KeyError):
