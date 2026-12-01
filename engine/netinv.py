@@ -3968,6 +3968,20 @@ def _put_push_result(rid, entry):
     store.write_text(PUSH_RESULTS, json.dumps({k: d[k] for k in keep}, indent=1, sort_keys=True))
 
 
+def _push_redact(app, line):
+    """A line of push output with this copy's stored credential values for
+    app (and anything that looks like a bearer token or URL password) hidden."""
+    import connectors
+    try:
+        secrets_ = [v for v in (connectors.creds(app) or {}).values() if len(str(v)) >= 6]
+    except Exception:  # noqa: BLE001
+        secrets_ = []
+    for v in sorted(secrets_, key=len, reverse=True):
+        line = line.replace(str(v), "[hidden]")
+    line = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[hidden]", line)
+    return re.sub(r"(://[^/\s:@]+:)[^@\s/]+@", r"\1[hidden]@", line)
+
+
 def push_requests_pass():
     """Run the previews and pushes asked of this copy (it runs that app),
     one at a time, and keep what each printed for the page."""
@@ -3992,18 +4006,24 @@ def push_requests_pass():
             f"(asked by {r['By'] or '?'})")
         try:
             p = subprocess.run(argv, capture_output=True, text=True, timeout=300, cwd=HERE)
-            out = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).splitlines()
+            # stderr: its last lines only (a library's traceback says little and
+            # could quote more than it should)
+            err = [ln for ln in p.stderr.splitlines() if ln.strip()][-3:]
+            out = p.stdout.splitlines() + err
             ok = p.returncode == 0
         except subprocess.TimeoutExpired:
             out, ok = ["stopped after 5 minutes"], False
-        lines = [re.sub(r"\x1b\[[0-9;]*m", "", ln).rstrip()[:300] for ln in out if ln.strip()]
+        lines = [_push_redact(r["App"], re.sub(r"\x1b\[[0-9;]*m", "", ln).rstrip())[:300]
+                 for ln in out if ln.strip()]
         _put_push_result(r["Id"], dict(base, ok=ok, lines=lines[-300:],
                                        at=now_stamp().replace(" ", "T")))
     return len(mine)
 
 
-def api_push():
-    """GET /api/push: what can be pushed where, what's waiting, the latest results."""
+def api_push(editor=False):
+    """GET /api/push: what can be pushed where, what's waiting, the latest
+    results. Who asked and what each printed only for editors (and this
+    machine); others, and the read-only snapshot, see the outcome."""
     import health
     import sources
     nodes = sources.load_nodes(NODES_JSON)
@@ -4019,11 +4039,13 @@ def api_push():
                      "state": sources.state(rows.get(app)),
                      "ready": not need or set(need) <= stored or (run == NODE and all(
                          credential_stored(app, f) for f in need))})
-    results = sources._load_json(PUSH_RESULTS)
-    return {"apps": apps,
-            "pending": store.read_rows(PUSH_REQUESTS, PUSH_FIELDS),
-            "results": sorted(({"id": k, **v} for k, v in results.items() if isinstance(v, dict)),
-                              key=lambda x: str(x.get("at", "")), reverse=True),
+    results = sorted(({"id": k, **v} for k, v in sources._load_json(PUSH_RESULTS).items()
+                      if isinstance(v, dict)), key=lambda x: str(x.get("at", "")), reverse=True)
+    pending = store.read_rows(PUSH_REQUESTS, PUSH_FIELDS)
+    if not editor:
+        results = [{k: v for k, v in r.items() if k not in ("lines", "by")} for r in results]
+        pending = [{k: v for k, v in p.items() if k != "By"} for p in pending]
+    return {"apps": apps, "pending": pending, "results": results, "editor": bool(editor),
             "now": now_stamp().replace(" ", "T")}
 
 
@@ -6199,7 +6221,7 @@ tbody tr[data-mac]{cursor:pointer}
 __HISTCSS__
 .amap{border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:6px 10px;margin:0 0 .7rem}
 .amap summary{cursor:pointer;font-weight:600}
-.amg{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:2px;margin:8px 0 4px}
+.amg{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:2px;margin:8px 0 4px;max-width:44rem}
 @media (max-width:640px){.amg{grid-template-columns:repeat(16,minmax(0,1fr))}}
 .am{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:4px}
 .amg button{aspect-ratio:1;border:0;border-radius:2px;padding:0;cursor:default;min-width:0}
@@ -7057,7 +7079,7 @@ function list(){
   <span class=mut>waiting for ${esc((S.apps.find(a=>a.app==p.App)||{}).runs_on_label||'its copy')} · asked ${esc(seenAt(p.Requested))}</span></h3></div>`).join('');
  const R=S.results.map(r=>`<div class=res><h3>${r.apply?'Applied':'Preview'}: ${esc(r.app)} ${esc(r.mode)}${r.device?' · '+esc(r.device):''}
   <span class="${r.ok?'okc':'bad'}">${r.ok?'done':'failed'}</span><span class=mut>${esc(seenAt(r.at))}${r.by?' · '+esc(r.by):''}</span></h3>
-  <pre>${esc((r.lines||[]).join('\n'))}</pre></div>`).join('');
+  ${r.lines?`<pre>${esc(r.lines.join('\n'))}</pre>`:''}</div>`).join('');
  $('list').innerHTML=P+R||'Nothing yet.'}
 async function ask(apply){
  if(busy)return;
@@ -8665,6 +8687,11 @@ def make_server(args):
                 if data is None:
                     self.send_error(404)
                     return
+                _send(self, 200, _json.dumps(data).encode(), "application/json")
+                return
+            if path == "/api/push":      # who asked and the output: editors only
+                local = _local_client(self.client_address[0], self.headers)
+                data = api_push(editor=local or self._may_edit())
                 _send(self, 200, _json.dumps(data).encode(), "application/json")
                 return
             if path == "/api/sources":   # this Mac's own page sees stored account names

@@ -92,15 +92,26 @@ class TestSyncToApps(unittest.TestCase):
         netinv.request_push("tuya", "names", who="alex@example.com")
         netinv.request_push("kasa", "names")                   # the scanner's: left alone
         done = mock.Mock(returncode=0, stdout="  would rename 'a' -> 'b'\n", stderr="")
-        with mock.patch("subprocess.run", return_value=done) as run, mock.patch("builtins.print"):
+        with mock.patch("subprocess.run", return_value=done) as run, \
+                mock.patch("connectors.creds", return_value=None), mock.patch("builtins.print"):
             self.assertEqual(netinv.push_requests_pass(), 1)
         self.assertIn("--dry-run", run.call_args.args[0])
         import store
         left = [r["App"] for r in store.read_rows(netinv.PUSH_REQUESTS, netinv.PUSH_FIELDS)]
         self.assertEqual(left, ["kasa"])
-        res = netinv.api_push()["results"][0]
+        res = netinv.api_push(editor=True)["results"][0]
         self.assertEqual((res["app"], res["ok"], res["apply"], res["lines"]),
                          ("tuya", True, False, ["  would rename 'a' -> 'b'"]))
+        seen = netinv.api_push()["results"][0]                 # a view-only visitor
+        self.assertEqual((seen["ok"], "lines" in seen, "by" in seen), (True, False, False))
+
+    def test_output_hides_credentials(self):
+        with mock.patch("connectors.creds", return_value={"access_secret": "s3cr3t-value"}):
+            line = netinv._push_redact("tuya", "auth failed for s3cr3t-value; Bearer abcdefghijk "
+                                               "http://u:pw123@h/x")
+        self.assertNotIn("s3cr3t-value", line)
+        self.assertNotIn("abcdefghijk", line)
+        self.assertNotIn("pw123", line)
 
 
 if __name__ == "__main__":
