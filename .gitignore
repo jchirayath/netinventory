@@ -82,3 +82,4 @@ netinv-cron.log
 types.csv
 apps.csv
 .internet_told
+.health_told.json

@@ -699,6 +699,66 @@ class TestArpOnLinux(unittest.TestCase):
         self.assertEqual(got, {"192.0.2.39": "6A:00:00:00:00:0A"})
 
 
+class TestEmailWhoTells(_Files):
+    def test_send_as_another_address(self):
+        sent = {}
+
+        class S:
+            def __init__(self, *a, **k): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def starttls(self, **k): pass
+            def login(self, u, p): sent["login"] = u
+            def send_message(self, m): sent["from"] = m["From"]
+        c = {"smtp_host": "mail.example.org", "smtp_port": "587", "username": "app@localdomain",
+             "password": "pw", "to": "me@example.org", "from": "app@example.org"}
+        with mock.patch("smtplib.SMTP", S):
+            self.assertEqual(netinv.send_smtp("s", "b", c), (True, "sent"))
+        self.assertEqual(sent, {"login": "app@localdomain", "from": "app@example.org"})
+
+    def test_the_copy_that_runs_a_source_tells_if_it_can_email(self):
+        sources.update(netinv.SOURCES_CSV, "tuya", runs_on="hub")
+        health.record(netinv.SOURCE_HEALTH, "tuya", False, message="x", now=T(1, 0))
+        health.record(netinv.SOURCE_HEALTH, "scan", False, message="y", now=T(1, 0))
+        sources.put_node({"email": False}, node="hub")
+        self.assertEqual(netinv.alert_sources(), {"tuya", "scan"})   # the Pi can't: the Mac
+        sources.put_node({"email": True}, node="hub")
+        self.assertEqual(netinv.alert_sources(), {"scan"})           # the Pi tells itself
+        self.assertTrue(netinv.alerts_elsewhere("internet") is False)  # runs here
+
+    def test_a_failure_is_told_once_even_if_the_mark_is_lost(self):
+        health.record(netinv.SOURCE_HEALTH, "scan", False, message="y",
+                      now=dt.datetime.now() - dt.timedelta(days=2))
+        sent = []
+        with mock.patch.object(netinv, "HEALTH_TOLD", self.p(".told.json")), \
+                mock.patch.object(netinv, "send_email",
+                                  side_effect=lambda s, b: sent.append(s) or (True, "")), \
+                mock.patch("builtins.print"):
+            netinv.health_alerts(do_email=True)
+            d = health.load(netinv.SOURCE_HEALTH)              # another copy's entry
+            d["scan"].pop("alerted")                           # arrives without the mark
+            with open(netinv.SOURCE_HEALTH, "w") as f:
+                json.dump(d, f)
+            netinv.health_alerts(do_email=True)
+        self.assertEqual(len(sent), 1)
+
+    def test_the_pi_emails_what_it_runs_when_it_can(self):
+        with mock.patch.object(netinv, "NODE", "hub"), mock.patch.object(sources, "NODE", "hub"):
+            sources.update(netinv.SOURCES_CSV, "internet", runs_on="hub")
+            with mock.patch.object(netinv, "email_ready", return_value=True), \
+                    mock.patch.object(netinv, "INTERNET_CHECK", True), \
+                    mock.patch.object(netinv, "internet_pass") as ip, \
+                    mock.patch.object(netinv, "speed_pass"), \
+                    mock.patch.object(netinv, "health_alerts") as ha, \
+                    mock.patch.object(netinv, "write_node_info"), \
+                    mock.patch.object(netinv, "relay_take", return_value=0), \
+                    mock.patch.object(netinv, "traffic_can_run", return_value=False), \
+                    mock.patch.object(netinv, "collect_source"), mock.patch("builtins.print"):
+                netinv.node_pass({})
+        ip.assert_called_once_with(do_email=True)
+        ha.assert_called_once_with(do_email=True)
+
+
 class TestHubPages(_Files):
     node = "hub"
 
