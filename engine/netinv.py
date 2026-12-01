@@ -1525,6 +1525,9 @@ def report_new(master, before_macs, do_notify=False):
     if do_notify:
         for r in new:
             label = r["Device"] or r["Hostname"] or r["Vendor"] or r["MAC"]
+            if CARRIED_NOTE in (r.get("Notes") or ""):
+                # its name is a guess from the network name it sent: say so
+                label = f"new address claiming to be {label}"
             notify("New device on network", f"{label} ({r['IP'] or r['MAC']})")
     print(f"  logged to {EVENTS_LOG}")
     return new
@@ -2206,14 +2209,21 @@ def get_router_creds():
     return user, pw
 
 
+CARRIED_NOTE = "name carried from"
+
+
 def carry_names(master):
     """A phone that joins on a new private Wi-Fi address keeps its name: an
     unnamed private (randomized) MAC whose distinctive network name belongs
     to exactly one named device, all of whose MACs with that name are private
     too, takes that device's name. (Real-MAC look-alikes, such as an Apple TV
     and a plug both called 'Living Room', are left to the Devices page.)
-    Returns [(mac, name)]; run before auto_name, which would otherwise name
-    it after its network name."""
+    A network name is whatever a device chooses to send, so this is only a
+    guess: it happens only while every old address is offline (a phone has
+    one address at a time), the row's Notes say the name was carried and
+    needs confirming, and the new-device alert says it's a new address
+    claiming that name. Returns [(mac, name)]; run before auto_name, which
+    would otherwise name it after its network name."""
     owners = {}
     for r in master.values():
         h = r["Hostname"].strip()
@@ -2230,7 +2240,11 @@ def carry_names(master):
             continue
         if not all(is_local_admin_mac(o["MAC"]) for o in rows):
             continue
+        if any(o["Status"] == "online" for o in rows):
+            continue        # the old address is still here: two devices, not one
         r["Device"] = rows[0]["Device"]
+        r["Notes"] = (f"{CARRIED_NOTE} {rows[0]['MAC']} (same network name); confirm "
+                      + (r["Notes"] or "")).strip()
         moved.append((r["MAC"], r["Device"]))
         log(f"named new private address {r['MAC']} '{r['Device']}' (same network "
             f"name '{r['Hostname']}' as its old address)")
@@ -3336,9 +3350,36 @@ def pair_suggestions(master, by_mac=False):
     return out
 
 
+def settle_carried(mac, action):
+    """Confirm or undo a name carry_names gave a new private address.
+    Returns (HTTP code, JSON body)."""
+    if action not in ("confirm", "undo"):
+        return 400, {"error": "action must be confirm or undo"}
+    master = load_master()
+    row = master.get(norm_mac(mac or ""))
+    if row is None or CARRIED_NOTE not in (row.get("Notes") or ""):
+        return 404, {"error": "no carried name on that MAC"}
+    row["Notes"] = re.sub(re.escape(CARRIED_NOTE) + r" \S+ \(same network name\); confirm ?",
+                          "", row["Notes"]).strip()
+    if action == "undo":
+        row["Device"] = ""
+    save_master(master)
+    write_reports(master)
+    return 200, {"ok": True, "mac": row["MAC"], "name": row["Device"]}
+
+
 def api_pairs(master):
-    """GET /api/pairs: likely same-device MAC groups for the Devices page."""
-    return [{"name": p["name"], "confidence": p["confidence"], "host": p["host"],
+    """GET /api/pairs: likely same-device MAC groups for the Devices page,
+    then names carry_names gave new private addresses (kind 'carried'),
+    which want confirming."""
+    carried = [{"kind": "carried", "name": r["Device"], "macs": [r["MAC"]],
+                "host": r["Hostname"], "confidence": "unconfirmed",
+                "from": (re.search(re.escape(CARRIED_NOTE) + r" (\S+)", r["Notes"]) or ["", ""])[1],
+                "rows": [{"MAC": r["MAC"], "IP": r["IP"], "link": link_class(r["Link"]),
+                          "Vendor": r["Vendor"], "Device": r["Device"],
+                          "Hostname": r["Hostname"], "Status": r["Status"]}]}
+               for r in master.values() if CARRIED_NOTE in (r.get("Notes") or "")]
+    return carried + [{"name": p["name"], "confidence": p["confidence"], "host": p["host"],
              "macs": [r["MAC"] for r in p["rows"]],
              "rows": [{"MAC": r["MAC"], "IP": r["IP"], "link": link_class(r["Link"]),
                        "Vendor": r["Vendor"], "Device": r["Device"],
@@ -4461,7 +4502,11 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
  if(!P.length){pairs.hidden=true;return}
  const open=pairs.querySelector('details')?.open;
  pairs.innerHTML=`<details${open?' open':''}><summary><b>${P.length}</b> possible match${P.length>1?'es':''}: `+
-  `devices that look like one device on two connections or addresses (review)</summary>`+P.map((p,i)=>
+  `devices that look like one device on two connections or addresses (review)</summary>`+P.map((p,i)=>p.kind=='carried'?
+  `<div class=pg data-i=${i}><span>${esc(p.name)} <span class=pm>${esc(p.macs[0])}${p.rows[0].IP?' · '+esc(p.rows[0].IP):''}</span></span>`+
+  `<span class=why>a new private address got this name because it sent the same network name “${esc(p.host)}” `+
+  `as ${esc(p.from)}; anything can send that name, so confirm it's really this device</span>`+
+  (WRITABLE?`<button class=btn data-act=confirm>Confirm</button><button class=btn data-act=undo>Undo</button>`:'')+`</div>`:
   `<div class=pg data-i=${i}><span>${p.rows.map(r=>`${esc(r.Device||r.Hostname||'(unnamed)')} `+
    `<span class=pm>${esc(r.MAC)} · ${esc(r.link||'link unknown')}${r.IP?' · '+esc(r.IP):''}</span>`).join(' &nbsp;+&nbsp; ')}</span>`+
   `<span class=why>both report the network name “${esc(p.host)}” (${esc(p.confidence)})</span>`+
@@ -4470,6 +4515,11 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
   `<button class=btn data-act=no title="hide this suggestion in this browser">Not the same</button></div>`).join('')+`</details>`;
  pairs.hidden=false;
  pairs.querySelectorAll('.pg').forEach(el=>{const p=P[+el.dataset.i];
+  if(p.kind=='carried'){el.querySelectorAll('[data-act=confirm],[data-act=undo]').forEach(b=>b.onclick=async()=>{
+    b.disabled=true;
+    try{const r=await apiPost('/api/carried',{mac:p.macs[0],action:b.dataset.act});
+     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));b.disabled=false;return}
+     await load();loadPairs()}catch(e){alert('Failed: '+e);b.disabled=false}});return}
   el.querySelector('[data-act=no]').onclick=()=>{
    try{localStorage.setItem(PKEY,JSON.stringify([...dismissed(),psig(p)]))}catch(e){}loadPairs()};
   const b=el.querySelector('[data-act=link]');if(!b)return;
@@ -5782,7 +5832,8 @@ def make_server(args):
     # on another machine, so it takes the same gates as an edit.
     WRITE_PATHS = ("/api/name", "/api/forget", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
-                   "/api/room-rename", "/api/traffic-run", *CATEGORY_PATHS, *BATTERY_PATHS)
+                   "/api/room-rename", "/api/traffic-run", "/api/carried",
+                   *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
     import hmac
@@ -6028,6 +6079,8 @@ def make_server(args):
                     self._name(req)
                 elif path == "/api/forget":
                     self._forget(req)
+                elif path == "/api/carried":
+                    self._carried(req)
                 elif path == "/api/rename":
                     self._rename(req)
                 elif path in ("/api/type", "/api/app", "/api/delete"):
@@ -6340,6 +6393,12 @@ def make_server(args):
                   _json.dumps({"ok": True, "mac": row["MAC"], "name": row["Device"],
                                "macs": [master[norm_mac(m)]["MAC"] for m in macs]}).encode(),
                   "application/json")
+
+        def _carried(self, req):
+            """A carried name (carry_names): {"mac", "action": "confirm"} keeps
+            it, "undo" clears it; either way the unconfirmed note goes."""
+            code, body = settle_carried(req.get("mac", ""), req.get("action", ""))
+            _send(self, code, _json.dumps(body).encode(), "application/json")
 
         def _forget(self, req):
             code, body = forget_device(req.get("mac", ""))

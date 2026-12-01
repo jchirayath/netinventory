@@ -819,6 +819,31 @@ class TestPresence(unittest.TestCase):
         with mock.patch.object(netinv, "log"):
             self.assertEqual(netinv.carry_names(master), [(new, "Sam's Galaxy Phone")])
         self.assertEqual(master[new]["Device"], "Sam's Galaxy Phone")
+        self.assertIn(f"{netinv.CARRIED_NOTE} {old}", master[new]["Notes"])   # unconfirmed
+        p = netinv.api_pairs(master)
+        self.assertEqual((p[0]["kind"], p[0]["from"], p[0]["macs"]), ("carried", old, [new]))
+
+    def test_no_carry_while_the_old_address_is_online(self):
+        old, new = "02:00:5E:00:53:01", "02:00:5E:00:53:02"   # two devices, one name
+        master = {old: self.row(old, "online", Device="Sam's Galaxy Phone",
+                                Hostname="sams-galaxy-phone"),
+                  new: self.row(new, "online", Hostname="sams-galaxy-phone")}
+        self.assertEqual(netinv.carry_names(master), [])
+
+    def test_confirm_or_undo_a_carried_name(self):
+        new = "02:00:5E:00:53:02"
+        note = f"{netinv.CARRIED_NOTE} 02:00:5E:00:53:01 (same network name); confirm"
+        for action, name in (("confirm", "Sam's Galaxy Phone"), ("undo", "")):
+            master = {new: self.row(new, "online", Device="Sam's Galaxy Phone",
+                                    Notes=note + " left on charger")}
+            with mock.patch.object(netinv, "load_master", return_value=master), \
+                    mock.patch.object(netinv, "save_master"), \
+                    mock.patch.object(netinv, "write_reports"):
+                code, body = netinv.settle_carried(new, action)
+                self.assertEqual((code, body["name"]), (200, name))
+                self.assertEqual(master[new]["Notes"], "left on charger")
+                self.assertEqual(netinv.settle_carried(new, action)[0], 404)   # nothing left
+        self.assertEqual(netinv.settle_carried(new, "delete")[0], 400)
 
     def test_real_mac_look_alikes_are_not_merged(self):
         tv, plug = "00:00:5E:00:53:10", "02:00:5E:00:53:11"     # TV: real MAC
