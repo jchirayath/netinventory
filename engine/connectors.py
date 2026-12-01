@@ -96,8 +96,9 @@ def _pinned_https():
                     s.close()
                     err = e
                     continue
-                self.sock = ssl.create_default_context().wrap_socket(s,
-                                                                     server_hostname=self.host)
+                ctx = ssl.create_default_context()
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                self.sock = ctx.wrap_socket(s, server_hostname=self.host)
                 return
             raise err or OSError(f"can't connect to {self.host}")
 
