@@ -1523,13 +1523,9 @@ def send_email(subject, body, c=None):
         ok, msg = send_smtp(subject, body, s)
         if ok:
             return ok, msg
-        if sys.platform != "darwin":       # no Mail.app to fall back on
-            return False, f"SMTP: {msg}"
         ok, mail_msg = send_via_mail_app(subject, body, s["to"], s.get("from") or s.get("username"))
         return ok, (f"{mail_msg} (SMTP failed: {msg})" if ok
                     else f"SMTP: {msg}; {mail_msg}")
-    if sys.platform != "darwin":
-        return False, "no SMTP login on this copy"
     return send_via_mail_app(subject, body, s["to"], s.get("from") or s.get("username"))
 
 
