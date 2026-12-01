@@ -30,6 +30,11 @@ backups/
 audit.csv
 audit.csv.1
 .sync/
+# what the running engine keeps for itself (job state, connector status, setup)
+jobs.json
+.netinv.lock
+connector_status.json
+source_setup.json
 
 # Cached/scraped pages and any raw captures
 *.html
