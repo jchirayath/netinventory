@@ -1030,7 +1030,8 @@ class TestPage(unittest.TestCase):
         self.assertNotIn("loadHealth", netinv._DASHBOARD)    # off the Devices page now
         self.assertNotIn("__WRITABLE__", html)
         pages = html + "".join(netinv.render_page(getattr(netinv, p), "x", writable=True)
-                               for p in ("_TRAFFIC_PAGE", "_STATUS_PAGE", "_DASHBOARD"))
+                               for p in ("_TRAFFIC_PAGE", "_STATUS_PAGE", "_DASHBOARD", "_ROOMS_PAGE",
+                                         "_HELP_PAGE", "_PEOPLE_PAGE", "_BATTERY_PAGE"))
         if shutil.which("node"):                 # a Python escape can break a JS string
             for sc in pages.split("<script>")[1:]:
                 with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:

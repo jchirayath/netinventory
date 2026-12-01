@@ -6073,10 +6073,34 @@ tbody tr[data-mac]{cursor:pointer}
 .pairs input{padding:3px 6px;border-radius:5px;min-width:14rem}
 .pairs .why{color:var(--muted);font-size:12px}
 __HISTCSS__
+.amap{border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:6px 10px;margin:0 0 .7rem}
+.amap summary{cursor:pointer;font-weight:600}
+.amg{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:2px;margin:8px 0 4px}
+@media (max-width:640px){.amg{grid-template-columns:repeat(16,minmax(0,1fr))}}
+.am{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:4px}
+.amg button{aspect-ratio:1;border:0;border-radius:2px;padding:0;cursor:default;min-width:0}
+.amg button[data-mac]{cursor:pointer}
+.amg button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.am.free,.amg .free{background:var(--surface-2)}
+.am.on,.amg .on{background:var(--good)}
+.am.un,.amg .un{background:var(--good);box-shadow:inset 0 0 0 2px var(--surface)}
+.am.off,.amg .off{background:var(--fair);opacity:.75}
+.am.gone,.amg .gone{background:var(--faint);opacity:.6}
+.am.al,.amg .al{box-shadow:0 0 0 2px var(--weak)}
+.amg .edge{background:transparent;border:1px dashed var(--line)}
+.amleg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--muted);margin-top:6px}
+.amt{font-size:12.5px;color:var(--muted);min-height:1.4em}
 __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
 <div id=pairs class=pairs hidden></div>
 <div id=flaky class=pairs hidden></div>
+<details id=amap class=amap><summary>Address map <span class=dim id=ams></span></summary>
+<div class=amleg><span><i class="am on"></i>online</span><span><i class="am un"></i>online, unnamed</span>
+<span><i class="am off"></i>offline</span><span><i class="am gone"></i>long gone</span><span><i class="am al"></i>alert</span>
+<span><i class="am free"></i>free</span></div>
+<div class=amg id=amg role=group aria-label="The home network's 256 addresses; arrow keys move between them"></div>
+<div class=amt id=amt aria-live=polite>Point at an address, or tab to the map and use the arrow keys.</div>
+</details>
 <div class=bar>
  <input id=q placeholder="search all fields…">
  <label>Group <select id=gb>
@@ -6298,9 +6322,48 @@ function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
  showHistory({title:d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',board:d.Device||'mac:'+mac,
   meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
 const onDeviceChange=()=>load();
+// ---- the address map: the home /24 at a glance ----
+let ALERTS=new Set();
+function renderMap(){
+ const el=document.getElementById('amap');if(!el)return;
+ const oct=ip=>{const p=(''+(ip||'')).split('.');return p.length==4&&p.every(x=>/^[0-9]{1,3}$/.test(x))?p:null};
+ const pre={};for(const d of D){const p=oct(d.IP);if(p&&d.Status=='online'){const k=p.slice(0,3).join('.');pre[k]=(pre[k]||0)+1}}
+ const prefix=Object.keys(pre).sort((a,b)=>pre[b]-pre[a])[0];
+ if(!prefix){el.hidden=true;return}
+ el.hidden=false;
+ const by={},rank={online:0,offline:1,defunct:2};
+ for(const d of D){const p=oct(d.IP);if(!p||p.slice(0,3).join('.')!=prefix)continue;
+  const n=+p[3];if(n>255)continue;const cur=by[n];if(!cur||(rank[d.Status]??3)<(rank[cur.Status]??3))by[n]=d}
+ const used=Object.keys(by).filter(n=>n>0&&n<255).length;
+ document.getElementById('ams').textContent=`${prefix}.0/24 · ${used} of 254 in use`;
+ const g=document.getElementById('amg'),tip=document.getElementById('amt');
+ const label=n=>{const d=by[n];
+  if(n==0)return `${prefix}.0: the network itself`;
+  if(n==255)return `${prefix}.255: broadcast`;
+  if(!d)return `${prefix}.${n}: free`;
+  const nm=d.Device||d.Hostname||d.Vendor||d.MAC;
+  return `${prefix}.${n}: ${nm} · ${d.Status=='online'?'online':d.Status=='defunct'?'long gone, last seen '+seen(d):'offline, last seen '+seen(d)}`+
+   (d.Device?'':' · unnamed')+(ALERTS.has(d.MAC)?' · has an alert':'')};
+ const cells=[];
+ for(let n=0;n<256;n++){const d=by[n],b=document.createElement('button');b.type='button';
+  b.className=(n==0||n==255)?'edge':!d?'free':d.Status=='online'?(d.Device?'on':'un'):d.Status=='defunct'?'gone':'off';
+  if(d&&ALERTS.has(d.MAC))b.classList.add('al');
+  b.tabIndex=n==1?0:-1;b.setAttribute('aria-label',label(n));b.title=label(n);
+  if(d){b.dataset.mac=d.MAC;b.onclick=()=>showDevice(d.MAC)}
+  b.onmouseenter=b.onfocus=()=>{tip.textContent=label(n)};
+  cells.push(b)}
+ g.replaceChildren(...cells);
+ g.onkeydown=e=>{const i=cells.indexOf(document.activeElement);if(i<0)return;
+  const cols=getComputedStyle(g).gridTemplateColumns.split(' ').length;
+  const step={ArrowRight:1,ArrowLeft:-1,ArrowDown:cols,ArrowUp:-cols,Home:-i,End:255-i}[e.key];
+  if(step===undefined)return;e.preventDefault();const j=Math.max(0,Math.min(255,i+step));
+  cells[i].tabIndex=-1;cells[j].tabIndex=0;cells[j].focus()};
+ try{if(!el.dataset.init){el.dataset.init=1;el.open=localStorage.getItem('netinv.amap')=='1';
+  el.addEventListener('toggle',()=>{try{localStorage.setItem('netinv.amap',el.open?'1':'0')}catch(e){}})}}catch(e){}}
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
- if(!ST.built){buildFilters();ST.built=true}render();renderFlaky()}
+ try{ALERTS=new Set((await (await fetch('api/alerts')).json()).map(a=>a.mac))}catch(e){}
+ if(!ST.built){buildFilters();ST.built=true}render();renderFlaky();renderMap()}
 load().then(()=>{const m=(new URLSearchParams(location.search).get('device')||'').toUpperCase();
  if(m&&D.some(x=>x.MAC==m))showDevice(m)});
 setInterval(load,15000);loadPairs()</script>"""
@@ -6728,7 +6791,7 @@ load();setInterval(load,30000)</script>"""
 # Help: the repo's own docs, rendered in the page as DOM nodes (never as an
 # HTML string, so a doc can't inject markup); links only to http(s), in-page
 # anchors and the other help pages.
-_HELP_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory help</title>
+_HELP_PAGE = r"""<!doctype html><meta charset=utf-8><title>netinventory help</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <style>
 *{box-sizing:border-box}
@@ -7111,7 +7174,7 @@ function openEditor(k,c,name){
    field('e_portal','Management portal',a.portal,"https://… where you manage it, or <code>local</code> "+
     "for gear managed on its own web page (its cards link to the device's IP)",300)+
    field('e_match','Match',a.match,'Words in a device\\'s name, hostname or vendor that mean this app, '+
-    'separated by | (a regular expression), e.g. <code>ring|doorbell</code>. Blank: never guessed.',200)+
+    'separated by | (plain text: letters, digits, spaces, . _ + & \\' -), e.g. <code>ring|doorbell</code>. Blank: never guessed.',200)+
    (c?`<div class=hint>Key <code>${esc(c)}</code> (what home.csv Native holds) stays the same.</div>`:'')}
  ed.style.display='flex';setTimeout(()=>{const i=edb.querySelector('input');i.focus();i.select()})}
 function closeEditor(){ed.style.display='none';editing=false;render()}

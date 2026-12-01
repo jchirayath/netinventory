@@ -168,76 +168,31 @@ def load_apps(path):
 
 
 # A device's name, hostname and vendor come from the network, and app
-# patterns can be added by website editors, so a match must stay cheap: the
-# text it runs on is capped, and a pattern that can take exponential time
-# (a quantified group like '(a+)+' or '(a|ab)*', a back-reference, a
-# lookaround) is refused. None is needed to name a brand.
+# patterns can be added by website editors, so matching must stay cheap.
+# Only the built-in catalog's patterns (part of this program) are regular
+# expressions. A pattern anyone adds is plain names separated by '|',
+# matched as text: no regex engine, so nothing can make it backtrack. A
+# hand-edited apps.csv pattern that is neither is never run.
 MATCH_HAY_MAX = 512
+NAMES_RE = re.compile(r"[a-z0-9 ._+&'-]{1,60}(?:\|[a-z0-9 ._+&'-]{1,60}){0,30}")
 
 
-# At most this many repeats that can run long (more than LONG_REPEAT times)
-# in one pattern: with the text capped at MATCH_HAY_MAX, two side by side
-# stay quadratic at worst, a fraction of a second.
-LONG_REPEATS_MAX = 2
-LONG_REPEAT = 16
-
-
-def _risky(pattern):
-    """Whether a pattern can take more than about quadratic time. Decided on
-    the pattern as Python parses it, not its text (verbose mode, comments and
-    named groups can't hide anything), and refusing by default: a repeat
-    (more than once) holding another repeat or a choice, more than
-    LONG_REPEATS_MAX long repeats, a back-reference, a lookaround, or
-    anything this check doesn't know."""
-    try:
-        import re._parser as sre        # Python 3.11+
-    except ImportError:                 # 3.10
-        import sre_parse as sre
-    try:
-        tree = sre.parse(pattern or "")
-    except re.error:
-        return False                    # invalid: refused (or not run) elsewhere
-    c = sre._constants if hasattr(sre, "_constants") else __import__("sre_constants")
-    repeats = {c.MAX_REPEAT, c.MIN_REPEAT, getattr(c, "POSSESSIVE_REPEAT", c.MAX_REPEAT)}
-    leaves = {c.LITERAL, c.NOT_LITERAL, c.ANY, c.IN, c.AT, c.CATEGORY, c.RANGE,
-              c.NEGATE, c.CHARSET, c.BIGCHARSET}
-    long_count = [0]
-
-    def walk(items, in_repeat):
-        for op, av in items:
-            if op in leaves:
-                continue
-            if op in repeats:
-                lo, hi, sub = av
-                many = hi is c.MAXREPEAT or hi > 1
-                if hi is c.MAXREPEAT or hi > LONG_REPEAT:
-                    long_count[0] += 1
-                    if long_count[0] > LONG_REPEATS_MAX:
-                        return True
-                if (in_repeat and many) or walk(sub, in_repeat or many):
-                    return True
-            elif op is c.BRANCH:
-                if in_repeat or any(walk(alt, in_repeat) for alt in av[1]):
-                    return True
-            elif op is c.SUBPATTERN:
-                if walk(av[-1], in_repeat):
-                    return True
-            elif op is getattr(c, "ATOMIC_GROUP", None):
-                if walk(av, in_repeat):
-                    return True
-            else:                       # a back-reference, a lookaround, or unknown
-                return True
-        return False
-    return walk(tree, False)
+def _builtin_patterns():
+    return {p for _k, _l, _u, p in APP_CATALOG if p}
 
 
 def _match(pattern, hay):
-    if _risky(pattern):                 # a hand-edited apps.csv: never run one
+    if not pattern:
         return False
-    try:
-        return bool(pattern) and re.search(pattern, hay[:MATCH_HAY_MAX]) is not None
-    except re.error:                 # a hand-edited apps.csv; the board rejects these
-        return False
+    hay = hay[:MATCH_HAY_MAX]
+    if pattern in _builtin_patterns():
+        try:
+            return re.search(pattern, hay) is not None
+        except re.error:
+            return False
+    if NAMES_RE.fullmatch(pattern):
+        return any(name and name in hay for name in pattern.split("|"))
+    return False                       # a hand-edited regex: never run
 
 
 def guess_app(row, apps=None):
@@ -281,13 +236,9 @@ def _app_fields(label, portal, match):
         raise ValueError("portal must be an http(s):// address, 'local', or blank")
     if len(match) > 200:
         raise ValueError("match is longer than 200 characters")
-    if _risky(match):
-        raise ValueError("match can't use a repeated group, a back-reference or a lookaround "
-                         "(they can make matching hang); list the names with | instead")
-    try:
-        re.compile(match)
-    except re.error as e:
-        raise ValueError(f"match is not a valid pattern: {e}") from None
+    if match and match.lower() not in _builtin_patterns() and not NAMES_RE.fullmatch(match.lower()):
+        raise ValueError("match: names separated by | (letters, digits, spaces and . _ + & ' -), "
+                         "e.g. tuya|smart life")
     return label, (LOCAL if portal.lower() == LOCAL else portal), match.lower()
 
 
