@@ -1,6 +1,5 @@
 """people.py and /api/people: who's home, from the devices they carry."""
 import datetime as dt
-import json
 import os
 import re
 import subprocess

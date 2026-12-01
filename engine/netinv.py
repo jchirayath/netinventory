@@ -540,7 +540,8 @@ def ssdp_discover(timeout=3):
             continue
         try:
             with sync.agent_opener().open(url, timeout=4) as r:
-                xml = r.read().decode("utf-8", "replace")
+                # a description is a few KB; any device on the LAN can answer
+                xml = r.read(65536).decode("utf-8", "replace")
             fn = re.search(r"<friendlyName>([^<]+)</friendlyName>", xml, re.I)
             mn = re.search(r"<modelName>([^<]+)</modelName>", xml, re.I)
             mf = re.search(r"<manufacturer>([^<]+)</manufacturer>", xml, re.I)
@@ -2488,7 +2489,10 @@ def write_xlsx(master):
         return
 
     rows = sorted(master.values(), key=lambda r: ip_key(r["IP"]))
-    wb = xlsxwriter.Workbook(REPORT_XLSX)
+    # Names and hostnames come from the network (or the gateway): a cell must
+    # stay text, never become a live formula ("=...") or a link.
+    wb = xlsxwriter.Workbook(REPORT_XLSX, {"strings_to_formulas": False,
+                                           "strings_to_urls": False})
     hdr = wb.add_format({"bold": True, "bg_color": "#1F4E78", "font_color": "white",
                          "border": 1})
     cell = wb.add_format({"border": 1})
@@ -4359,7 +4363,6 @@ def battery_write(action, req):
 
 
 def cmd_battery(args):
-    import battery
     act = args.action
     if act in ("log", "edit", "delete"):
         req = {k: v for k, v in (("device", args.device), ("event", args.event),
@@ -4401,7 +4404,7 @@ def cmd_battery(args):
         print(f"  {s['device'][:32]:32} {lvl:>6}  {s['battery'][:16]:16} "
               f"{s['last_changed'] or '-':10} {s['days_since'] if s['days_since'] is not None else '-':>5} "
               f"{(str(s['avg_days']) + 'd') if s['avg_days'] else '-':>6}  {s['next_due'] or '-'}")
-    print(f"\n  log a change: netinv battery log \"<device>\" --type \"2x AA\" --note \"...\"")
+    print("\n  log a change: netinv battery log \"<device>\" --type \"2x AA\" --note \"...\"")
 
 
 def deliver_monitor_alerts(alerts, master, home_rows, do_email, do_notify, pending=()):
@@ -4760,8 +4763,8 @@ def cmd_monitor(args):
 def _print_monitors(mons):
     import monitor
     if not mons:
-        print(f"  no monitors yet. Start with: netinv monitor suggest   "
-              f"or: netinv monitor on \"QNAP NAS\" --offline 30m")
+        print("  no monitors yet. Start with: netinv monitor suggest   "
+              "or: netinv monitor on \"QNAP NAS\" --offline 30m")
         return
     state = monitor.load_state(MONITOR_STATE)
     master = load_master()
@@ -4925,7 +4928,8 @@ def guess_type(vendor, info):
     seen, out = set(), []
     for t in types:
         if t and t not in seen:
-            seen.add(t); out.append(t)
+            seen.add(t)
+            out.append(t)
     return ", ".join(out[:3])
 
 

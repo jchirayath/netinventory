@@ -4,7 +4,6 @@ The standard is docs/home-standard.md. Two semicolon CSVs live next to
 devices.csv: rooms.csv (Room;Floor;Aliases) and home.csv (one row per device a
 person controls). `draft` seeds home.csv from devices.csv; `check` validates
 both files against the standard. Standard library only."""
-import csv
 import os
 import re
 
@@ -168,9 +167,20 @@ def load_apps(path):
     return _read(path, APP_FIELDS) if os.path.exists(path) else default_apps()
 
 
+# A device's name, hostname and vendor come from the network, and app
+# patterns can be added by website editors, so a match must stay cheap: the
+# text it runs on is capped, and a pattern that can take exponential time
+# (a quantified group like '(a+)+' or '(a|ab)*', a back-reference, a
+# lookaround) is refused. None is needed to name a brand.
+MATCH_HAY_MAX = 512
+_RISKY_RE = re.compile(r"\)[*+?{]|\\[1-9]|\(\?[=!<]")
+
+
 def _match(pattern, hay):
+    if _RISKY_RE.search(pattern or ""):   # a hand-edited apps.csv: never run one
+        return False
     try:
-        return bool(pattern) and re.search(pattern, hay) is not None
+        return bool(pattern) and re.search(pattern, hay[:MATCH_HAY_MAX]) is not None
     except re.error:                 # a hand-edited apps.csv; the board rejects these
         return False
 
@@ -216,6 +226,9 @@ def _app_fields(label, portal, match):
         raise ValueError("portal must be an http(s):// address, 'local', or blank")
     if len(match) > 200:
         raise ValueError("match is longer than 200 characters")
+    if _RISKY_RE.search(match):
+        raise ValueError("match can't use a repeated group, a back-reference or a lookaround "
+                         "(they can make matching hang); list the names with | instead")
     try:
         re.compile(match)
     except re.error as e:

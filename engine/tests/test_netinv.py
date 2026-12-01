@@ -881,7 +881,8 @@ class TestPresence(unittest.TestCase):
         self.assertIn("Changed:  IP 10.0.0.5 -> 10.0.0.1", body)
 
     def test_long_absent_keeps_only_comebacks_after_stale_days(self):
-        ago = lambda d: (netinv.dt.date.today() - netinv.dt.timedelta(days=d)).isoformat()
+        def ago(d):
+            return (netinv.dt.date.today() - netinv.dt.timedelta(days=d)).isoformat()
         back = [self.row(m, "online") for m in ("A", "B", "C")]
         before = {"A": ago(1), "B": ago(netinv.STALE_DAYS), "C": ""}
         self.assertEqual(netinv.long_absent(back, before),
