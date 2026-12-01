@@ -6,6 +6,15 @@ default_platform(:ios)
 #   cd app && flutter build ipa --release \
 #     --dart-define=NETINV_HOST=https://net.aspl.net --build-number=N
 #   cd ios && fastlane beta
+APP_ID = "com.aspl.net.netinventory"
+IPA = "../build/ios/ipa/netinventory.ipa"
+
+# Whether App Store Connect has this build of this version (in any state).
+def asc_has_build?(version, build)
+  app = Spaceship::ConnectAPI::App.find(APP_ID)
+  Spaceship::ConnectAPI::Build.all(app_id: app.id, version: version, build_number: build).any?
+end
+
 platform :ios do
   desc "Upload the built IPA to TestFlight"
   lane :beta do
@@ -14,10 +23,39 @@ platform :ios do
       issuer_id: ENV.fetch("ASC_ISSUER_ID"),
       key_filepath: ENV.fetch("ASC_KEY_FILE")
     )
-    upload_to_testflight(
-      api_key: api_key,
-      skip_waiting_for_build_processing: true,
-      ipa: "../build/ios/ipa/netinventory.ipa"
+    Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
+      key_id: ENV.fetch("ASC_KEY_ID"),
+      issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+      filepath: ENV.fetch("ASC_KEY_FILE")
     )
+    build = get_ipa_info_plist_value(ipa: IPA, key: "CFBundleVersion")
+    version = get_ipa_info_plist_value(ipa: IPA, key: "CFBundleShortVersionString")
+
+    # A build number can be used once; say so before a long upload.
+    if asc_has_build?(version, build)
+      UI.user_error!("Build #{build} of #{version} is already on TestFlight: rebuild with --build-number=#{build.to_i + 1}")
+    end
+
+    begin
+      upload_to_testflight(
+        api_key: api_key,
+        skip_waiting_for_build_processing: true,
+        ipa: IPA
+      )
+    rescue => e
+      # altool can print "UPLOAD SUCCEEDED" and still end with an error (a
+      # missing resume file), which fails the action. The build number was
+      # new (checked above), so it showing up in App Store Connect means the
+      # upload worked; otherwise the error stands.
+      UI.important("Upload reported an error; checking App Store Connect for build #{build}...")
+      found = false
+      20.times do
+        found = asc_has_build?(version, build)
+        break if found
+        sleep 30
+      end
+      raise e unless found
+      UI.success("Build #{build} is on App Store Connect despite the error above")
+    end
   end
 end
