@@ -507,12 +507,22 @@ def _resolve_arp(ips):
         arp = subprocess.run(["arp", "-an"], capture_output=True,
                              text=True, timeout=15).stdout
     except Exception:  # noqa: BLE001
-        return out
+        arp = ""
     for ln in arp.splitlines():
         a = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)", ln)
         b = re.search(r"at ([0-9a-fA-F:]+) on", ln)
         if a and b:
             out[a.group(1)] = _norm_mac(b.group(1))
+    if not out:                 # Linux without net-tools (the Pi): iproute2
+        try:
+            neigh = subprocess.run(["ip", "neigh", "show"], capture_output=True,
+                                   text=True, timeout=15).stdout
+        except Exception:  # noqa: BLE001
+            neigh = ""
+        for ln in neigh.splitlines():
+            m = re.match(r"(\d+\.\d+\.\d+\.\d+) .*\blladdr ([0-9a-fA-F:]{17})\b", ln)
+            if m:
+                out[m.group(1)] = _norm_mac(m.group(2))
     return out
 
 
