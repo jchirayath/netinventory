@@ -669,6 +669,22 @@ class TestRemoteOutages(_Files):
         self.assertIn("seen by the Pi", sent[0][1])
 
 
+class TestSmartThingsFailure(unittest.TestCase):
+    def test_a_refused_token_is_failing_not_zero_found(self):
+        import urllib.error
+        got = []
+        err = urllib.error.HTTPError("https://api.smartthings.com/v1/devices", 401,
+                                     "Unauthorized", {}, None)
+        with mock.patch.object(connectors, "creds", return_value={"token": "old"}), \
+                mock.patch("urllib.request.urlopen", side_effect=err), \
+                mock.patch("builtins.print"):
+            items = connectors.discover(["smartthings"], report=lambda *a: got.append(a))
+        self.assertEqual(items, [])
+        src, ok, _count, msg = got[0]
+        self.assertEqual((src, ok), ("smartthings", False))
+        self.assertIn("24 hours", msg)
+
+
 class TestHubPages(_Files):
     node = "hub"
 

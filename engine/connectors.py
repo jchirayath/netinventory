@@ -779,17 +779,26 @@ def blink_locate(c, sweep, only=None, wait=45, settle=90, poll=2, log=print,
     return blink_run(c, work) or []
 
 
+SMARTTHINGS_401 = ("SmartThings refused the token (401). Its personal access tokens now "
+                   "expire after 24 hours, so a new one only lasts a day; Home Assistant's "
+                   "SmartThings integration already brings these devices and their batteries "
+                   "(consider turning SmartThings off here)")
+
+
 def discover_smartthings(c):
     """SmartThings via official REST API + PAT. Returns device labels."""
     req = urllib.request.Request(
         "https://api.smartthings.com/v1/devices",
         headers={"Authorization": f"Bearer {c['token']}"})
+    # A failure raises, so it's recorded as failing (discover reports it),
+    # not as "working, 0 found".
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception as e:  # noqa: BLE001
-        print(f"  ! smartthings: {e}")
-        return []
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RuntimeError(SMARTTHINGS_401) from None
+        raise RuntimeError(f"SmartThings answered HTTP {e.code}") from None
     out = []
     for d in data.get("items", []):
         name = d.get("label") or d.get("name") or ""
