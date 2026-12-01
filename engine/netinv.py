@@ -65,6 +65,10 @@ MONITORS_CSV = os.path.join(DATA_DIR, "monitors.csv")    # see monitor.py
 MONITOR_STATE = os.path.join(DATA_DIR, "monitor_state.json")
 # How each data source's last read went (health.py).
 SOURCE_HEALTH = os.path.join(DATA_DIR, "source_health.json")
+# Wi-Fi signal per device over time, from the scheduled gateway reads.
+SIGNAL_HISTORY = os.path.join(DATA_DIR, "signal_history.csv")
+SIGNAL_FIELDS = ("Time", "MAC", "RSSI", "Link")
+SIGNAL_KEEP_DAYS = 30
 # Who owns which devices, for who's home (people.py).
 PEOPLE_CSV = os.path.join(DATA_DIR, "people.csv")
 BATTERY_LOG = os.path.join(DATA_DIR, "battery_log.csv")         # see battery.py
@@ -120,6 +124,11 @@ HEARTBEAT_URL = _cfg("heartbeat_url", "NETINV_HEARTBEAT_URL", "")
 # watch syncs with it every SYNC_EVERY.
 SYNC_TARGET = _cfg("sync_target", "NETINV_SYNC_TARGET", "")
 SYNC_EVERY = _cfg("sync_every", "NETINV_SYNC_EVERY", "15m")
+# watch reads the gateway this often for signal, names and link only (never
+# presence: its list marks clients of the pods offline); "0" turns it off.
+GATEWAY_EVERY = _cfg("gateway_every", "NETINV_GATEWAY_EVERY", "30m")
+# A device that dropped off this many times in 7 days is listed as unreliable.
+FLAKY_DROPS = int(_cfg("flaky_drops", "NETINV_FLAKY_DROPS", "10"))
 # ssh identity for the sync target (e.g. ~/.ssh/homehub_ed25519), and whether
 # this copy is the scanner whose scan data and monitor state the target shows.
 SYNC_KEY = _cfg("sync_key", "NETINV_SYNC_KEY", "")
@@ -1631,6 +1640,89 @@ def last_event_times():
     return _LAST_EVENT["map"]
 
 
+_DROPS = {"key": None, "map": {}, "day": None}
+
+
+def drops_7d():
+    """MAC -> how many times it dropped off (leave events) in the last 7
+    days. Cached on events.csv's size and mtime (and the date)."""
+    try:
+        st = os.stat(EVENTS_LOG)
+    except OSError:
+        return {}
+    key = (st.st_mtime_ns, st.st_size, dt.date.today())
+    if _DROPS["key"] != key:
+        since = (dt.datetime.now() - dt.timedelta(days=7)).isoformat(timespec="seconds")
+        m = {}
+        with open(EVENTS_LOG, newline="") as f:
+            for r in csv.DictReader(f, delimiter=";"):
+                if r.get("Event") in _DOWN_EVENTS and (r.get("Timestamp") or "") >= since:
+                    mac = (r.get("MAC") or "").upper()
+                    m[mac] = m.get(mac, 0) + 1
+        _DROPS.update(key=key, map=m)
+    return _DROPS["map"]
+
+
+def gateway_refresh(master, creds):
+    """A gateway read for what only it knows: each Wi-Fi client's signal,
+    link and name. Presence is left to the scan (the gateway lists pod
+    clients as offline). Appends signal_history.csv. Returns how many
+    known devices it refreshed."""
+    rows = router_scan(*creds)
+    stamp, n, hist = now_stamp(), 0, []
+    for s in rows:
+        row = master.get(s["mac"])
+        if row is None or not s["online"]:
+            continue
+        n += 1
+        if s.get("rssi") is not None:
+            row["RSSI"] = str(s["rssi"])
+            hist.append({"Time": stamp, "MAC": s["mac"], "RSSI": str(s["rssi"]), "Link": s.get("link", "")})
+        row["Link"] = better(s.get("link", ""), row["Link"])
+        if name_quality(s["hostname"]) > name_quality(row["Hostname"]):
+            row["Hostname"] = s["hostname"].strip()
+    if hist:
+        append_signal(hist)
+    return n
+
+
+def append_signal(rows, keep_days=SIGNAL_KEEP_DAYS):
+    """Add readings to signal_history.csv; once a day, drop ones older than keep_days."""
+    import store
+    new = not os.path.exists(SIGNAL_HISTORY)
+    with open(SIGNAL_HISTORY, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=SIGNAL_FIELDS, delimiter=";", lineterminator="\n")
+        if new:
+            w.writeheader()
+        w.writerows(rows)
+    marker = SIGNAL_HISTORY + ".pruned"
+    today = dt.date.today().isoformat()
+    try:
+        done = open(marker).read().strip() == today
+    except OSError:
+        done = False
+    if not done:
+        cut = (dt.datetime.now() - dt.timedelta(days=keep_days)).isoformat(timespec="seconds")
+        kept = [r for r in store.read_rows(SIGNAL_HISTORY, SIGNAL_FIELDS) if r["Time"] >= cut]
+        store.write_rows(SIGNAL_HISTORY, SIGNAL_FIELDS, kept)
+        with open(marker, "w") as f:
+            f.write(today)
+
+
+def signal_of(mac, since):
+    """[[time, rssi]] for one MAC since `since` (ISO), oldest first."""
+    import store
+    mac = norm_mac(mac)
+    out = []
+    for r in store.read_rows(SIGNAL_HISTORY, SIGNAL_FIELDS):
+        if r["MAC"] == mac and r["Time"] >= since:
+            try:
+                out.append([r["Time"], int(r["RSSI"])])
+            except ValueError:
+                pass
+    return out
+
+
 def last_seen_at(row, events):
     """When the device was last seen, to the minute where the join history
     knows it ('YYYY-MM-DDTHH:MM:SS'); else LastSeen's date."""
@@ -1654,9 +1746,11 @@ def api_devices(master):
     """Inventory as a list of JSON-ready dicts (sorted by IP)."""
     out = []
     events = last_event_times()
+    drops = drops_7d()
     for r in sorted(master.values(), key=lambda x: ip_key(x["IP"])):
         d = {k: r.get(k, "") for k in FIELDS}
         d["last_seen_at"] = last_seen_at(r, events)
+        d["drops_7d"] = drops.get(r["MAC"].upper(), 0)
         d["category"] = categorize(r)
         d["band"] = band(r["Link"])
         d["link_class"] = link_class(r["Link"])
@@ -1830,6 +1924,7 @@ def api_history(mac, days=30, now=None, master=None):
         "status": row.get("Status", ""), "ip": row.get("IP", ""),
         "vendor": row.get("Vendor", ""), "first_seen": row.get("FirstSeen", ""),
         "last_seen": row.get("LastSeen", ""),
+        "signal": signal_of(mac, start.isoformat(timespec="seconds")),
         "last_seen_at": last_seen_at({"MAC": mac, "LastSeen": row.get("LastSeen", "")},
                                      {mac: events[-1].get("Timestamp", "")} if events else {}),
         "now": iso(now), "start": iso(start), "days": days,
@@ -2406,7 +2501,10 @@ def cmd_watch(args):
     print(f"  watching {SUBNET} every {args.interval}s "
           f"(router={'on' if use_router else 'off'}, notify={'on' if args.notify else 'off'})"
           f" — Ctrl-C to stop")
-    creds = get_router_creds() if use_router else (None, None)
+    import monitor
+    gateway_every = 0 if use_router else (monitor.parse_duration(GATEWAY_EVERY) or 0)
+    creds = get_router_creds() if (use_router or gateway_every) else (None, None)
+    last_gateway = 0.0
     import monitor
     sync_every = monitor.parse_duration(SYNC_EVERY) or 900
     last_sync = 0.0
@@ -2425,6 +2523,9 @@ def cmd_watch(args):
             listener.ensure()
         master = load_master()
         base = user_snapshot(master)
+        if gateway_every and creds[1] and time.time() - last_gateway >= gateway_every:
+            last_gateway = time.time()
+            log(f"gateway: refreshed signal for {gateway_refresh(master, creds)} device(s)")
         before = set(master)
         before_status = {m: r["Status"] for m, r in master.items()}
         before_detail = detail_snapshot(master)
@@ -4332,6 +4433,7 @@ def render_page(page, active, writable=False, ro_note=None):
             .replace("__WRITABLE__", "true" if writable else "false")
             .replace("__AUTHJS__", _AUTH_JS + _SEEN_JS)
             .replace("__HISTCSS__", _HISTORY_CSS)
+            .replace("__FLAKY__", str(FLAKY_DROPS))
             .replace("__HISTJS__", _HISTORY_JS))
     for hint in _RO_HINTS if ro_note is not None else ():
         html = html.replace(hint, ro_note)
@@ -4393,6 +4495,7 @@ __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
 <div id=health class=health hidden></div>
 <div id=pairs class=pairs hidden></div>
+<div id=flaky class=pairs hidden></div>
 <div class=bar>
  <input id=q placeholder="search all fields…">
  <label>Group <select id=gb>
@@ -4422,6 +4525,7 @@ const COLS=[
  {k:'Vendor',l:'Vendor',t:'text'},
  {k:'MAC',l:'MAC',t:'mac'},
  {k:'Hostname',l:'Host',t:'text'},
+ {k:'drops_7d',l:'Drops 7d',t:'num'},
  {k:'LastSeen',l:'Last seen',t:'text',g:d=>d.Status=='online'?'9999 now':(d.last_seen_at||d.LastSeen||'')},
  {k:'Source',l:'Source',t:'enum'},
 ];
@@ -4439,6 +4543,7 @@ function dot(s){const c=s=='online'?'#34d399':(s=='defunct'?'#64748b':'#fbbf24')
  return `<span class=dot style=background:${c}></span>`}
 function cmp1(a,b,c){
  if(c.t=='ip')return ipn(a.IP)-ipn(b.IP);
+ if(c.t=='num')return (+val(a,c)||0)-(+val(b,c)||0);
  const x=(''+ (val(a,c)||'')).toLowerCase(),y=(''+ (val(b,c)||'')).toLowerCase();
  return x<y?-1:x>y?1:0}
 function cmp(a,b){
@@ -4554,6 +4659,21 @@ q.addEventListener('input',()=>{ST.q=q.value;renderBody()});
 gb.addEventListener('change',()=>{ST.group=gb.value;renderBody()});
 cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');cg.onclick=()=>tog('guest');rst.onclick=reset;
 __HISTJS__
+// ---- unreliable this week: devices (not phones, which sleep) that keep dropping off ----
+const FLAKY=__FLAKY__;
+function renderFlaky(){
+ const f=D.filter(d=>d.drops_7d>=FLAKY&&d.category!='Phone / Tablet'&&!d.guest&&d.Device)
+  .sort((a,b)=>b.drops_7d-a.drops_7d).slice(0,8);
+ if(!f.length){flaky.hidden=true;return}
+ const open=flaky.querySelector('details')?.open;
+ flaky.innerHTML=`<details${open?' open':''}><summary><b>${f.length}</b> unreliable this week: `+
+  esc(f.slice(0,3).map(d=>`${d.Device} (${d.drops_7d}×)`).join(', '))+(f.length>3?'…':'')+`</summary>`+
+  f.map(d=>`<div class=pg data-mac="${esc(d.MAC)}" style=cursor:pointer><span>${esc(d.Device)} `+
+   `<span class=pm>${esc(d.MAC)} · ${esc(d.band||d.Link||'')}${d.rssi!=null?' · '+d.rssi+' dBm':''}</span></span>`+
+   `<span class=why>dropped off ${d.drops_7d} times in 7 days${d.signal=='weak'?'; weak signal':''}</span></div>`).join('')+
+  `<div class=why style="padding-top:6px">A device that drops off a lot usually has weak Wi-Fi where it sits, or a power-saving setting; click one for its timeline.</div></details>`;
+ flaky.hidden=false;
+ flaky.querySelectorAll('[data-mac]').forEach(el=>el.onclick=()=>showDevice(el.dataset.mac))}
 // ---- data sources: is each one still answering? (/api/health) ----
 async function loadHealth(){let H;try{H=await (await fetch('api/health')).json()}catch(e){return}
  if(!H.length){health.hidden=true;return}
@@ -4609,7 +4729,7 @@ function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
   meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
- if(!ST.built){buildFilters();ST.built=true}render()}
+ if(!ST.built){buildFilters();ST.built=true}render();renderFlaky()}
 load();setInterval(load,15000);loadPairs();loadHealth();setInterval(loadHealth,60000)</script>"""
 
 
@@ -5462,7 +5582,24 @@ async function showHistory(info,mac){
   ['First seen',(h.first_seen||'—').slice(0,10)]]
   .map(([k,v])=>`<div class=tile><div class=k>${esc(k)}</div><div class=v>${esc(v)}</div></div>`).join('');
  box.innerHTML=`<div class=tiles>${tiles}</div>`+
-  `<h3>Online, last ${h.days} days</h3>${timeline(h)}<h3>Events</h3>${eventsTable(h)}`}
+  `<h3>Online, last ${h.days} days</h3>${timeline(h)}`+
+  (h.signal&&h.signal.length>1?`<h3>Wi-Fi signal, last ${h.days} days</h3>${signalChart(h)}`:'')+
+  `<h3>Events</h3>${eventsTable(h)}`}
+// Signal over time (gateway reads): a line, with bands for good / fair / weak.
+function signalChart(h){
+ const pts=h.signal.map(([t,v])=>[pt(t),v]),t0=pt(h.start),t1=pt(h.now),W=600,H=110,pad=4;
+ const lo=Math.min(-90,...pts.map(p=>p[1])),hi=Math.max(-40,...pts.map(p=>p[1]));
+ const x=t=>pad+(t-t0)/(t1-t0)*(W-2*pad),y=v=>pad+(hi-v)/(hi-lo)*(H-2*pad);
+ const band=(a,b,c)=>`<rect x=0 width=${W} y=${y(Math.min(a,hi))} height=${Math.max(0,y(Math.max(b,lo))-y(Math.min(a,hi)))} fill="${c}" opacity=.08></rect>`;
+ const line=pts.map((p,i)=>(i?'L':'M')+x(p[0]).toFixed(1)+' '+y(p[1]).toFixed(1)).join(' ');
+ const vals=pts.map(p=>p[1]),avg=Math.round(vals.reduce((a,b)=>a+b,0)/vals.length);
+ const last=pts[pts.length-1];
+ return `<svg viewBox="0 0 ${W} ${H}" width=100% height=${H} preserveAspectRatio=none role=img `+
+  `aria-label="signal from ${Math.min(...vals)} to ${Math.max(...vals)} dBm">`+
+  band(hi,-67,'#34d399')+band(-67,-75,'#fbbf24')+band(-75,lo,'#f87171')+
+  `<path d="${line}" fill=none stroke="var(--accent)" stroke-width=1.6 vector-effect=non-scaling-stroke></path></svg>`+
+  `<div class=meta>now ${last[1]} dBm · average ${avg} · worst ${Math.min(...vals)} · best ${Math.max(...vals)} `+
+  `(${vals.length} readings; above −67 is good, below −75 weak)</div>`}
 hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 """
 

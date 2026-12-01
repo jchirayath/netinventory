@@ -54,6 +54,7 @@ FILES = {
     "app_rooms.csv":       ("push", (), None, False),
     "traffic.json":        ("push", (), None, False),
     "source_health.json":  ("push", (), None, False),
+    "signal_history.csv":  ("push", (), None, False),
 }
 
 
