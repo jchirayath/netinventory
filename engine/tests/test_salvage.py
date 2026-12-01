@@ -62,5 +62,46 @@ class TestHelpAndVersion(unittest.TestCase):
         self.assertIn('href="help"', html)
 
 
+class TestSyncToApps(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        p = lambda n: os.path.join(self._td.name, n)  # noqa: E731
+        import sources
+        for target, k, v in ((netinv, "PUSH_REQUESTS", p("push_requests.csv")),
+                             (netinv, "PUSH_RESULTS", p("push_results.json")),
+                             (netinv, "SOURCES_CSV", p("sources.csv")),
+                             (netinv, "NODE", "hub"), (sources, "PATH", p("sources.csv")),
+                             (sources, "NODE", "hub")):
+            m = mock.patch.object(target, k, v)
+            m.start()
+            self.addCleanup(m.stop)
+        sources.update(netinv.SOURCES_CSV, "tuya", runs_on="hub")
+
+    def test_argv_is_fixed_and_the_device_never_an_option(self):
+        argv = netinv.push_argv("ha", "areas", False, "--evil; rm -rf /", True)
+        self.assertEqual(argv[2:], ["home", "push", "--to=ha", "--rooms-only", "--dry-run",
+                                    "--device=--evil; rm -rf /", "--create-areas"])
+        for bad in (("tuya", "delete"), ("hue", "names"), ("smartthings", "names")):
+            with self.assertRaises(ValueError):
+                netinv.push_argv(*bad, False)
+        with self.assertRaises(ValueError):
+            netinv.request_push("tuya", "names", device="a\x00b")
+
+    def test_the_copy_that_runs_the_app_runs_it_and_keeps_the_output(self):
+        netinv.request_push("tuya", "names", who="alex@example.com")
+        netinv.request_push("kasa", "names")                   # the scanner's: left alone
+        done = mock.Mock(returncode=0, stdout="  would rename 'a' -> 'b'\n", stderr="")
+        with mock.patch("subprocess.run", return_value=done) as run, mock.patch("builtins.print"):
+            self.assertEqual(netinv.push_requests_pass(), 1)
+        self.assertIn("--dry-run", run.call_args.args[0])
+        import store
+        left = [r["App"] for r in store.read_rows(netinv.PUSH_REQUESTS, netinv.PUSH_FIELDS)]
+        self.assertEqual(left, ["kasa"])
+        res = netinv.api_push()["results"][0]
+        self.assertEqual((res["app"], res["ok"], res["apply"], res["lines"]),
+                         ("tuya", True, False, ["  would rename 'a' -> 'b'"]))
+
+
 if __name__ == "__main__":
     unittest.main()

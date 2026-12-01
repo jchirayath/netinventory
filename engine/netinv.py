@@ -3143,6 +3143,8 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
         ha_presence_pass()
     outbox_pass()                        # mail waiting for this copy to send
     if not once:
+        push_requests_pass()             # previews and pushes asked of this copy
+    if not once:
         email_change_pass()
     if not once and due("node", 600):
         write_node_info()
@@ -3176,6 +3178,8 @@ def node_pass(clocks, on_change=None):
     if refresh_requests_pass() is not None:
         wrote = True
     if outbox_pass():
+        wrote = True
+    if push_requests_pass():
         wrote = True
     if can_send_email() and due("alerts", 300):
         health_alerts(do_email=True)    # for the sources this copy runs
@@ -3901,6 +3905,126 @@ def api_sources(local=False, editor=False, relay=None):
             "nodes": [dict(nodes[n], node=n, label=node_label(n)) for n in sources.NODE_NAMES
                       if n in nodes],
             "pauses": list(sources.PAUSES), "now": now_stamp().replace(" ", "T")}
+
+
+# --------------------------------------------------------------------------- #
+# Sync to apps: push netinventory's names and rooms to Tuya, Kasa, Home
+# Assistant or SmartThings, from the website, on the copy that holds the
+# account (the Sources page's Runs on), with a preview first
+# --------------------------------------------------------------------------- #
+PUSH_REQUESTS = os.path.join(DATA_DIR, "push_requests.csv")
+PUSH_FIELDS = ("Id", "App", "Mode", "Device", "Apply", "CreateAreas", "Requested", "By")
+PUSH_RESULTS = os.path.join(DATA_DIR, "push_results.json")
+PUSH_KEEP = 20
+# app -> mode -> what it does (the `netinv home push` it runs)
+PUSH_MODES = {
+    "tuya": {"names": "Rename devices to netinventory's names",
+             "rooms": "Put each device in its room (creating rooms as needed)"},
+    "kasa": {"names": "Rename Kasa plugs to netinventory's names"},
+    "ha": {"names": "Set each device's name and area",
+           "areas": "Set areas only (keep Home Assistant's names)"},
+    "smartthings": {"rooms": "Put each device in its room (creating rooms as needed)"},
+}
+
+
+def push_argv(app, mode, apply, device="", create_areas=False):
+    """The `netinv home push` argv for a request: a fixed program, options
+    only from PUSH_MODES, a device as --device=VALUE (never read as an option)."""
+    if mode not in PUSH_MODES.get(app, {}):
+        raise ValueError("unknown app or mode")
+    argv = [sys.executable, os.path.join(HERE, "netinv.py"), "home", "push", f"--to={app}"]
+    if mode in ("rooms", "areas"):
+        argv.append("--rooms-only")
+    if not apply:
+        argv.append("--dry-run")
+    if device:
+        argv.append(f"--device={device}")
+    if create_areas and app == "ha":
+        argv.append("--create-areas")
+    return argv
+
+
+def request_push(app, mode, apply=False, device="", create_areas=False, who=""):
+    """Ask the copy that runs app to preview (or apply) a push. Returns its id."""
+    import secrets
+    device = " ".join(str(device or "").split())[:80]
+    if any(ord(ch) < 32 for ch in device):
+        raise ValueError("device: one line")
+    push_argv(app, mode, apply, device, create_areas)            # validates
+    rows = store.read_rows(PUSH_REQUESTS, PUSH_FIELDS)
+    rid = secrets.token_hex(6)
+    rows.append({"Id": rid, "App": app, "Mode": mode, "Device": device,
+                 "Apply": "yes" if apply else "", "CreateAreas": "yes" if create_areas else "",
+                 "Requested": now_stamp().replace(" ", "T"), "By": str(who or "")[:80]})
+    store.write_rows(PUSH_REQUESTS, PUSH_FIELDS, rows[-50:])
+    return rid
+
+
+def _put_push_result(rid, entry):
+    import sources
+    d = sources._load_json(PUSH_RESULTS)
+    d[rid] = entry
+    keep = sorted(d, key=lambda k: str((d[k] or {}).get("at", "")))[-PUSH_KEEP:]
+    store.write_text(PUSH_RESULTS, json.dumps({k: d[k] for k in keep}, indent=1, sort_keys=True))
+
+
+def push_requests_pass():
+    """Run the previews and pushes asked of this copy (it runs that app),
+    one at a time, and keep what each printed for the page."""
+    rows = store.read_rows(PUSH_REQUESTS, PUSH_FIELDS)
+    mine = [r for r in rows if r["App"] in PUSH_MODES and check_node(r["App"]) == NODE]
+    if not mine:
+        return 0
+    ids = {r["Id"] for r in mine}
+    store.write_rows(PUSH_REQUESTS, PUSH_FIELDS,
+                     [r for r in store.read_rows(PUSH_REQUESTS, PUSH_FIELDS) if r["Id"] not in ids])
+    for r in mine:
+        apply = r["Apply"] == "yes"
+        base = {"app": r["App"], "mode": r["Mode"], "device": r["Device"], "apply": apply,
+                "by": r["By"], "requested": r["Requested"], "node": NODE}
+        try:
+            argv = push_argv(r["App"], r["Mode"], apply, r["Device"], r["CreateAreas"] == "yes")
+        except ValueError as e:
+            _put_push_result(r["Id"], dict(base, ok=False, lines=[str(e)],
+                                           at=now_stamp().replace(" ", "T")))
+            continue
+        log(f"{'pushing' if apply else 'previewing'} {r['App']} {r['Mode']} "
+            f"(asked by {r['By'] or '?'})")
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=300, cwd=HERE)
+            out = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).splitlines()
+            ok = p.returncode == 0
+        except subprocess.TimeoutExpired:
+            out, ok = ["stopped after 5 minutes"], False
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", ln).rstrip()[:300] for ln in out if ln.strip()]
+        _put_push_result(r["Id"], dict(base, ok=ok, lines=lines[-300:],
+                                       at=now_stamp().replace(" ", "T")))
+    return len(mine)
+
+
+def api_push():
+    """GET /api/push: what can be pushed where, what's waiting, the latest results."""
+    import health
+    import sources
+    nodes = sources.load_nodes(NODES_JSON)
+    rows = sources.load(SOURCES_CSV)
+    apps = []
+    for app, modes in PUSH_MODES.items():
+        run = check_node(app)
+        stored = set((nodes.get(run) or {}).get("setup", {}).get(app) or [])
+        need = [f for f, _s, _p in credential_fields(app)]
+        apps.append({"app": app, "label": health.LABELS.get(app, app),
+                     "modes": [{"mode": m, "label": lbl} for m, lbl in modes.items()],
+                     "runs_on": run, "runs_on_label": node_label(run),
+                     "state": sources.state(rows.get(app)),
+                     "ready": not need or set(need) <= stored or (run == NODE and all(
+                         credential_stored(app, f) for f in need))})
+    results = sources._load_json(PUSH_RESULTS)
+    return {"apps": apps,
+            "pending": store.read_rows(PUSH_REQUESTS, PUSH_FIELDS),
+            "results": sorted(({"id": k, **v} for k, v in results.items() if isinstance(v, dict)),
+                              key=lambda x: str(x.get("at", "")), reverse=True),
+            "now": now_stamp().replace(" ", "T")}
 
 
 def runs_checks_here():
@@ -6888,6 +7012,66 @@ async function load(){
  catch(e){$('doc').textContent='This help page could not be loaded.'}}
 load()</script>"""
 
+# Sync to apps: preview, then apply, a push of names and rooms to an app.
+_SYNC_PAGE = r"""<!doctype html><meta charset=utf-8><title>netinventory sync to apps</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:0 0 12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:6px 0}
+.row label{font-size:13px;color:var(--muted)}
+select,input{padding:5px 8px;font:13px system-ui;border-radius:6px}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 12px;cursor:pointer;font:13px system-ui}
+.btn.pri{font-weight:600}.btn[disabled]{opacity:.5;cursor:default}
+.mut{color:var(--muted);font-size:12.5px}.bad{color:var(--weak)}.okc{color:var(--good)}
+.res{border-top:1px solid var(--line);padding:8px 0}
+.res h3{font-size:13.5px;margin:0 0 4px;display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
+pre{background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;max-height:22rem;overflow:auto;font-size:12px;margin:4px 0 0;white-space:pre-wrap}
+__THEME__</style>
+<h1>Sync to apps</h1>
+<p class=mut>Push netinventory's names and rooms (Rooms page) to the apps that control your devices. It runs on the
+copy that holds each app's account. <b>Preview</b> first: it lists every change and makes none. <b>Apply</b> makes them.</p>
+<div class=card id=form></div>
+<div class=card><b>Latest</b><div id=list class=mut>loading…</div></div>
+<script>
+const WRITABLE=__WRITABLE__;
+__AUTHJS__
+const $=id=>document.getElementById(id);
+const esc=s=>(''+(s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+let S=null,busy=false;
+function form(){
+ const a=S.apps.find(x=>x.app==$('app')?.value)||S.apps[0];
+ const keep={app:a.app,mode:$('mode')?.value,device:$('dev')?.value||'',ca:$('ca')?.checked};
+ const modes=a.modes.map(m=>`<option value="${m.mode}"${m.mode==keep.mode?' selected':''}>${esc(m.label)}</option>`).join('');
+ const note=a.state!='on'?`<span class=bad>${esc(a.label)} is ${esc(a.state)} on the Sources page.</span>`
+  :!a.ready?`<span class=bad>${esc(a.label)}'s account isn't set up on ${esc(a.runs_on_label)}.</span>`
+  :`<span class=mut>Runs on ${esc(a.runs_on_label)}.</span>`;
+ $('form').innerHTML=`<div class=row><label for=app>App</label><select id=app>${S.apps.map(x=>`<option value="${x.app}"${x.app==a.app?' selected':''}>${esc(x.label)}</option>`).join('')}</select>
+  <label for=mode>Push</label><select id=mode>${modes}</select></div>
+  <div class=row><label for=dev>Only one device (optional)</label><input id=dev maxlength=80 value="${esc(keep.device)}" placeholder="its name, old or new">
+  ${a.app=='ha'?`<label><input type=checkbox id=ca${keep.ca?' checked':''}> create missing areas</label>`:''}</div>
+  <div class=row>${WRITABLE?`<button class="btn pri" id=pv>Preview</button><button class=btn id=ap>Apply…</button>`:'<span class=mut>View only.</span>'} ${note}</div>`;
+ $('app').onchange=form}
+function list(){
+ const P=S.pending.map(p=>`<div class=res><h3>${p.Apply?'Apply':'Preview'}: ${esc(p.App)} ${esc(p.Mode)}${p.Device?' · '+esc(p.Device):''}
+  <span class=mut>waiting for ${esc((S.apps.find(a=>a.app==p.App)||{}).runs_on_label||'its copy')} · asked ${esc(seenAt(p.Requested))}</span></h3></div>`).join('');
+ const R=S.results.map(r=>`<div class=res><h3>${r.apply?'Applied':'Preview'}: ${esc(r.app)} ${esc(r.mode)}${r.device?' · '+esc(r.device):''}
+  <span class="${r.ok?'okc':'bad'}">${r.ok?'done':'failed'}</span><span class=mut>${esc(seenAt(r.at))}${r.by?' · '+esc(r.by):''}</span></h3>
+  <pre>${esc((r.lines||[]).join('\n'))}</pre></div>`).join('');
+ $('list').innerHTML=P+R||'Nothing yet.'}
+async function ask(apply){
+ if(busy)return;
+ const app=$('app').value,mode=$('mode').value,a=S.apps.find(x=>x.app==app);
+ if(apply&&!confirm(`Apply to ${a.label} now? This changes the app: ${$('mode').selectedOptions[0].text.toLowerCase()}. Preview first if you haven't.`))return;
+ busy=true;
+ try{const r=await apiPost('/api/push',{app,mode,apply,device:$('dev').value,create_areas:!!$('ca')?.checked});
+  const j=await r.json().catch(()=>({}));if(!r.ok&&r.status!=202)alert('Not asked: '+(j.error||r.status))}
+ catch(e){alert('Not asked: '+e.message)}
+ busy=false;load()}
+document.addEventListener('click',e=>{if(e.target.id=='pv')ask(false);if(e.target.id=='ap')ask(true)});
+async function load(){S=await (await fetch('api/push')).json();if(!$('app'))form();list()}
+load();setInterval(load,10000)</script>"""
+
 # Room board: drag a device onto a room (or right-click > Move to) to set its
 # Room in home.csv. Same look as _DASHBOARD; writes need --allow-write.
 _ROOMS_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory rooms</title>
@@ -6970,6 +7154,7 @@ __THEME__</style>
  <select id=froom title="filter by room"></select><select id=ftype title="filter by type"></select><select id=fapp title="filter by app"></select>
  <button class=btn id=fclear type=button style=display:none>Clear filters</button>
  <span class=spacer></span>
+ <a class=btn href="sync" title="push these names and rooms to Tuya, Kasa, Home Assistant or SmartThings">Sync to apps…</a>
  <form id=addf style="display:flex;gap:6px;margin:0">
   <input id=newroom placeholder="new room name" maxlength=40>
   <button class=btn id=add type=submit>+ Room</button>
@@ -7496,7 +7681,7 @@ AUDIT_KEYS = ("device", "mac", "id", "old", "room", "name", "type", "app", "key"
 SCAN_FILES = {"devices.csv", "monitor_state.json", "events.csv", "app_rooms.csv",
               "battery_history.csv", "traffic.json", "source_health.json",
               "source_results.json", "nodes.json", "internet.json", "ha_presence.json",
-              "signal_history.csv", "outbox.csv"}
+              "signal_history.csv", "outbox.csv", "push_results.json"}
 _audit_lock = threading.Lock()
 
 
@@ -8192,7 +8377,8 @@ def api_help(doc=None):
 
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
              "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
-             "/api/pairs", "/api/health", "/api/people", "/api/status", "/api/sources")
+             "/api/pairs", "/api/health", "/api/people", "/api/status", "/api/sources",
+             "/api/push")
 
 
 def api_payload(path):
@@ -8212,6 +8398,8 @@ def api_payload(path):
         return api_people(master)
     if path == "/api/sources":
         return api_sources()
+    if path == "/api/push":
+        return api_push()
     if path == "/api/status":
         return api_status()
     if path == "/api/alerts":
@@ -8334,7 +8522,7 @@ def make_server(args):
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
                    "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person", "/api/pair-dismiss",
                    "/api/refresh", "/api/source-set", "/api/source-credentials",
-                   "/api/source-delete", "/api/source-copy",
+                   "/api/source-delete", "/api/source-copy", "/api/push",
                    *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
@@ -8436,7 +8624,8 @@ def make_server(args):
                     "/people": (_PEOPLE_PAGE, "people"),
                     "/status": (_STATUS_PAGE, "status"),
                     "/sources": (_SOURCES_PAGE, "sources"),
-                    "/help": (_HELP_PAGE, "help")}.get(path)
+                    "/help": (_HELP_PAGE, "help"),
+                    "/sync": (_SYNC_PAGE, "rooms")}.get(path)
             if page:
                 # inject whether this visitor may edit, so the UI shows edit controls
                 if self._may_edit():
@@ -8620,6 +8809,21 @@ def make_server(args):
                 self._source_account(path, req)
                 if self._status == 200:
                     bump()               # nodes.json says what this copy holds now
+                return
+            if path == "/api/push":
+                try:
+                    with write_lock:
+                        rid = request_push(str(req.get("app") or ""), str(req.get("mode") or ""),
+                                           req.get("apply") is True, str(req.get("device") or ""),
+                                           req.get("create_areas") is True,
+                                           can_edit(self.client_address[0], self.headers)[1] or "")
+                except ValueError as e:
+                    _send(self, 400, _json.dumps({"error": str(e)}).encode(), "application/json")
+                    return
+                self._audit_detail = f"{req.get('app')} {req.get('mode')}" + \
+                    (" apply" if req.get("apply") is True else " preview")
+                _send(self, 202, _json.dumps({"queued": True, "id": rid}).encode(), "application/json")
+                bump()                   # on its way to the copy that runs the app
                 return
             if path == "/api/source-set":
                 with write_lock:

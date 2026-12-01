@@ -54,6 +54,8 @@ FILES = {
     "sources.csv":         ("merge3", ("Source",), None, True),
     # email waiting for the copy that sends it (Email alerts' Runs on)
     "outbox.csv":          ("merge3", ("Id",), None, True),
+    # Sync to apps: previews and pushes asked of the copy that runs the app
+    "push_requests.csv":   ("merge3", ("Id",), None, True),
     "devices.csv":         ("merge3", ("MAC",), ("Device", "Notes", "Forgotten"), False),
     # only in scanner mode, from the scanner to the other copy
     "monitor_state.json":  ("push", (), None, False),
@@ -65,6 +67,7 @@ FILES = {
     "source_health.json":  ("keyed", ("last_try",), None, False),
     "source_results.json": ("keyed", ("at",), None, False),
     "nodes.json":          ("keyed", ("at",), None, False),
+    "push_results.json":   ("keyed", ("at",), None, False),
     # ... or the whole file, the copy that wrote it last
     "traffic.json":        ("newest", (), None, False),
     "internet.json":       ("newest", (), None, False),
