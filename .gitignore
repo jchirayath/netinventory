@@ -81,3 +81,4 @@ netinv-cron.log
 # Board-edited category lists (rooms.csv above holds the room list)
 types.csv
 apps.csv
+.internet_told
