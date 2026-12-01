@@ -1540,7 +1540,7 @@ def send_email(subject, body, c=None):
 # Email alerts as a source: one copy sends them all, or each its own
 # --------------------------------------------------------------------------- #
 OUTBOX = os.path.join(DATA_DIR, "outbox.csv")
-OUTBOX_FIELDS = ("Id", "Created", "Node", "Subject", "Body", "Tries", "Error")
+OUTBOX_FIELDS = ("Id", "Created", "Node", "To", "Subject", "Body", "Tries", "Error")
 OUTBOX_KEEP_H = 72                       # undelivered mail older than this is dropped
 _MAIL_QUEUED = [False]                   # this process queued mail: sync soon
 
@@ -1576,19 +1576,14 @@ def queue_mail(subject, body):
     """Leave one message in outbox.csv (synced) for the copy that sends."""
     import secrets
     rows = store.read_rows(OUTBOX, OUTBOX_FIELDS)
+    # the recipient set on the copy that wrote it: the sending copy's own
+    # settings (which website editors can change) don't redirect it
     rows.append({"Id": secrets.token_hex(8), "Created": now_stamp().replace(" ", "T"),
-                 "Node": NODE, "Subject": str(subject)[:300], "Body": str(body)[:20000],
+                 "Node": NODE, "To": (email_settings().get("to") or "")[:200],
+                 "Subject": _one_line(subject)[:300], "Body": str(body)[:20000],
                  "Tries": "0", "Error": ""})
     store.write_rows(OUTBOX, OUTBOX_FIELDS, rows[-500:])
     _MAIL_QUEUED[0] = True
-
-
-def _smtp_host_ok(s):
-    """The website and the Pi send a stored SMTP login only to a public
-    server (an account set up from the website must not aim it inward)."""
-    import connectors
-    if connectors.PUBLIC_ONLY and s.get("smtp_host"):
-        connectors._public_addresses(s["smtp_host"], int(s.get("smtp_port") or 587))
 
 
 def outbox_pass():
@@ -1612,11 +1607,6 @@ def outbox_pass():
                                           f"{node_label(NODE)}")
         return 0
     s = email_settings()
-    try:
-        _smtp_host_ok(s)
-    except ValueError as e:
-        source_ok("email", False, message=str(e))
-        return 0
     cut = (dt.datetime.now() - dt.timedelta(hours=OUTBOX_KEEP_H)).isoformat(timespec="seconds")
     gone, changed, last_err = set(), {}, ""
     for r in rows:
@@ -1626,7 +1616,7 @@ def outbox_pass():
             warn(f"email: dropped undeliverable \"{r['Subject']}\" from {r['Created']}")
             gone.add(r["Id"])
             continue
-        ok, msg = send_smtp(r["Subject"], r["Body"], s)
+        ok, msg = send_smtp(r["Subject"], r["Body"], dict(s, to=r.get("To") or s.get("to")))
         if ok:
             gone.add(r["Id"])
         else:
@@ -1642,11 +1632,44 @@ def outbox_pass():
     return sent
 
 
+EMAIL_SEEN = os.path.join(DATA_DIR, ".email_settings_seen")   # this copy's, never synced
+
+
+def email_change_pass():
+    """On the scanner: when Email alerts' settings change (Sent by, off,
+    paused), say so straight from this Mac's own login, so a change made
+    elsewhere, say to send everything through the website, or to stop,
+    can't go unnoticed. The first time it only remembers."""
+    import sources
+    row = sources.load(SOURCES_CSV).get("email") or {}
+    sig = "|".join(row.get(k, "") for k in ("Enabled", "PausedUntil", "RunsOn"))
+    try:
+        with open(EMAIL_SEEN) as f:
+            seen = f.read()
+    except OSError:
+        seen = None
+    if seen == sig:
+        return False
+    store.write_text(EMAIL_SEEN, sig)
+    if seen is None:
+        return False
+    mode, node = mail_route()
+    now_is = {"off": "turned off: no email is sent",
+              "direct": "each copy sends its own",
+              "send": "this Mac sends everyone's",
+              "queue": f"sent by {node_label(node)}" if node else "paused: held until resumed"}[mode]
+    body = (f"Email alerts were changed on the Sources page by {row.get('By') or 'someone'} "
+            f"at {(row.get('Updated') or now_stamp()).replace('T', ' ')}: {now_is}.\n\n"
+            "If you didn't expect this, change it back on the Sources page.")
+    ok, msg = send_email("netinventory: email alerts settings changed", body, c=email_settings())
+    if not ok:
+        warn(f"email settings notice: {msg}")
+    return True
+
+
 def email_check():
     """Check now for Email alerts: sign in to the SMTP server and leave,
     sending nothing."""
-    import smtplib
-    import ssl
     s = email_settings()
     if not email_ready():
         mode, node = mail_route()
@@ -1655,41 +1678,70 @@ def email_check():
             f"no SMTP login on {node_label(NODE)}"))
         return
     try:
-        _smtp_host_ok(s)
-        port = int(s["smtp_port"])
-        ctx = ssl.create_default_context()
-        server = (smtplib.SMTP_SSL(s["smtp_host"], port, context=ctx, timeout=20) if port == 465
-                  else smtplib.SMTP(s["smtp_host"], port, timeout=20))
-        with server:
-            if port != 465:
-                server.starttls(context=ctx)
+        with smtp_connect(s) as server:
             server.login(s["username"], s["password"])
         source_ok("email", True, message=f"signed in to {s['smtp_host']}; nothing sent")
     except Exception as e:  # noqa: BLE001
         source_ok("email", False, message=str(e)[:200])
 
 
-def send_smtp(subject, body, c):
+def _one_line(s):
+    return " ".join(str(s or "").split())
+
+
+def smtp_connect(c):
+    """An SMTP connection, TLS on and verified, not yet signed in. On the
+    website and the Pi (connectors.PUBLIC_ONLY) the server must resolve to
+    public addresses only, and the connection goes to the address checked
+    (a name that changes in between gets nowhere); TLS still verifies the
+    name."""
     import smtplib
+    import socket as _socket
     import ssl
+    import connectors
+    host, port = c["smtp_host"], int(c["smtp_port"])
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    addrs = connectors._public_addresses(host, port) if connectors.PUBLIC_ONLY else None
+
+    def pinned(timeout):
+        err = None
+        for fam, sa in addrs:
+            try:
+                return _socket.create_connection(sa[:2], timeout)
+            except OSError as e:
+                err = e
+        raise err or OSError(f"can't connect to {host}")
+
+    if port == 465:
+        class S(smtplib.SMTP_SSL):
+            def _get_socket(self, h, p, timeout):
+                if addrs is None:
+                    return super()._get_socket(h, p, timeout)
+                return self.context.wrap_socket(pinned(timeout), server_hostname=host)
+        return S(host, port, context=ctx, timeout=20)
+
+    class P(smtplib.SMTP):
+        def _get_socket(self, h, p, timeout):
+            return super()._get_socket(h, p, timeout) if addrs is None else pinned(timeout)
+    server = P(host, port, timeout=20)
+    server.starttls(context=ctx)
+    return server
+
+
+def send_smtp(subject, body, c):
     from email.message import EmailMessage
-    msg = EmailMessage()
-    msg["Subject"], msg["From"], msg["To"] = subject, c.get("from") or c["username"], c["to"]
-    msg.set_content(body)
     try:
-        port = int(c["smtp_port"])
-        ctx = ssl.create_default_context()
-        if port == 465:
-            server = smtplib.SMTP_SSL(c["smtp_host"], port, context=ctx, timeout=20)
-        else:
-            server = smtplib.SMTP(c["smtp_host"], port, timeout=20)
-            server.starttls(context=ctx)
-        with server:
+        msg = EmailMessage()
+        msg["Subject"] = _one_line(subject)[:300]
+        msg["From"], msg["To"] = c.get("from") or c["username"], c["to"]
+        msg.set_content(str(body))
+        with smtp_connect(c) as server:
             server.login(c["username"], c["password"])
             server.send_message(msg)
         return True, "sent"
-    except Exception as e:  # noqa: BLE001
-        return False, str(e)
+    except Exception as e:  # noqa: BLE001  (never raises: a bad message is its own failure)
+        return False, str(e)[:300]
 
 
 def email_events(master, new, changes, away=None):
@@ -3080,6 +3132,8 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
     if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0) and src_here("ha-presence"):
         ha_presence_pass()
     outbox_pass()                        # mail waiting for this copy to send
+    if not once:
+        email_change_pass()
     if not once and due("node", 600):
         write_node_info()
 
@@ -3682,7 +3736,7 @@ def set_credentials(src, values):
     missing = [f for f in names if f not in vals and f not in OPTIONAL_FIELDS
                and not credential_stored(src, f)]
     if src == "email" and NODE == "web" and vals.get("smtp_host"):
-        import connectors           # see _smtp_host_ok
+        import connectors           # a public server only: see smtp_connect
         connectors._public_addresses(vals["smtp_host"], int(vals.get("smtp_port") or 587))
     if missing:
         raise ValueError("still needed: " + ", ".join(missing))

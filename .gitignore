@@ -84,3 +84,4 @@ apps.csv
 .internet_told
 .health_told.json
 outbox.csv
+.email_settings_seen

@@ -946,6 +946,57 @@ class TestMailer(_Files):
         self.assertEqual(netinv.check_node("email"), "scanner")       # the copy asked
         self.assertEqual(sync.FILES["outbox.csv"][:2], ("merge3", ("Id",)))
 
+    def test_queued_mail_keeps_its_writers_recipient(self):
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        with mock.patch.object(netinv, "email_settings", return_value={"to": "home@example.org"}):
+            netinv.send_email("s", "b")
+        sent = []
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch.object(netinv, "email_ready", return_value=True), \
+                mock.patch.object(netinv, "email_settings", return_value={"to": "changed@example.net"}), \
+                mock.patch.object(netinv, "send_smtp",
+                                  side_effect=lambda s, b, c: sent.append(c["to"]) or (True, "sent")):
+            netinv.outbox_pass()
+        self.assertEqual(sent, ["home@example.org"])     # not the website's own setting
+
+    def test_a_message_that_breaks_the_sender_is_only_its_own_failure(self):
+        c = {"smtp_host": "m", "smtp_port": "587", "username": "u", "password": "p", "to": "t"}
+        with mock.patch.object(netinv, "smtp_connect", side_effect=RuntimeError("boom")):
+            self.assertEqual(netinv.send_smtp("a\r\nBcc: x", "b", c), (False, "boom"))
+
+    def test_the_website_connects_to_the_smtp_address_it_checked(self):
+        import socket
+        c = {"smtp_host": "mail.example.org", "smtp_port": "587"}
+        inside = [(2, 1, 6, "", ("172.30.0.3", 587))]
+        outside = [(2, 1, 6, "", ("93.184.216.34", 587))]
+        with mock.patch.object(connectors, "PUBLIC_ONLY", True):
+            with mock.patch("socket.getaddrinfo", return_value=inside), self.assertRaises(ValueError):
+                netinv.smtp_connect(c)
+            got = []
+            with mock.patch("socket.getaddrinfo", return_value=outside), \
+                    mock.patch("socket.create_connection",
+                               side_effect=lambda sa, t=None: got.append(sa) or (_ for _ in ()).throw(
+                                   OSError("stop here"))):
+                with self.assertRaises(OSError):
+                    netinv.smtp_connect(c)
+            self.assertEqual(got, [("93.184.216.34", 587)])
+        del socket
+
+    def test_the_mac_says_when_email_alerts_change(self):
+        sent = []
+        with mock.patch.object(netinv, "EMAIL_SEEN", self.p(".seen")), \
+                mock.patch.object(netinv, "email_settings", return_value={"to": "me@example.org"}), \
+                mock.patch.object(netinv, "send_email",
+                                  side_effect=lambda s, b, c=None: sent.append((s, b, c)) or (True, "")):
+            self.assertFalse(netinv.email_change_pass())          # first look: remembers
+            sources.update(netinv.SOURCES_CSV, "email", runs_on="web", who="alex@example.com")
+            self.assertTrue(netinv.email_change_pass())
+            self.assertFalse(netinv.email_change_pass())          # once
+        subj, body, c = sent[0]
+        self.assertIn("alex@example.com", body)
+        self.assertIn("the website", body)
+        self.assertEqual(c, {"to": "me@example.org"})            # straight from the Mac's login
+
     def test_the_website_sends_a_login_only_to_a_public_server(self):
         with mock.patch.object(netinv, "NODE", "web"), \
                 mock.patch("socket.getaddrinfo",
