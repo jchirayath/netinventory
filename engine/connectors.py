@@ -40,6 +40,9 @@ import urllib.request
 # two), and every redirect goes through the same.
 # --------------------------------------------------------------------------- #
 PUBLIC_ONLY = False
+# The Pi sets PUBLIC_ONLY too (its accounts can come from the website), and
+# HA_ON_LAN: Home Assistant is the one account it reads on the home network.
+HA_ON_LAN = False
 
 
 def _public_addresses(host, port):
@@ -71,9 +74,12 @@ def check_public_url(url):
     return url
 
 
-def _guard_account(c):
-    """On the website: the account's URL, if it has one, must be public."""
+def _guard_account(c, provider=""):
+    """On the website and the Pi: the account's URL, if it has one, must be
+    public (Home Assistant on the Pi excepted: it's on the home network)."""
     if PUBLIC_ONLY and isinstance(c, dict) and c.get("url"):
+        if provider == "ha" and HA_ON_LAN:
+            return
         check_public_url(c["url"])
 
 
@@ -1261,8 +1267,7 @@ def ha_call(c, commands, timeout=15):
     """Run [{"type": ..., ...}] websocket commands in order; return their
     results. Raises RuntimeError on auth failure or a failed command."""
     import asyncio
-    _guard_account(c)
-    if PUBLIC_ONLY:
+    if PUBLIC_ONLY and not HA_ON_LAN:
         raise RuntimeError("Home Assistant is read from the home network, not the website")
     try:
         import aiohttp
@@ -1598,7 +1603,7 @@ def batteries(providers=None, log=print, ble=True, report=None):
         if c is None or p not in BATTERY_READERS:
             continue
         try:
-            _guard_account(c)
+            _guard_account(c, p)
             got = BATTERY_READERS[p](c)
         except Exception as e:  # noqa: BLE001
             log(f"  ! {p} batteries: {e}")
@@ -1652,7 +1657,7 @@ def discover(providers=None, report=None):
             print(f"  ! {p}: not configured (run ./netinv.py set-cloud {p})")
             continue
         try:
-            _guard_account(c)
+            _guard_account(c, p)
             got = DISCOVERERS[p](c)
         except Exception as e:  # noqa: BLE001
             print(f"  ! {p}: {e}")
