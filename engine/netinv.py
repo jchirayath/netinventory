@@ -1581,8 +1581,9 @@ def board_last_seen(board, master):
     events = last_event_times()
     by_mac = {r["MAC"].upper(): r for r in master.values() if r.get("MAC")}
     for d in board["devices"]:
-        d["last_seen_at"] = max((last_seen_at(by_mac[m.upper()], events)
-                                 for m in d.get("macs", []) if m.upper() in by_mac), default="")
+        seen = [(last_seen_at(by_mac[m.upper()], events), m)
+                for m in d.get("macs", []) if m.upper() in by_mac]
+        d["last_seen_at"], d["last_mac"] = max(seen, default=("", ""))
     return board
 
 
@@ -1704,6 +1705,8 @@ def api_history(mac, days=30, now=None, master=None):
         "status": row.get("Status", ""), "ip": row.get("IP", ""),
         "vendor": row.get("Vendor", ""), "first_seen": row.get("FirstSeen", ""),
         "last_seen": row.get("LastSeen", ""),
+        "last_seen_at": last_seen_at({"MAC": mac, "LastSeen": row.get("LastSeen", "")},
+                                     {mac: events[-1].get("Timestamp", "")} if events else {}),
         "now": iso(now), "start": iso(start), "days": days,
         "spans": [[iso(a), iso(b)] for a, b in spans],
         "stats": {"online_pct": round(100 * online / (now - start).total_seconds(), 1),
@@ -4060,7 +4063,9 @@ def render_page(page, active, writable=False, ro_note=None):
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)
             .replace("__WRITABLE__", "true" if writable else "false")
-            .replace("__AUTHJS__", _AUTH_JS + _SEEN_JS))
+            .replace("__AUTHJS__", _AUTH_JS + _SEEN_JS)
+            .replace("__HISTCSS__", _HISTORY_CSS)
+            .replace("__HISTJS__", _HISTORY_JS))
     for hint in _RO_HINTS if ro_note is not None else ():
         html = html.replace(hint, ro_note)
     return html
@@ -4103,36 +4108,7 @@ tr.dim td{color:var(--faint)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .sig-good{color:var(--good)}.sig-fair{color:var(--fair)}.sig-weak{color:var(--weak);font-weight:600}
 tbody tr[data-mac]{cursor:pointer}
-dialog#hv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
-#hv .hd{display:flex;gap:10px;align-items:flex-start;padding:14px 16px 10px;border-bottom:1px solid var(--line);
- position:sticky;top:0;background:var(--surface);z-index:1}
-#hv .hd .t{flex:1;min-width:0}
-#hv .hd b{font-size:1.05rem}
-#hv .meta{color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
-#hv .x{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:2px 6px}
-#hv .x:hover{color:var(--text)}
-#hv .x:focus{outline:none}#hv .x:focus-visible{outline:2px solid var(--accent);border-radius:6px}
-#hv .bd{padding:12px 16px 16px}
-#hv .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:8px;margin-bottom:14px}
-#hv .tile{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
-#hv .tile .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em}
-#hv .tile .v{font-size:1.15rem;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
-#hv h3{font-size:.85rem;margin:14px 0 6px;color:var(--muted);font-weight:600}
-.tl{display:grid;grid-template-columns:max-content 1fr;gap:3px 8px;align-items:center}
-.tl .d{color:var(--muted);font-size:11px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
-.tl .r{position:relative;height:12px;border-radius:3px;background:var(--bg);
- background-image:linear-gradient(90deg,transparent calc(25% - 1px),var(--line) 25%,transparent calc(25% + 1px),
- transparent calc(50% - 1px),var(--line) 50%,transparent calc(50% + 1px),transparent calc(75% - 1px),var(--line) 75%,transparent calc(75% + 1px))}
-.tl .r i{position:absolute;top:0;bottom:0;background:var(--accent);border-radius:2px;min-width:3px}
-.tl .r i.brief{background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent-soft)}
-.tl .ax{grid-column:2;display:flex;justify-content:space-between;color:var(--faint);font-size:10px}
-.evk{display:inline-block;border-radius:8px;padding:0 7px;font-size:11.5px;font-weight:600}
-.evk.up{background:rgba(52,211,153,.15);color:var(--good)}
-.evk.down{background:rgba(100,116,139,.2);color:var(--muted)}
-.evk.new{background:rgba(45,212,191,.15);color:var(--accent)}
-.evk.other{background:rgba(251,191,36,.12);color:var(--fair)}
-#hv table td{white-space:nowrap}
-#hv .none{color:var(--muted);padding:8px 0}
+__HISTCSS__
 __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
 <div class=bar>
@@ -4257,7 +4233,7 @@ function renderBody(){
  t.querySelectorAll('.edit[data-mac]').forEach(s=>s.onclick=e=>{e.stopPropagation();rename(s.dataset.mac)});
  t.querySelectorAll('.forget[data-mac]').forEach(s=>s.onclick=e=>{e.stopPropagation();forget(s.dataset.mac)});
  t.querySelectorAll('tr[data-mac]').forEach(r=>r.onclick=()=>{
-  if(!getSelection().toString())showHistory(r.dataset.mac)});
+  if(!getSelection().toString())showDevice(r.dataset.mac)});
  t.querySelectorAll('tr.grp').forEach(r=>r.onclick=()=>{
   const id=r.dataset.cid;ST.collapsed[id]=!ST.collapsed[id];renderBody()});
  shown.textContent=rows.length}
@@ -4295,58 +4271,10 @@ hr.addEventListener('click',e=>{const th=e.target.closest('th');if(!th)return;co
 q.addEventListener('input',()=>{ST.q=q.value;renderBody()});
 gb.addEventListener('change',()=>{ST.group=gb.value;renderBody()});
 cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');cg.onclick=()=>tog('guest');rst.onclick=reset;
-// ---- one device's history: online periods over 30 days, and its events ----
-const pt=s=>s?new Date(s):null;           // 'YYYY-MM-DDTHH:MM:SS' = local time
-const DAY=864e5;
-function dur(ms){if(ms==null)return '—';const m=Math.round(ms/6e4);
- if(m<1)return '<1 min';if(m<60)return m+' min';const h=m/60;
- if(h<24)return (h<10?h.toFixed(1):Math.round(h))+' h';const d=h/24;return (d<10?d.toFixed(1):Math.round(d))+' days'}
-const hm=d=>d.toTimeString().slice(0,5);
-const dlabel=d=>d.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'});
-function evKind(e){return {back:['up','online'],online:['up','online'],join:['new','first seen'],
- leave:['down','offline'],offline:['down','offline'],update:['other','changed']}[e]||['other',e]}
-function timeline(h){
- const now=pt(h.now),spans=h.spans.map(([a,b])=>[pt(a),b?pt(b):now]);
- let rows='';const day0=new Date(now);day0.setHours(0,0,0,0);
- for(let i=0;i<h.days;i++){
-  const ds=new Date(day0.getTime()-i*DAY),de=new Date(ds.getTime()+DAY);
-  let segs='';
-  for(const [a,b] of spans){if(b<=ds||a>=de)continue;
-   const s=Math.max(a,ds),e=Math.min(b,de),len=e-s;
-   const brief=len<15*6e4?' brief':'';
-   segs+=`<i class="${brief}" style="left:${((s-ds)/DAY*100).toFixed(3)}%;width:${(len/DAY*100).toFixed(3)}%" `+
-    `title="${hm(new Date(s))}–${e>=now?'now':hm(new Date(e))} · ${dur(len)}"></i>`}
-  rows+=`<div class=d>${esc(dlabel(ds))}</div><div class=r>${segs}</div>`}
- return `<div class=tl>${rows}<div class=ax><span>0:00</span><span>6:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div></div>`}
-function eventsTable(h){
- const evs=h.events.filter(e=>e.Event!='update'||e.IP);
- if(!evs.length)return '<div class=none>No events logged for this device.</div>';
- // a leave closes the visit opened by the next-older up event
- const rows=evs.slice(0,150).map((e,i)=>{const [k,l]=evKind(e.Event);let extra='';
-  if(k=='down'){const up=evs.slice(i+1).find(x=>evKind(x.Event)[0]=='up'||x.Event=='join');
-   if(up)extra='after '+dur(pt(e.Timestamp)-pt(up.Timestamp))}
-  const t=pt(e.Timestamp);
-  return `<tr><td>${esc(t?dlabel(t)+' '+hm(t):e.Timestamp)}</td><td><span class="evk ${k}">${esc(l)}</span></td>`+
-   `<td>${esc(e.IP||'')}</td><td style=color:var(--muted)>${esc(extra)}</td></tr>`}).join('');
- return `<div class=wrap><table><thead><tr><th>When</th><th>Event</th><th>IP</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`}
-async function showHistory(mac){
- const d=D.find(x=>x.MAC==mac)||{};
- const name=esc(d.Device||d.Hostname||mac);
- const head=`<div class=hd><div class=t><b>${dot(d.Status)}${name}</b>`+
-  `<div class=meta>${esc([d.MAC,d.IP,d.Vendor,d.category].filter(Boolean).join(' · '))}</div></div>`+
-  `<button class=x id=hvx aria-label=close>&times;</button></div>`;
- hvb.innerHTML=head+'<div class=bd><div class=none>loading…</div></div>';
- if(!hv.open)hv.showModal();hvx.onclick=()=>hv.close();
- let h;try{const r=await fetch('api/history?mac='+encodeURIComponent(mac));if(!r.ok)throw r.status;h=await r.json()}
- catch(e){hvb.querySelector('.bd').innerHTML='<div class=none>History is kept on the home dashboard; it isn’t in this copy.</div>';return}
- const st=h.stats;
- const tiles=[['Online, '+h.days+' days',st.online_pct+'%'],['Visits',st.visits],
-  ['Typical visit',dur(st.median_visit_s==null?null:st.median_visit_s*1000)],
-  ['Last seen',h.status=='online'?'now':(h.last_seen||'—')],['First seen',(h.first_seen||'—').slice(0,10)]]
-  .map(([k,v])=>`<div class=tile><div class=k>${esc(k)}</div><div class=v>${esc(v)}</div></div>`).join('');
- hvb.querySelector('.bd').innerHTML=`<div class=tiles>${tiles}</div>`+
-  `<h3>Online, last ${h.days} days</h3>${timeline(h)}<h3>Events</h3>${eventsTable(h)}`}
-hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
+__HISTJS__
+function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
+ showHistory({title:d.Device||d.Hostname||mac,status:d.Status,
+  meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
  if(!ST.built){buildFilters();ST.built=true}render()}
@@ -4423,6 +4351,8 @@ h1{font-size:1.2rem;margin:.2rem 0}
 #ed .err{color:var(--weak);font-size:12px;min-height:1em;margin-top:8px}
 #ed .row{display:flex;justify-content:flex-end;gap:6px;margin-top:10px}
 #ed .pri{background:var(--head);color:var(--text);border-color:var(--head)}
+__HISTCSS__
+.dev{cursor:pointer}
 __THEME__</style>
 <h1 id=ttl>Rooms</h1><div id=sum>loading…</div>
 <div id=ro class=ro style=display:none>Read-only: start with
@@ -4441,6 +4371,7 @@ __THEME__</style>
 <div id=msg class=ro style=display:none></div>
 <div class=grid id=g></div>
 <div id=menu></div>
+<dialog id=hv><div id=hvb></div></dialog>
 <div id=ed><form id=edf autocomplete=off><h3 id=edt></h3><div id=edb></div><div class=err id=ede></div>
  <div class=row><button class=btn type=button id=edc>Cancel</button><button class="btn pri" type=submit>Save</button></div>
 </form></div>
@@ -4545,6 +4476,7 @@ function render(){
  addf.style.display=WRITABLE?'flex':'none';
  newroom.placeholder='new '+mode()+' name';add.textContent='+ '+{room:'Room',type:'Type',app:'App'}[mode()]}
 __AUTHJS__
+__HISTJS__
 async function post(path,body){
  const r=await apiPost(path,body);
  const j=await r.json().catch(()=>({}));
@@ -4672,6 +4604,20 @@ const appList=d=>`<div class=hd>App of ${esc(label(d))}${d.app&&!d.app_set?' (gu
  ['',...B.apps.map(a=>a.key)].map(k=>
  `<div data-app="${esc(k)}" class="${k==d.app?'cur':''}">${esc(appLabel(k))}</div>`).join('');
 // Click a type badge: pick the type right there.
+// Click a card (not its type badge, ↗ link or rename box) for its details and history.
+g.addEventListener('click',e=>{const el=e.target.closest('.dev');
+ if(!el||e.target.closest('.ty,a,input')||getSelection().toString())return;
+ const d=B.devices.find(x=>x.id==el.dataset.id);if(d)showCard(d)});
+function showCard(d){const lu=localUrl(d);
+ const an=Object.entries(d.apps||{}).map(([p,n])=>`${esc(p)}: ${esc(n)}`).join('<br>');
+ showHistory({title:label(d),status:d.status,
+  meta:[d.type&&d.type!='TODO'?d.type.replace('_',' '):'',d.room?'⌂ '+d.room:'no room',appLabel(d.app)],
+  facts:[['Status',esc(d.status||'unknown')+(d.status!='online'&&d.last_seen_at?' · last seen '+esc(seenAt(d.last_seen_at)):'')],
+   ['Device',d.device&&d.device!=label(d)?esc(d.device):''],['Seen on the network as',esc(d.seen_as||'')],
+   ['Vendor',esc(d.vendor||'')],['IP',esc(d.ip||'')],['Connects via',esc(d.via||'')],
+   ['In apps',an],['Its own page',lu?`<a href="${esc(lu)}" target=_blank rel=noopener>${esc(lu)}</a>`:'']],
+  macs:d.macs||[],mac:d.last_mac,
+  nomac:d.via?`It has no network address of its own; it reaches the network through ${d.via}.`:''})}
 g.addEventListener('click',e=>{const b=e.target.closest('.ty');if(!b||!WRITABLE)return;
  e.stopPropagation();const d=B.devices.find(x=>x.id==b.closest('.dev').dataset.id);if(!d)return;
  const r=b.getBoundingClientRect();showMenu(d.id,typeList(d),r.left,r.bottom+2)});
@@ -4994,6 +4940,116 @@ function seenAt(s){if(!s)return '';
  if(dd==0)return 'today'+hm;if(dd==1)return 'yesterday'+hm;
  return t.toLocaleDateString(undefined,{month:'short',day:'numeric'})+
   (t.getFullYear()!=n.getFullYear()?' '+t.getFullYear():'')+hm+(dd<60?` (${dd}d ago)`:'')}
+"""
+
+# The device dialog (details + online history), shared by the Devices and
+# Rooms pages: needs <dialog id=hv><div id=hvb></div></dialog>, esc() and seenAt().
+_HISTORY_CSS = r"""dialog#hv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
+#hv .hd{display:flex;gap:10px;align-items:flex-start;padding:14px 16px 10px;border-bottom:1px solid var(--line);
+ position:sticky;top:0;background:var(--surface);z-index:1}
+#hv .hd .t{flex:1;min-width:0}
+#hv .hd b{font-size:1.05rem}
+#hv .meta{color:var(--muted);font-size:12px;margin-top:2px;overflow-wrap:anywhere}
+#hv .x{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:2px 6px}
+#hv .x:hover{color:var(--text)}
+#hv .x:focus{outline:none}#hv .x:focus-visible{outline:2px solid var(--accent);border-radius:6px}
+#hv .bd{padding:12px 16px 16px}
+#hv .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));gap:8px;margin-bottom:14px}
+#hv .tile{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+#hv .tile .k{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+#hv .tile .v{font-size:1.15rem;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+#hv h3{font-size:.85rem;margin:14px 0 6px;color:var(--muted);font-weight:600}
+.tl{display:grid;grid-template-columns:max-content 1fr;gap:3px 8px;align-items:center}
+.tl .d{color:var(--muted);font-size:11px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.tl .r{position:relative;height:12px;border-radius:3px;background:var(--bg);
+ background-image:linear-gradient(90deg,transparent calc(25% - 1px),var(--line) 25%,transparent calc(25% + 1px),
+ transparent calc(50% - 1px),var(--line) 50%,transparent calc(50% + 1px),transparent calc(75% - 1px),var(--line) 75%,transparent calc(75% + 1px))}
+.tl .r i{position:absolute;top:0;bottom:0;background:var(--accent);border-radius:2px;min-width:3px}
+.tl .r i.brief{background:var(--accent-soft);box-shadow:0 0 0 1px var(--accent-soft)}
+.tl .ax{grid-column:2;display:flex;justify-content:space-between;color:var(--faint);font-size:10px}
+.evk{display:inline-block;border-radius:8px;padding:0 7px;font-size:11.5px;font-weight:600}
+.evk.up{background:rgba(52,211,153,.15);color:var(--good)}
+.evk.down{background:rgba(100,116,139,.2);color:var(--muted)}
+.evk.new{background:rgba(45,212,191,.15);color:var(--accent)}
+.evk.other{background:rgba(251,191,36,.12);color:var(--fair)}
+#hv table td{white-space:nowrap}
+#hv .none{color:var(--muted);padding:8px 0}
+#hv .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle}
+#hv dl.facts{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0 0 12px}
+#hv dl.facts dt{color:var(--muted)}#hv dl.facts dd{margin:0;overflow-wrap:anywhere}
+#hv .macs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px}
+#hv .mc{border:1px solid var(--line);border-radius:12px;padding:2px 9px;cursor:pointer;
+ font:11.5px ui-monospace,Menlo,monospace;color:var(--muted)}
+#hv .mc.on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+#hv .wrap{overflow-x:auto;border:1px solid var(--line);border-radius:6px}
+#hv table{border-collapse:collapse;width:100%}
+#hv th,#hv td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left}
+#hv thead th{background:var(--surface-2);color:var(--muted);font-weight:600}
+"""
+
+_HISTORY_JS = r"""// ---- one device's history: online periods over 30 days, and its events ----
+const pt=s=>s?new Date(s):null;           // 'YYYY-MM-DDTHH:MM:SS' = local time
+const DAY=864e5;
+function dur(ms){if(ms==null)return '—';const m=Math.round(ms/6e4);
+ if(m<1)return '<1 min';if(m<60)return m+' min';const h=m/60;
+ if(h<24)return (h<10?h.toFixed(1):Math.round(h))+' h';const d=h/24;return (d<10?d.toFixed(1):Math.round(d))+' days'}
+const hm=d=>d.toTimeString().slice(0,5);
+const dlabel=d=>d.toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric'});
+function evKind(e){return {back:['up','online'],online:['up','online'],join:['new','first seen'],
+ leave:['down','offline'],offline:['down','offline'],update:['other','changed']}[e]||['other',e]}
+function timeline(h){
+ const now=pt(h.now),spans=h.spans.map(([a,b])=>[pt(a),b?pt(b):now]);
+ let rows='';const day0=new Date(now);day0.setHours(0,0,0,0);
+ for(let i=0;i<h.days;i++){
+  const ds=new Date(day0.getTime()-i*DAY),de=new Date(ds.getTime()+DAY);
+  let segs='';
+  for(const [a,b] of spans){if(b<=ds||a>=de)continue;
+   const s=Math.max(a,ds),e=Math.min(b,de),len=e-s;
+   const brief=len<15*6e4?' brief':'';
+   segs+=`<i class="${brief}" style="left:${((s-ds)/DAY*100).toFixed(3)}%;width:${(len/DAY*100).toFixed(3)}%" `+
+    `title="${hm(new Date(s))}–${e>=now?'now':hm(new Date(e))} · ${dur(len)}"></i>`}
+  rows+=`<div class=d>${esc(dlabel(ds))}</div><div class=r>${segs}</div>`}
+ return `<div class=tl>${rows}<div class=ax><span>0:00</span><span>6:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div></div>`}
+function eventsTable(h){
+ const evs=h.events.filter(e=>e.Event!='update'||e.IP);
+ if(!evs.length)return '<div class=none>No events logged for this device.</div>';
+ // a leave closes the visit opened by the next-older up event
+ const rows=evs.slice(0,150).map((e,i)=>{const [k,l]=evKind(e.Event);let extra='';
+  if(k=='down'){const up=evs.slice(i+1).find(x=>evKind(x.Event)[0]=='up'||x.Event=='join');
+   if(up)extra='after '+dur(pt(e.Timestamp)-pt(up.Timestamp))}
+  const t=pt(e.Timestamp);
+  return `<tr><td>${esc(t?dlabel(t)+' '+hm(t):e.Timestamp)}</td><td><span class="evk ${k}">${esc(l)}</span></td>`+
+   `<td>${esc(e.IP||'')}</td><td style=color:var(--muted)>${esc(extra)}</td></tr>`}).join('');
+ return `<div class=wrap><table><thead><tr><th>When</th><th>Event</th><th>IP</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`}
+const hvDot=s=>`<span class=dot style="background:${s=='online'?'#34d399':(s=='defunct'?'#64748b':'#fbbf24')}"></span>`;
+// One device in the #hv dialog: its details, then the online history of one
+// of its MACs (chips switch between a wired and a Wi-Fi MAC).
+// info: {title, status, meta:[..], facts:[[label, value]..], macs:[..], mac, nomac}
+async function showHistory(info,mac){
+ const macs=info.macs||[];mac=mac||info.mac||macs[0]||'';
+ const head=`<div class=hd><div class=t><b>${hvDot(info.status)}${esc(info.title)}</b>`+
+  `<div class=meta>${esc((info.meta||[]).filter(Boolean).join(' · '))}</div></div>`+
+  `<button class=x id=hvx aria-label=close>&times;</button></div>`;
+ const facts=(info.facts||[]).filter(f=>f[1]).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
+ const pick=macs.length>1?`<div class=macs>${macs.map(m=>
+  `<span class="mc${m==mac?' on':''}" data-mac="${esc(m)}">${esc(m)}</span>`).join('')}</div>`:'';
+ hvb.innerHTML=head+`<div class=bd>${facts?`<dl class=facts>${facts}</dl>`:''}${pick}`+
+  `<div id=hvh><div class=none>${mac?'loading…':esc(info.nomac||'No network address of its own, so no online history.')}</div></div></div>`;
+ if(!hv.open)hv.showModal();hvx.onclick=()=>hv.close();
+ hvb.querySelectorAll('.macs .mc').forEach(c=>c.onclick=()=>showHistory(info,c.dataset.mac));
+ if(!mac)return;
+ const box=document.getElementById('hvh');
+ let h;try{const r=await fetch('api/history?mac='+encodeURIComponent(mac));if(!r.ok)throw r.status;h=await r.json()}
+ catch(e){box.innerHTML='<div class=none>History is kept on the home dashboard; it isn’t in this copy.</div>';return}
+ const st=h.stats;
+ const tiles=[['Online, '+h.days+' days',st.online_pct+'%'],['Visits',st.visits],
+  ['Typical visit',dur(st.median_visit_s==null?null:st.median_visit_s*1000)],
+  ['Last seen',h.status=='online'?'now':(seenAt(h.last_seen_at||h.last_seen)||'—')],
+  ['First seen',(h.first_seen||'—').slice(0,10)]]
+  .map(([k,v])=>`<div class=tile><div class=k>${esc(k)}</div><div class=v>${esc(v)}</div></div>`).join('');
+ box.innerHTML=`<div class=tiles>${tiles}</div>`+
+  `<h3>Online, last ${h.days} days</h3>${timeline(h)}<h3>Events</h3>${eventsTable(h)}`}
+hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 """
 
 _AUTH_JS = """async function apiPost(path,body){

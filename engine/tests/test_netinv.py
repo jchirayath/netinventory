@@ -438,6 +438,15 @@ class TestApi(unittest.TestCase):
             self.assertEqual(html.count("function seenAt("), 1, name)
             self.assertGreater(html.count("seenAt("), 1, name)               # and uses it
 
+    def test_both_pages_share_the_device_dialog(self):
+        for page, name in ((netinv._DASHBOARD, "devices"), (netinv._ROOMS_PAGE, "rooms")):
+            html = netinv.render_page(page, name)
+            self.assertEqual(html.count("async function showHistory("), 1, name)
+            self.assertEqual(html.count("<dialog id=hv>"), 1, name)
+            self.assertIn("#hv dl.facts", html, name)
+            self.assertNotIn("__HIST", html, name)
+        self.assertIn("showCard(d)", netinv._ROOMS_PAGE)       # a card click opens it
+
     def test_guest_flag_and_count(self):
         m = self._master()            # "b" is unnamed and seen on one day only
         d = {x["MAC"]: x for x in netinv.api_devices(m)}
