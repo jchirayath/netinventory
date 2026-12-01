@@ -402,7 +402,7 @@ class TestTrafficServer(test_battery._ServerCase):
         with open(netinv.TRAFFIC_LOCK, "w") as f:
             json.dump({"started": "now", "seconds": 120, "via": "pi@host"}, f)
         self.assertEqual(self.post("/api/traffic-run", {})[0], 409)
-        self.assertEqual(self.api()["running"]["via"], "pi@host")
+        self.assertEqual(self.api()["running"]["via"], "host")              # no ssh user for viewers
 
     def test_other_devices_cannot_run_it(self):
         self.start(via="pi@host", local=False)

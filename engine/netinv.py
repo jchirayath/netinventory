@@ -2894,6 +2894,12 @@ def node_pass(clocks, on_change=None):
             return True
         return False
     wrote = False
+    if NODE == "hub" and due("relay", 50):
+        try:
+            if relay_take():
+                wrote = True
+        except Exception as e:  # noqa: BLE001
+            warn(f"accounts from the website: {e}")
     if due("node", 600):
         write_node_info()
         wrote = True
@@ -3009,6 +3015,78 @@ def web_refuses(src):
     if not ok:
         source_ok(src, False, message=f"the website can't run it: {why}")
     return not ok
+
+
+def relay_take():
+    """The Pi: collect the accounts editors typed on the website for the
+    sources it runs (POST /api/agent/creds over the agent's HTTPS link and
+    token), store each here, and try it. The website held them in memory
+    only and forgets them once collected. Returns how many were applied."""
+    import sync
+    url = sync.check_agent_url(AGENT_URL)
+    token = agent_token()
+    if not token:
+        return 0
+    req = urllib.request.Request(url + "/api/agent/creds", data=b'{"op":"take"}', headers={
+        "Authorization": "Bearer " + token, "Content-Type": "application/json",
+        "User-Agent": "netinv-agent"})
+    with sync.agent_opener().open(req, timeout=30) as r:
+        items = (json.loads(r.read() or b"{}") or {}).get("items") or []
+    n = 0
+    for it in items:
+        src = str(it.get("source") or "")
+        if src not in source_catalog():
+            continue
+        try:
+            if it.get("op") == "delete":
+                delete_source(src)
+                log(f"{src}: account deleted (asked on the website by {it.get('by') or '?'})")
+            else:
+                saved = set_credentials(src, it.get("fields") or {})
+                log(f"{src}: stored {', '.join(saved)} from the website ({it.get('by') or '?'})")
+                if refreshable(src):
+                    refresh_source(src)
+            n += 1
+        except ValueError as e:
+            source_ok(src, False, message=f"the account typed on the website wasn't stored: {e}")
+    if n:
+        write_node_info()
+    return n
+
+
+def relay_check(src, values, have):
+    """The website's check of an account it passes on to the Pi: known
+    fields, one line each; and, since it can't compare with what the Pi
+    holds, a changed URL or account always comes with the secrets (have:
+    the fields the Pi says it stores). The Pi checks again when it stores it.
+    Returns the cleaned {field: value}. Raises ValueError."""
+    fields = credential_fields(src)
+    if not fields:
+        raise ValueError(f"{src} needs no account")
+    if not isinstance(values, dict):
+        raise ValueError("fields must be an object")
+    names = [f for f, _s, _p in fields]
+    unknown = set(values) - set(names)
+    if unknown:
+        raise ValueError("unknown field(s): " + ", ".join(sorted(map(str, unknown))))
+    vals = {}
+    for k, v in values.items():
+        v = str(v if v is not None else "").strip()
+        if v:
+            if len(v) > 4096 or any(ord(c) < 32 for c in v):
+                raise ValueError(f"{k}: one line of at most 4096 characters")
+            vals[k] = v
+    if not vals:
+        raise ValueError("nothing to store")
+    missing = [f for f in names if f not in vals and f not in have]
+    if missing:
+        raise ValueError("still needed: " + ", ".join(missing))
+    if any(not s and f in vals for f, s, _p in fields):
+        retype = [f for f, s, _p in fields if s and f not in vals]
+        if retype and set(have) & {f for f, s, _p in fields if not s}:
+            raise ValueError(f"changing an address or account needs {', '.join(retype)} "
+                             "typed again")
+    return vals
 
 
 def remote_gateway_pass(master, applied):
@@ -3264,9 +3342,27 @@ def node_info():
             setup[p] = [f for f, _s, _x in fl if credential_stored(p, f)]
         except Exception:  # noqa: BLE001  (a locked Keychain says nothing is stored)
             setup[p] = []
+    lan = _on_home_network()
     return {"label": node_label(NODE), "version": running_version() or "", "libs": libs,
-            "lan": _on_home_network(), "ble": bool(libs.get("bleak")) and _bluetooth_here(),
-            "traffic": traffic_can_run(), "setup": setup}
+            "lan": bool(lan), "ble": bool(libs.get("bleak")) and _bluetooth_here(),
+            "traffic": traffic_can_run(), "setup": setup,
+            # for the Traffic page's "where it runs": a name and home address
+            # (never an ssh user or path), and how this copy captures
+            "host": socket.gethostname().split(".")[0][:40],
+            "ip": _lan_ip() if lan else "",
+            "capture": _capture_how(), "traffic_every": TRAFFIC_EVERY if traffic_can_run() else ""}
+
+
+def _capture_how():
+    """How this copy takes a traffic sample, in words for the page."""
+    v = (TRAFFIC_VIA or "").strip()
+    if v == "sudo":
+        return "captures on this machine (sudo)"
+    if v and v not in ("local", "-"):
+        return f"starts each capture on {v.split('@')[-1]} over ssh, and analyses it here"
+    if v or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return "captures on this machine"
+    return ""
 
 
 def write_node_info():
@@ -3393,7 +3489,7 @@ def copy_credentials_to_hub(src):
     return out.strip()[-200:]
 
 
-def api_sources(local=False, editor=False):
+def api_sources(local=False, editor=False, relay=None):
     """GET /api/sources: every source, whether it's on, where it runs,
     whether each copy can run it and holds its account, and how it's
     working. Stored non-secret values (an account email, a URL) only to
@@ -3430,7 +3526,11 @@ def api_sources(local=False, editor=False):
                           "setup": ready(fields, stored) if info else "unknown",
                           "heard": (info or {}).get("at", "")})
         mine = set(me["setup"].get(src) or []) & set(names)
+        by_node = {n: sorted(set((nodes.get(n) or {}).get("setup", {}).get(src) or [])
+                             & set(names)) for n in sources.NODE_NAMES if n in nodes}
+        rl = (relay or {}).get(src)
         out.append({
+            "fields_by_node": by_node, "relay": rl,
             "source": src, "label": health.LABELS.get(src, src),
             "about": sources.ABOUT.get(src, ""), "account": bool(fields),
             "fixed": src in sources.FIXED, "runs_on": run, "runs_on_label": node_label(run),
@@ -3449,6 +3549,8 @@ def api_sources(local=False, editor=False):
             "battery": src in connectors.BATTERY_READERS or src == "ble"})
     return {"sources": out, "node": NODE, "node_label": node_label(NODE),
             "can_credential": may_set,
+            # the website passes accounts on to the Pi (relay_take)
+            "can_relay": bool(editor and NODE == "web"),
             "can_copy": bool(local and NODE == "scanner" and SYNC_TARGET and "@" in SYNC_TARGET),
             "nodes": [dict(nodes[n], node=n, label=node_label(n)) for n in sources.NODE_NAMES
                       if n in nodes],
@@ -5216,6 +5318,9 @@ def run_traffic(seconds=TRAFFIC_SECONDS, via=None, iface=None, key=None, pcap=No
     master = load_master()
     traffic.refine(stats, {m: r["IP"] for m, r in master.items()
                            if r["Status"] == "online" and is_lan_ip(r["IP"])})
+    if not pcap:                         # which copy took it, for the page
+        stats["by"] = {"node": NODE, "label": node_label(NODE),
+                       "host": socket.gethostname().split(".")[0][:40], "how": _capture_how()}
     store.write_text(TRAFFIC_JSON, json.dumps(stats, indent=1))
     return stats
 
@@ -5318,11 +5423,31 @@ def api_traffic():
             stats = json.load(f)
     except (OSError, ValueError):
         stats = None
+    import sources
     out = {"captured_at": None}
     if isinstance(stats, dict):
         out = traffic.view(stats, *_traffic_names(load_master()))
-    out.update(running=traffic_running(), can_run=traffic_can_run(),
-               every=TRAFFIC_EVERY if TRAFFIC_VIA else "")
+        out["where"] = str(out.get("where") or "").split("@")[-1]   # no ssh user
+        out["by"] = stats.get("by") or {}
+    run = check_node("traffic")
+    nodes = sources.load_nodes(NODES_JSON)
+    nodes[NODE] = dict(node_info(), node=NODE, at=now_stamp().replace(" ", "T"))
+    where = []
+    for n in sources.NODE_NAMES:
+        info = nodes.get(n)
+        ok, why = sources.can_run("traffic", dict(info, node=n) if info else None)
+        where.append({"node": n, "label": node_label(n), "can": ok, "why": why,
+                      "host": (info or {}).get("host", ""), "ip": (info or {}).get("ip", ""),
+                      "capture": (info or {}).get("capture", ""),
+                      "every": (info or {}).get("traffic_every", ""),
+                      "heard": (info or {}).get("at", "")})
+    me = next(w for w in where if w["node"] == run)
+    running = traffic_running()
+    if running:
+        running = dict(running, via=str(running.get("via") or "").split("@")[-1])
+    out.update(running=running, runs_on=run, runs_on_label=node_label(run), places=where,
+               here=NODE, state=sources.state(sources.load(SOURCES_CSV).get("traffic")),
+               can_run=me["can"], every=me["every"])
     return out
 
 
@@ -5996,9 +6121,17 @@ dialog input{width:100%;padding:6px 8px;font:13px system-ui;border:1px solid var
 dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
 #dmsg{font-size:12.5px;margin-top:8px;overflow-wrap:anywhere}#dmsg.bad{color:var(--weak)}#dmsg.good{color:var(--good)}
 code{font-size:12.5px}
+details.help{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:6px 12px;margin:0 0 12px;font-size:13px}
+details.help summary{cursor:pointer;color:var(--accent)}details.help ul{margin:6px 0;padding-left:18px;color:var(--muted)}details.help li{margin:3px 0}
 __THEME__</style>
 <h1>Sources</h1><div id=sum>loading…</div>
 <div id=hint></div>
+<details class=help><summary>How sources work</summary><ul>
+<li><b>A source</b> is somewhere netinventory learns about your devices: the network scan, the gateway, Bluetooth, or a cloud account (Tuya, Blink, Home Assistant…).</li>
+<li><b>Runs on</b> picks the copy that reads it: <b>the Mac</b> (it scans the network), <b>the Pi</b> (always on, at home) or <b>the website</b> (net.aspl.net, in the cloud). Only copies able to run a source are offered; the others say why (not on the home network, a library missing).</li>
+<li><b>Accounts</b> are kept on the copy that runs the source and never sync. On net.aspl.net an editor sets up accounts for the website directly, and for the Pi through the Pi's own connection. Accounts for the Mac are set up on the Mac's own dashboard.</li>
+<li><b>Turn off / Pause</b> stops a source for everyone; <b>Check now</b> reads it at once on the copy that runs it.</li>
+<li>What a source finds on any copy reaches all of them within minutes, so this page, Status and the phone app show the same thing wherever you look.</li></ul></details>
 <h2>Where sources run</h2><div class=nodes id=nodes></div>
 <div class=bar style="margin-top:12px"><input id=q type=search placeholder="Filter sources" aria-label="Filter sources">
 <span class=seg id=show><button class="btn on" data-show=all>All</button><button class=btn data-show=on>On</button>
@@ -6016,6 +6149,16 @@ const when=s=>s?seenAt(s):'never';
 const $=id=>document.getElementById(id);
 const PAUSE={'1h':'1 hour','1d':'1 day','1w':'1 week'};
 const SETUP={ready:'Set up',partial:'Partly set up',none:'Not set up',unknown:'Not heard from'};
+const SHORT={scanner:'the Mac',hub:'the Pi',web:'the website'};
+// The copy whose account this viewer can set for s: where it runs if they
+// can store accounts there (this machine, or the website for editors), the
+// Pi through the website's relay, else this copy (to prepare a move).
+function acctTarget(s){
+ if(S.can_credential&&s.runs_on==S.node)return S.node;
+ if(S.can_relay&&s.runs_on=='hub')return 'hub';
+ return S.can_credential?S.node:''}
+const setupOn=(s,n)=>(s.where.find(x=>x.node==n)||{}).setup||'';
+const fieldSet=(s,n,f)=>n==S.node?f.set:((s.fields_by_node||{})[n]||[]).includes(f.name);
 function stateText(s){
  if(s.state=='off')return 'Off';
  if(s.state=='paused')return 'Paused until '+s.paused_until.replace('T',' ').slice(0,16);
@@ -6051,13 +6194,16 @@ function card(s){
    a+=busy[s.source]?'<span class=wait>checking…</span>':s.pending?`<span class=wait>asked ${esc(when(s.pending))}</span>`
     :`<button class=btn data-act=check data-src="${esc(s.source)}">Check now</button>`;
   if(s.account){
-   a+=`<button class=btn data-act=edit data-src="${esc(s.source)}">${S.can_credential?(s.setup_here=='ready'?'Edit account here':'Set up here'):'How to set up'}</button>`;
+   const tg=acctTarget(s),st=tg?setupOn(s,tg):'';
+   a+=tg?`<button class=btn data-act=edit data-src="${esc(s.source)}">${st=='ready'?'Edit account':'Set up'} on ${SHORT[tg]}</button>`
+    :`<button class=btn data-act=edit data-src="${esc(s.source)}">How to set up</button>`;
    if(S.can_copy&&s.setup_here=='ready')a+=`<button class=btn data-act=copy data-src="${esc(s.source)}" title="store this account on the Pi too, over the sync's ssh link">Copy to the Pi</button>`;
-   if(S.can_credential&&s.setup_here!='none')a+=`<button class="btn del" data-act=delete data-src="${esc(s.source)}">Delete here</button>`}}
+   if(tg&&st!='none'&&st!='unknown')a+=`<button class="btn del" data-act=delete data-src="${esc(s.source)}">Delete on ${SHORT[tg]}</button>`}}
  return `<div class="card ${s.state} ${dotc}"><div class=hd><span class=dot></span><span class=lb>${esc(s.label)}</span>`+
   (s.account?`<span class="pill ${s.setup=='ready'?'':'need'}" title="on ${esc(s.runs_on_label)}">${esc(SETUP[s.setup]||'')}</span>`:'')+
   `<span class="pill ${s.state}">${esc(stateText(s))}</span></div>`+
   `<div class=ab>${esc(s.about)}</div>`+runsOn(s)+(s.state=='on'?healthLine(s):'')+
+  (s.relay?`<div class=hl>${s.relay.state=='waiting'?'Waiting for the Pi to collect the account '+(s.relay.op=='delete'?'deletion ':'')+'(sent '+esc(when(s.relay.at))+')':'The Pi collected the account '+esc(when(s.relay.at))}</div>`:'')+
   (s.note?`<div class=nt>“${esc(s.note)}”${s.by?' · '+esc(s.by):''}</div>`:'')+
   (a?`<div class=acts>${a}</div>`:'')+'</div>'}
 function nodes(){
@@ -6113,25 +6259,27 @@ async function act(src,what,val){
    if(!confirm(`Store ${s.label}'s account on the Pi too? It goes over the sync's ssh link into the Pi's owner-only credential file.`))return;
    await post('/api/source-copy',{source:src});
    alert(`Copied. The Pi shows it as set up within about 10 minutes, once its sources service reports in.`)}
-  else if(what=='delete'){
-   if(!confirm(`Delete ${s.label}'s account from ${S.node_label}? The stored credentials are removed and cannot be recovered here; other copies keep theirs.`))return;
-   await post('/api/source-delete',{source:src})}
+  else if(what=='delete'){const tg=acctTarget(s);
+   if(!confirm(`Delete ${s.label}'s account from ${SHORT[tg]}? The stored credentials are removed there and cannot be recovered; other copies keep theirs.`))return;
+   await post('/api/source-delete',{source:src,node:tg})}
  }catch(e){alert(s.label+': '+e.message)}
  await load()}
 function openDlg(s){
- cur=s;$('dt').textContent=(s.setup_here=='ready'?'Edit ':'Set up ')+s.label+' on '+S.node_label;$('dab').textContent=s.about;
+ const tg=acctTarget(s);cur=Object.assign({},s,{tgt:tg});
+ $('dt').textContent=(tg&&setupOn(s,tg)=='ready'?'Edit ':'Set up ')+s.label+(tg?' on '+SHORT[tg]:'');$('dab').textContent=s.about;
  $('dmsg').textContent='';$('dmsg').className='';
- if(!S.can_credential){
+ if(!tg){
   $('dfields').innerHTML=`<p class=ab>An account is stored on the copy that runs the source, and never syncs. ${esc(s.label)} runs on <b>${esc(s.runs_on_label)}</b>.</p><ul class=ab>`+
    `<li>The Mac: its own dashboard’s Sources page, or <code>netinv ${s.source=='gateway'?'set-router-password':'set-cloud '+esc(s.source)}</code></li>`+
-   `<li>The Pi: set it up on the Mac, then Copy to the Pi there</li><li>The website: Set up here, signed in as an editor</li></ul>`+
+   `<li>The Pi: on net.aspl.net (signed in as an editor) it's passed to the Pi; or set it up on the Mac and Copy to the Pi</li><li>The website: on net.aspl.net, signed in as an editor</li></ul>`+
    (s.fields.length?'<p class=ab>It asks for: '+s.fields.map(f=>esc(f.prompt)).join('; ')+'.</p>':'');
   $('dsave').hidden=true}
  else{
-  $('dfields').innerHTML=s.fields.map((f,i)=>`<label for=f${i}>${esc(f.prompt)}</label>`+
+  $('dfields').innerHTML=(tg!=S.node?`<p class=ab>This account is for <b>${SHORT[tg]}</b>, which runs ${esc(s.label)}. It goes to the Pi over the Pi's own secure connection to this site: the website keeps it in memory only until the Pi collects it (within about a minute), then forgets it. It is never saved here or synced.</p>`:'')+
+   s.fields.map((f,i)=>{const set=fieldSet(s,tg,f);return `<label for=f${i}>${esc(f.prompt)}</label>`+
    `<input id=f${i} name="${esc(f.name)}" type="${f.secret?'password':'text'}" autocomplete="off" spellcheck=false `+
-   `value="${f.secret?'':esc(f.value||'')}" placeholder="${f.set?(f.secret?'stored: leave blank to keep':'stored'):'required'}">`).join('')+
-   (s.fields.some(f=>f.secret&&f.set)?'<p class=ab>Changing a URL or account needs the secrets typed again.</p>':'');
+   `value="${f.secret||tg!=S.node?'':esc(f.value||'')}" placeholder="${set?'stored: leave blank to keep':'required'}">`}).join('')+
+   (s.fields.some(f=>f.secret&&fieldSet(s,tg,f))?'<p class=ab>Changing a URL or account needs the secrets typed again.</p>':'');
   $('dsave').hidden=false}
  $('dlg').showModal()}
 $('frm').addEventListener('submit',async e=>{
@@ -6139,8 +6287,9 @@ $('frm').addEventListener('submit',async e=>{
  e.preventDefault();const fields={};
  for(const i of $('dfields').querySelectorAll('input'))if(i.value.trim())fields[i.name]=i.value;
  $('dsave').disabled=true;$('dmsg').className='';$('dmsg').textContent='Saving and testing…';
- try{const j=await post('/api/source-credentials',{source:cur.source,fields});
+ try{const j=await post('/api/source-credentials',{source:cur.source,fields,node:cur.tgt});
   for(const i of $('dfields').querySelectorAll('input[type=password]'))i.value='';
+  if(j.relayed){$('dmsg').className='good';$('dmsg').textContent='Sent. The Pi collects it within about a minute and tries it; this card says when it has, and Status shows whether it works.';await load();return}
   const ok=j.state!='failing';$('dmsg').className=ok?'good':'bad';
   $('dmsg').textContent='Saved '+j.saved.join(', ')+'. '+(j.state?(ok?'It works.':'But it fails: '+(j.message||'no reason given')):'');
   await load()}
@@ -7303,11 +7452,18 @@ tbody tr:hover{background:var(--hover)}
 .ro{color:var(--muted);font-size:12px}
 #msg{margin:.4rem 0}#msg.err{color:var(--high)}#msg.ok{color:var(--good)}
 .empty{border:1px dashed var(--line);border-radius:8px;padding:14px;color:var(--muted);background:var(--surface)}
-.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(26rem,1fr));gap:0 18px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(26rem,1fr));gap:0 18px}.cols>div{min-width:0}
 code{background:var(--surface-2);border-radius:4px;padding:0 4px}
+.where{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:0 0 .7rem}
+.where .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.where b{color:var(--text)}.where .mut{color:var(--muted)}.where .why{color:var(--fair)}
+.where select{padding:3px 6px;font:13px system-ui;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:inherit;max-width:100%}
+details.help{margin-top:6px}details.help summary{cursor:pointer;color:var(--accent);font-size:12.5px}
+details.help ul{margin:6px 0;padding-left:18px;color:var(--muted);font-size:12.5px}details.help li{margin:3px 0}
 @media (max-width:600px){body{margin:.6rem}th,td{padding:4px 5px}.cols{grid-template-columns:1fr}}
 __THEME__</style>
 <h1>Traffic</h1><div id=sum>loading…</div>
+<div class=where id=where></div>
 <div class=bar>
  <button class="btn pri" id=run style=display:none>Run now</button>
  <span id=state class=ro></span>
@@ -7336,22 +7492,50 @@ let T=null,pending=0,timer=null,wasRunning=false;
 function table(head,rows){return `<div class=wrap><table><thead><tr>${head.map(h=>
  `<th${h[1]?' class=num':''}>${esc(h[0])}</th>`).join('')}</tr></thead><tbody>${rows.join('')||
  `<tr><td colspan=${head.length} class=ro>none</td></tr>`}</tbody></table></div>`}
+const SHORT={scanner:'the Mac',hub:'the Pi',web:'the website'};
+function whereBox(t){
+ const W=t.places||[],w=W.find(x=>x.node==t.runs_on)||{};
+ const machine=w.host?` (${esc(w.host)}${w.ip?' · '+esc(w.ip):''})`:'';
+ let h=`<div class=row><span>Captured by <b>${esc(SHORT[t.runs_on]||t.runs_on)}</b>${machine}</span>`;
+ if(WRITABLE)h+=`<label class=mut for=wsel>change:</label><select id=wsel aria-label="Which copy captures traffic">`+
+  W.map(x=>`<option value="${x.node}"${x.node==t.runs_on?' selected':''}${!x.can&&x.node!=t.runs_on?' disabled':''}>`+
+   esc(SHORT[x.node].replace(/^the /,''))+(x.host?' · '+esc(x.host):'')+(x.can?'':' · '+esc(x.why))+'</option>').join('')+'</select>';
+ h+='</div><div class=mut>'+[w.capture?esc(w.capture):'',w.every?'a sample every '+esc(w.every):'',
+  t.state=='off'?'<span class=why>turned off on the Sources page</span>':t.state=='paused'?'<span class=why>paused on the Sources page</span>':'',
+  !w.can&&w.why?`<span class=why>${esc(SHORT[t.runs_on])} can't capture: ${esc(w.why)}</span>`:'',
+  t.by&&t.by.label?`last sample by ${esc(t.by.label)}${t.by.host?' ('+esc(t.by.host)+')':''}`:''].filter(Boolean).join(' · ')+'</div>';
+ h+=`<details class=help><summary>What is this, and which should I pick?</summary><ul>
+<li>A <b>traffic sample</b> listens to the home network for a few minutes and looks for devices flooding it, misconfigured ones and broadcast storms. It needs a machine at home that can watch the wire.</li>
+<li><b>The Mac</b> starts each capture on the Pi over ssh and analyses it on the Mac. It only runs while the Mac is on, awake and at home.</li>
+<li><b>The Pi</b> captures and analyses by itself (with sudo), so samples keep coming when the Mac is asleep or away. Pick it unless the Mac sees traffic the Pi doesn't.</li>
+<li><b>The website</b> can't: it isn't on the home network.</li>
+<li><b>Run now</b> on a copy that doesn't capture asks the one that does; it starts within a minute or two and this page updates.</li>
+<li>The same choice is under Traffic on the Sources page, where it can also be paused.</li></ul></details>`;
+ $('where').innerHTML=h}
+document.addEventListener('change',async e=>{if(e.target.id!='wsel')return;
+ const v=e.target.value,w=(T.places||[]).find(x=>x.node==v)||{};
+ if(!confirm(`Have ${SHORT[v]} take the traffic samples from now on?`+(w.capture?` It ${w.capture}.`:'')+(w.heard?'':` (${SHORT[v]} hasn't reported yet; it starts once it runs this version.)`))){render();return}
+ try{const r=await apiPost('/api/source-set',{source:'traffic',runs_on:v});const j=await r.json().catch(()=>({}));
+  if(!r.ok)say('Not changed: '+(j.error||r.status),true);else say(`${SHORT[v]} takes the samples now.`)}
+ catch(err){say('Not changed: '+err.message,true)}
+ load()});
 function render(){
  const t=T||{};
+ whereBox(t);
  $('run').style.display=WRITABLE&&t.can_run?'':'none';
  const running=t.running||Date.now()<pending;
  $('run').disabled=!!running;
  if(running){const r=t.running||{};
   $('state').textContent=`Listening${r.via?' on '+r.via:''}${r.seconds?' for '+r.seconds+' s':''}`+
    `${r.started?' since '+String(r.started).slice(11,16):''}… the page updates when it's done.`}
- else $('state').textContent=t.every?`Refreshed every ${t.every} by watch.`:'';
+ else $('state').textContent=t.every?`A new sample every ${t.every}.`:'';
  if(wasRunning&&!running){const lr=t.last_run||{};
   if(lr.error)say('The run failed: '+lr.error,true);else say('Updated.')}
  wasRunning=!!running;
  if(!t.captured_at){$('sum').textContent='No sample yet.';
-  $('body').innerHTML=`<div class=empty>Nothing has been captured yet. ${t.can_run&&WRITABLE?'Press <b>Run now</b>, or run':'Run'}
-  <code>netinv traffic --via user@pi</code> on the scanning machine. Set <code>traffic_via</code> in
-  <code>~/.netinv/config</code> to have <code>watch</code> take a sample every hour.</div>`;return}
+  $('body').innerHTML=`<div class=empty>Nothing has been captured yet. ${t.can_run&&WRITABLE?'Press <b>Run now</b> for a first sample.':''}
+  Pick the copy that captures above (the Pi needs <code>traffic_via = sudo</code>, the Mac
+  <code>traffic_via = user@pi</code>, in its config); it then takes a sample on its own every hour or so.</div>`;return}
  const tt=t.totals||{},g=num((tt.broadcast||{}).kbps)+num((tt.multicast||{}).kbps);
  $('sum').innerHTML=`Listened ${Math.round(num(t.seconds))} s on ${esc(t.where)} at ${when(t.captured_at)}
   · ${num(t.frames).toLocaleString()} packets · broadcast + multicast ${g.toFixed(1)} kbit/s`;
@@ -7547,6 +7731,24 @@ def make_server(args):
                    *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
+    # Accounts typed here for a source the Pi runs: held in this process's
+    # memory only (never on disk, never in a file that syncs) until the Pi's
+    # sources service collects them over the agent's link (/api/agent/creds),
+    # at most RELAY_TTL seconds. relay_done: when each was collected.
+    relay, relay_done, relay_lock = {}, {}, threading.Lock()
+    RELAY_TTL = 600
+
+    def relay_view():
+        now_t = time.time()
+        with relay_lock:
+            for s in [s for s, v in relay.items() if v["exp"] < now_t]:
+                del relay[s]
+            for s in [s for s, t in relay_done.items() if now_t - t[0] > RELAY_TTL]:
+                del relay_done[s]
+            out = {s: {"state": "taken", "at": t[1]} for s, t in relay_done.items()}
+            out.update({s: {"state": "waiting", "at": v["at"], "op": v["op"]}
+                        for s, v in relay.items()})
+        return out
     import hmac
     write_lock = threading.Lock()
     hosts = None                         # HostCheck, once the port is bound (below)
@@ -7663,7 +7865,7 @@ def make_server(args):
                 return
             if path == "/api/sources":   # this Mac's own page sees stored account names
                 data = api_sources(local=_local_client(self.client_address[0], self.headers),
-                                   editor=self._may_edit())
+                                   editor=self._may_edit(), relay=relay_view())
             else:
                 data = payload(path)
             if data is None:
@@ -7743,6 +7945,10 @@ def make_server(args):
             if agent_call:
                 if self._agent_ok():
                     self._agent_sync(raw)
+                return
+            if path == "/api/agent/creds":
+                if self._agent_ok():
+                    self._agent_creds()
                 return
             if path not in WRITE_PATHS:
                 self.send_error(404)
@@ -7852,6 +8058,50 @@ def make_server(args):
                 request_refresh(src, can_edit(self.client_address[0], self.headers)[1] or "")
             _send(self, 202, _json.dumps({"queued": True}).encode(), "application/json")
 
+        def _agent_creds(self):
+            """The Pi collects the accounts typed here for it; they're
+            forgotten here as they go."""
+            now_t = time.time()
+            with relay_lock:
+                items = [{"source": s, "op": v["op"], "fields": v.get("fields") or {},
+                          "by": v["by"], "at": v["at"]}
+                         for s, v in relay.items() if v["exp"] >= now_t]
+                for it in items:
+                    relay_done[it["source"]] = (now_t, now_stamp().replace(" ", "T"))
+                relay.clear()
+            for it in items:                 # names only, never values
+                log(f"relay: the Pi collected {it['source']}'s account ({it['op']})")
+            _send(self, 200, _json.dumps({"items": items}).encode(), "application/json")
+
+        def _source_relay(self, path, src, req):
+            """An account typed here for a source the Pi runs: checked, then
+            held in memory until the Pi collects it (relay_take)."""
+            if not (NODE == "web" and self._may_edit()):
+                _send(self, 403, _json.dumps({"error": "accounts for the Pi are typed on "
+                                              "net.aspl.net, signed in as an editor, or copied "
+                                              "from the Mac's own dashboard"}).encode(),
+                      "application/json")
+                return
+            have = set(sources_mod.load_nodes(NODES_JSON).get("hub", {})
+                       .get("setup", {}).get(src) or [])
+            item = {"op": "delete" if path == "/api/source-delete" else "set",
+                    "at": now_stamp().replace(" ", "T"), "exp": time.time() + RELAY_TTL,
+                    "by": can_edit(self.client_address[0], self.headers)[1] or ""}
+            if item["op"] == "set":
+                try:
+                    item["fields"] = relay_check(src, req.get("fields") or {}, have)
+                except ValueError as e:
+                    _send(self, 400, _json.dumps({"error": str(e)[:300]}).encode(),
+                          "application/json")
+                    return
+            with relay_lock:
+                relay[src] = item
+                relay_done.pop(src, None)
+            self._audit_detail = (f"{src}: {item['op']} on the Pi, "
+                                  + ", ".join(item.get("fields") or []))   # names only
+            _send(self, 202, _json.dumps({"relayed": True, "to": node_label("hub")}).encode(),
+                  "application/json")
+
         def _source_set(self, req):
             """Turn a source on or off, pause it, or note why (sources.csv)."""
             src = str(req.get("source") or "")
@@ -7903,6 +8153,18 @@ def make_server(args):
                 _send(self, 400, b'{"error":"unknown source"}', "application/json")
                 return
             local = _local_client(self.client_address[0], self.headers)
+            target = str(req.get("node") or NODE)
+            if target not in sources_mod.NODE_NAMES:
+                _send(self, 400, b'{"error":"node: scanner, hub or web"}', "application/json")
+                return
+            if path != "/api/source-copy" and target != NODE:
+                if target == "hub":
+                    self._source_relay(path, src, req)
+                else:
+                    _send(self, 403, _json.dumps({"error": f"an account for {node_label(target)} "
+                                                  "is set up on that copy"}).encode(),
+                          "application/json")
+                return
             if path == "/api/source-copy":
                 if not (local and NODE == "scanner"):
                     _send(self, 403, b'{"error":"accounts are copied to the Pi from the Mac\'s '
