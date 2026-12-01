@@ -1892,6 +1892,19 @@ def api_people(master, days=7, now=None):
     return out
 
 
+def people_follow_rename(old, new):
+    """A device renamed everywhere keeps its owner in people.csv."""
+    import people
+    rows = people.load(PEOPLE_CSV)
+    hit = False
+    for r in rows:
+        if r["Device"] == old:
+            r["Device"], hit = new, True
+    if hit:
+        people.save(PEOPLE_CSV, rows)
+    return hit
+
+
 def people_changes(before, after):
     """[(person, 'arrived'|'left', since)] between two api_people() answers."""
     was = {p["person"]: p["home"] for p in before}
@@ -4801,7 +4814,7 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Link failed: '+(e.error||r.status));b.disabled=false;return}
     await load();loadPairs()}catch(e){alert('Link failed: '+e);b.disabled=false}}})}
 function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
- showHistory({title:d.Device||d.Hostname||mac,status:d.Status,
+ showHistory({title:d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',
   meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
@@ -4882,11 +4895,12 @@ pp.addEventListener('click',e=>{const a=e.target.closest('[data-act]');
  if(a&&a.dataset.act=='unassign'){edit({action:'unassign',device:d.device});return}
  if(a&&a.dataset.act=='presence'){edit({action:'presence',device:d.device,on:a.checked});return}
  if(e.target.closest('label'))return;
- showHistory({title:d.device,status:d.status,meta:[P[+li.dataset.i].person,d.category],macs:d.macs,
+ showHistory({title:d.device,status:d.status,device:d.device,meta:[P[+li.dataset.i].person,d.category],macs:d.macs,
   nomac:'This device has no network address recorded, so there is no history.'})});
 newp.addEventListener('submit',e=>{e.preventDefault();if(np.value.trim()&&nd.value)
  edit({action:'assign',person:np.value.trim(),device:nd.value}).then(()=>{np.value=''})});
 hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
+const onOwnerChange=()=>load();
 async function load(){[P,DEV]=await Promise.all([fetch('api/people').then(r=>r.json()),fetch('api/devices').then(r=>r.json())]);render()}
 load();setInterval(load,60000)</script>"""
 
@@ -5220,7 +5234,7 @@ g.addEventListener('click',e=>{const el=e.target.closest('.dev');
  const d=B.devices.find(x=>x.id==el.dataset.id);if(d)showCard(d)});
 function showCard(d){const lu=localUrl(d);
  const an=Object.entries(d.apps||{}).map(([p,n])=>`${esc(p)}: ${esc(n)}`).join('<br>');
- showHistory({title:label(d),status:d.status,
+ showHistory({title:label(d),status:d.status,device:d.device||'',
   meta:[d.type&&d.type!='TODO'?d.type.replace('_',' '):'',d.room?'⌂ '+d.room:'no room',appLabel(d.app)],
   facts:[['Status',esc(d.status||'unknown')+(d.status!='online'&&d.last_seen_at?' · last seen '+esc(seenAt(d.last_seen_at)):'')],
    ['Device',d.device&&d.device!=label(d)?esc(d.device):''],['Seen on the network as',esc(d.seen_as||'')],
@@ -5643,10 +5657,12 @@ async function showHistory(info,mac){
  const facts=(info.facts||[]).filter(f=>f[1]).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
  const pick=macs.length>1?`<div class=macs>${macs.map(m=>
   `<span class="mc${m==mac?' on':''}" data-mac="${esc(m)}">${esc(m)}</span>`).join('')}</div>`:'';
- hvb.innerHTML=head+`<div class=bd>${facts?`<dl class=facts>${facts}</dl>`:''}${pick}`+
+ hvb.innerHTML=head+`<div class=bd>${facts?`<dl class=facts>${facts}</dl>`:''}`+
+  (info.device?`<dl class=facts><dt>Owner</dt><dd id=hvown><span class=dim>…</span></dd></dl>`:'')+`${pick}`+
   `<div id=hvh><div class=none>${mac?'loading…':esc(info.nomac||'No network address of its own, so no online history.')}</div></div></div>`;
  if(!hv.open)hv.showModal();hvx.onclick=()=>hv.close();
  hvb.querySelectorAll('.macs .mc').forEach(c=>c.onclick=()=>showHistory(info,c.dataset.mac));
+ if(info.device)ownerPicker(info);
  if(!mac)return;
  const box=document.getElementById('hvh');
  let h;try{const r=await fetch('api/history?mac='+encodeURIComponent(mac));if(!r.ok)throw r.status;h=await r.json()}
@@ -5661,6 +5677,23 @@ async function showHistory(info,mac){
   `<h3>Online, last ${h.days} days</h3>${timeline(h)}`+
   (h.signal&&h.signal.length>1?`<h3>Wi-Fi signal, last ${h.days} days</h3>${signalChart(h)}`:'')+
   `<h3>Events</h3>${eventsTable(h)}`}
+// Who the device belongs to (People): editors pick a person, nobody, or a new one.
+async function ownerPicker(info){const box=document.getElementById('hvown');if(!box)return;
+ let P=[];try{const r=await fetch('api/people');if(r.ok)P=await r.json()}catch(e){}
+ const own=(P.find(p=>p.devices.some(d=>d.device==info.device))||{}).person||'';
+ if(!WRITABLE){box.textContent=own||'nobody';return}
+ box.innerHTML=`<select aria-label="owner of ${esc(info.device)}"><option value="">nobody</option>`+
+  P.map(p=>`<option${p.person==own?' selected':''}>${esc(p.person)}</option>`).join('')+
+  `<option value="+">New person…</option></select> <span class=dim id=hvowns></span>`;
+ const sel=box.querySelector('select'),say=t=>{const e=document.getElementById('hvowns');if(e)e.textContent=t};
+ sel.onchange=async()=>{let who=sel.value;
+  if(who=='+'){who=(prompt('Name of the new person:')||'').trim();if(!who){sel.value=own;return}}
+  const body=who?{action:'assign',person:who,device:info.device}:{action:'unassign',device:info.device};
+  if(!who&&!own)return;
+  try{const r=await apiPost('/api/person',body);
+   if(!r.ok){const e=await r.json().catch(()=>({}));say('');alert('Failed: '+(e.error||r.status));sel.value=own;return}
+   say(who?'saved: '+who:'saved');if(typeof onOwnerChange=='function')onOwnerChange();
+   ownerPicker(info)}catch(e){alert('Failed: '+e);sel.value=own}}}
 // Signal over time (gateway reads): a line, with bands for good / fair / weak.
 function signalChart(h){
  const pts=h.signal.map(([t,v])=>[pt(t),v]),t0=pt(h.start),t1=pt(h.now),W=600,H=110,pad=4;
@@ -6703,6 +6736,8 @@ def make_server(args):
             home.write_csv(HOME_CSV, home.HOME_FIELDS, rows)
             if app:
                 home.write_csv(APP_ROOMS_CSV, home.APP_ROOM_FIELDS, app)
+            if old and not new_id.startswith("name:"):
+                people_follow_rename(old, new_id)
             row = next(h for h in rows if (h["Device"] or "name:" + h["Name"]) == new_id)
             rooms = home.load_rooms(ROOMS_CSV)
             warnings = home.name_problems(row["Name"], row["Room"], home.room_words(rooms))
@@ -6766,12 +6801,17 @@ def make_server(args):
                       "application/json")
                 return
             master = load_master()
+            olds = {master[norm_mac(m)]["Device"] for m in macs if norm_mac(m) in master}
             # create=False: the UI only renames devices the scanner already knows
             if apply_name(master, macs, name, create=False) != len(macs):
                 _send(self, 404, b'{"error":"unknown MAC"}', "application/json")
                 return
             save_master(master)
             write_reports(master)
+            # a device renamed in full keeps its owner
+            for old in olds - {"", name.strip()}:
+                if name.strip() and not any(r["Device"] == old for r in master.values()):
+                    people_follow_rename(old, name.strip())
             row = master[norm_mac(macs[0])]
             _send(self, 200,
                   _json.dumps({"ok": True, "mac": row["MAC"], "name": row["Device"],
