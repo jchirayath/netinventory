@@ -65,6 +65,8 @@ MONITORS_CSV = os.path.join(DATA_DIR, "monitors.csv")    # see monitor.py
 MONITOR_STATE = os.path.join(DATA_DIR, "monitor_state.json")
 # How each data source's last read went (health.py).
 SOURCE_HEALTH = os.path.join(DATA_DIR, "source_health.json")
+# Who owns which devices, for who's home (people.py).
+PEOPLE_CSV = os.path.join(DATA_DIR, "people.csv")
 BATTERY_LOG = os.path.join(DATA_DIR, "battery_log.csv")         # see battery.py
 BATTERY_HISTORY = os.path.join(DATA_DIR, "battery_history.csv")
 DEFAULT_IMPORT = os.path.expanduser("~/Documents/DevicesMacs.csv")
@@ -104,6 +106,8 @@ STALE_DAYS = int(_cfg("stale_days", "NETINV_STALE_DAYS", "30"))
 # instead of STALE_DAYS, so visitors don't pile up as unknowns.
 GUEST_DAYS = int(_cfg("guest_days", "NETINV_GUEST_DAYS", "3"))
 GUEST_STALE_DAYS = int(_cfg("guest_stale_days", "NETINV_GUEST_STALE_DAYS", "14"))
+# Notify when someone arrives or leaves (watch --notify / --email).
+PEOPLE_NOTIFY = _cfg("people_notify", "NETINV_PEOPLE_NOTIFY", "no").lower() in ("yes", "1", "true", "on")
 # events.csv join-history retention.
 EVENTS_RETENTION_DAYS = int(_cfg("events_retention_days",
                                  "NETINV_EVENTS_RETENTION_DAYS", "365"))
@@ -1706,27 +1710,25 @@ _UP_EVENTS = ("join", "back", "online")
 _DOWN_EVENTS = ("leave", "offline")
 
 
-def api_history(mac, days=30, now=None, master=None):
-    """GET /api/history?mac=: one device's comings and goings.
-    spans: [start, end] online periods overlapping the last `days` days (end
-    None = still online); events: newest first; stats: share of the window
-    online, visits begun in it, and the median visit. Times are local ISO
-    stamps, as events.csv writes them."""
-    mac = norm_mac(mac or "")
-    if mac.count(":") != 5:
-        return None
-    now = now or dt.datetime.now().replace(microsecond=0)
-    start = now - dt.timedelta(days=days)
-    master = load_master() if master is None else master
-    row = master.get(mac) or {}
-    events = []
+def events_by_mac(macs):
+    """{MAC: its events.csv rows, oldest first} for these MACs, in one read."""
+    want = {norm_mac(m) for m in macs}
+    out = {m: [] for m in want}
     if os.path.exists(EVENTS_LOG):
         with open(EVENTS_LOG, newline="") as f:
             for r in csv.DictReader(f, delimiter=";"):
-                if norm_mac(r.get("MAC") or "") == mac:
-                    events.append(r)
-    events.sort(key=lambda r: r.get("Timestamp") or "")
+                m = norm_mac(r.get("MAC") or "")
+                if m in out:
+                    out[m].append(r)
+    for evs in out.values():
+        evs.sort(key=lambda r: r.get("Timestamp") or "")
+    return out
 
+
+def online_spans(events, status, start):
+    """A device's online periods [[start, end|None]] from `start` on, from its
+    events (oldest first); status (its current one) settles a device with
+    no events at all."""
     def when(r):
         try:
             return dt.datetime.fromisoformat(r["Timestamp"])
@@ -1742,7 +1744,7 @@ def api_history(mac, days=30, now=None, master=None):
     elif inside:
         up = inside[0][1] in _DOWN_EVENTS          # its first move tells what it was
     else:
-        up = row.get("Status") == "online"
+        up = status == "online"
     spans, opened = [], (start if up else None)
     for t, e in inside:
         if e in _UP_EVENTS and opened is None:
@@ -1752,6 +1754,70 @@ def api_history(mac, days=30, now=None, master=None):
             opened = None
     if opened is not None:
         spans.append([opened, None])
+    return spans
+
+
+def api_people(master, days=7, now=None):
+    """GET /api/people: each person, home or away and since when, their
+    devices, and their merged online periods over `days` days. A MAC whose
+    name was only carried over (unconfirmed) doesn't count."""
+    import home
+    import people
+    now = now or dt.datetime.now().replace(microsecond=0)
+    start = now - dt.timedelta(days=days)
+    rows = people.load(PEOPLE_CSV)
+    by_name = {}
+    for r in master.values():
+        if r["Device"] and CARRIED_NOTE not in (r.get("Notes") or ""):
+            by_name.setdefault(home.same_name(r["Device"]).lower(), []).append(r)
+    macs_of = {p["Device"]: by_name.get(home.same_name(p["Device"]).lower(), []) for p in rows}
+    evs = events_by_mac([m["MAC"] for p in rows if p["Presence"] == "yes" for m in macs_of[p["Device"]]])
+    events = last_event_times()
+    iso = lambda t: t.isoformat(timespec="seconds") if t else None   # noqa: E731
+    out = []
+    for person in people.persons(rows):
+        devs, spans = [], []
+        for p in (x for x in rows if x["Person"] == person):
+            ms = macs_of[p["Device"]]
+            devs.append({"device": p["Device"], "presence": p["Presence"] == "yes",
+                         "status": "online" if any(m["Status"] == "online" for m in ms)
+                         else (ms[0]["Status"] if ms else ""),
+                         "last_seen_at": max((last_seen_at(m, events) for m in ms), default=""),
+                         "macs": [m["MAC"] for m in ms],
+                         "category": categorize(ms[0]) if ms else ""})
+            if p["Presence"] == "yes":
+                for m in ms:
+                    spans += [tuple(s) for s in online_spans(evs.get(m["MAC"], []), m["Status"], start)]
+        merged = people.merge_spans(spans, now)
+        home_now, since = people.state(merged, now)
+        out.append({"person": person, "home": home_now, "since": iso(since),
+                    "tracked": any(d["presence"] for d in devs), "devices": devs,
+                    "spans": [[iso(a), iso(b)] for a, b in merged], "days": days, "now": iso(now)})
+    return out
+
+
+def people_changes(before, after):
+    """[(person, 'arrived'|'left', since)] between two api_people() answers."""
+    was = {p["person"]: p["home"] for p in before}
+    return [(p["person"], "arrived" if p["home"] else "left", p["since"])
+            for p in after if p["tracked"] and p["person"] in was and was[p["person"]] != p["home"]]
+
+
+def api_history(mac, days=30, now=None, master=None):
+    """GET /api/history?mac=: one device's comings and goings.
+    spans: [start, end] online periods overlapping the last `days` days (end
+    None = still online); events: newest first; stats: share of the window
+    online, visits begun in it, and the median visit. Times are local ISO
+    stamps, as events.csv writes them."""
+    mac = norm_mac(mac or "")
+    if mac.count(":") != 5:
+        return None
+    now = now or dt.datetime.now().replace(microsecond=0)
+    start = now - dt.timedelta(days=days)
+    master = load_master() if master is None else master
+    row = master.get(mac) or {}
+    events = events_by_mac([mac]).get(mac, [])
+    spans = online_spans(events, row.get("Status", ""), start)
 
     online = sum(((b or now) - a).total_seconds() for a, b in spans)
     visits = [((b or now) - a).total_seconds() for a, b in spans if a > start]
@@ -2352,6 +2418,7 @@ def cmd_watch(args):
         print(f"  listening for DHCP/ARP joins on {TRAFFIC_VIA}")
     n = 0
     partial_streak = 0
+    present = None                       # who was home last poll (PEOPLE_NOTIFY)
     while True:
         n += 1
         if listener:
@@ -2412,6 +2479,15 @@ def cmd_watch(args):
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
                          lan_checked=not (blind or merge.partial))
         health_alerts(do_email=args.email, do_notify=args.notify)
+        if PEOPLE_NOTIFY and not blind and not merge.partial:
+            now_present = api_people(shown(master))
+            for who, what, since in people_changes(present or [], now_present):
+                log(f"{who} {what}")
+                if args.notify:
+                    notify(f"{who} {what}", f"at {(since or '')[11:16]}")
+                if args.email:
+                    send_email(f"netinventory: {who} {what}", f"{who} {what} at {since}.")
+            present = now_present
         if traffic_every and not args.once and time.time() - last_traffic >= traffic_every:
             last_traffic = time.time()
             threading.Thread(target=traffic_refresh, daemon=True).start()
@@ -4235,7 +4311,7 @@ code{background:var(--surface-2);color:var(--accent-soft)}
 ::selection{background:rgba(45,212,191,.3)}
 """
 
-_PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"),
+_PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"), ("people", "people", "People"),
               ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"))
 
 
@@ -4535,6 +4611,88 @@ async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
  if(!ST.built){buildFilters();ST.built=true}render()}
 load();setInterval(load,15000);loadPairs();loadHealth();setInterval(loadHealth,60000)</script>"""
+
+
+# People: who's home, from their phones and watches (people.py).
+_PEOPLE_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory people</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+#sum{color:var(--muted);margin:.2rem 0 .8rem}
+.people{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,26rem),1fr));gap:12px}
+.pc{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.pc h2{font-size:1.05rem;margin:0;display:flex;align-items:center;gap:8px}
+.pc .st{font-size:13px;font-weight:600;padding:1px 9px;border-radius:10px}
+.pc .st.home{background:rgba(52,211,153,.15);color:var(--good)}
+.pc .st.away{background:rgba(100,116,139,.2);color:var(--muted)}
+.pc .since{color:var(--muted);font-size:12.5px;margin:4px 0 10px}
+.pc ul{list-style:none;padding:0;margin:0 0 10px}
+.pc li{display:flex;gap:8px;align-items:center;padding:4px 0;border-top:1px solid var(--line);cursor:pointer}
+.pc li .n{flex:1}.pc li .w{color:var(--muted);font-size:12px}
+.pc li label{font-size:11.5px;color:var(--muted);cursor:pointer;display:flex;gap:3px;align-items:center}
+.pc li .x{border:0;background:none;color:var(--faint);cursor:pointer;font-size:15px}.pc li .x:hover{color:var(--weak)}
+.pc .add{display:flex;gap:6px;margin-top:6px}.pc .add select{flex:1;min-width:0}
+.pc h3{font-size:.8rem;color:var(--muted);margin:10px 0 4px;font-weight:600}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
+.newp{display:flex;gap:6px;margin:0 0 12px;flex-wrap:wrap}
+.newp input,.newp select,.pc select{padding:4px 8px;border-radius:6px}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+.none{color:var(--muted)}
+__HISTCSS__
+__THEME__</style>
+<h1>People</h1><div id=sum>loading…</div>
+<p class=ro id=ro hidden>Read-only: start with <code>netinv serve --allow-write</code> to assign devices.</p>
+<form class=newp id=newp hidden><input id=np placeholder="person's name" maxlength=40>
+ <select id=nd></select><button class=btn type=submit>Add person</button></form>
+<div class=people id=pp></div>
+<dialog id=hv><div id=hvb></div></dialog>
+<script>
+const WRITABLE=__WRITABLE__;
+const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+__AUTHJS__
+__HISTJS__
+let P=[],DEV=[];
+const color=s=>s=='online'?'#34d399':(s=='offline'?'#fbbf24':'#64748b');
+function free(){const owned=new Set(P.flatMap(p=>p.devices.map(d=>d.device)));
+ const named=[...new Set(DEV.filter(d=>d.Device).map(d=>d.Device))].filter(n=>!owned.has(n));
+ const phone=n=>/phone|watch|pixel|galaxy|ipad/i.test(n)?0:1;
+ return named.sort((a,b)=>phone(a)-phone(b)||a.localeCompare(b))}
+function opts(){return '<option value="">pick a device…</option>'+free().map(n=>`<option>${esc(n)}</option>`).join('')}
+function card(p,i){
+ const st=!p.tracked?'<span class="st away">not tracked</span>':
+  `<span class="st ${p.home?'home':'away'}">${p.home?'Home':'Away'}</span>`;
+ const since=!p.tracked?'Mark a phone or watch "counts" to see when they come and go.':
+  p.since?(p.home?'arrived ':'left ')+seenAt(p.since):'not seen in the last '+p.days+' days';
+ const devs=p.devices.map((d,j)=>`<li data-i=${i} data-j=${j}><span class=dot style=background:${color(d.status)}></span>`+
+  `<span class=n>${esc(d.device)}</span><span class=w>${d.status=='online'?'now':esc(seenAt(d.last_seen_at))}</span>`+
+  (WRITABLE?`<label title="counts for home / away"><input type=checkbox data-act=presence ${d.presence?'checked':''}>counts</label>`+
+   `<button class=x data-act=unassign title="not theirs">×</button>`:(d.presence?'<span class=w>· counts</span>':''))+`</li>`).join('');
+ return `<div class=pc><h2>${esc(p.person)} ${st}</h2><div class=since>${esc(since)}</div><ul>${devs}</ul>`+
+  (WRITABLE?`<div class=add><select data-i=${i}>${opts()}</select><button class=btn data-act=assign data-i=${i}>Add device</button></div>`:'')+
+  (p.tracked?`<h3>At home, last ${p.days} days</h3>${timeline(p)}`:'')+`</div>`}
+function render(){
+ const tracked=P.filter(p=>p.tracked),home=tracked.filter(p=>p.home).map(p=>p.person);
+ sum.textContent=!P.length?'No people yet.'+(WRITABLE?' Add someone and the devices they carry.':'')
+  :home.length?`Home now: ${home.join(', ')}`:`Nobody tracked is home`+(tracked.length?'':' (no phone or watch counts yet)');
+ pp.innerHTML=P.map(card).join('')||'<div class=none>People appear here once their devices are assigned.</div>';
+ if(WRITABLE){newp.hidden=false;nd.innerHTML=opts()}else ro.hidden=false}
+async function edit(body){try{const r=await apiPost('/api/person',body);
+ if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));return}
+ await load()}catch(e){alert('Failed: '+e)}}
+pp.addEventListener('click',e=>{const a=e.target.closest('[data-act]');
+ if(a&&a.dataset.act=='assign'){const sel=pp.querySelector(`select[data-i="${a.dataset.i}"]`);
+  if(sel.value)edit({action:'assign',person:P[+a.dataset.i].person,device:sel.value});return}
+ const li=e.target.closest('li');if(!li)return;const d=P[+li.dataset.i].devices[+li.dataset.j];
+ if(a&&a.dataset.act=='unassign'){edit({action:'unassign',device:d.device});return}
+ if(a&&a.dataset.act=='presence'){edit({action:'presence',device:d.device,on:a.checked});return}
+ if(e.target.closest('label'))return;
+ showHistory({title:d.device,status:d.status,meta:[P[+li.dataset.i].person,d.category],macs:d.macs,
+  nomac:'This device has no network address recorded, so there is no history.'})});
+newp.addEventListener('submit',e=>{e.preventDefault();if(np.value.trim()&&nd.value)
+ edit({action:'assign',person:np.value.trim(),device:nd.value}).then(()=>{np.value=''})});
+hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
+async function load(){[P,DEV]=await Promise.all([fetch('api/people').then(r=>r.json()),fetch('api/devices').then(r=>r.json())]);render()}
+load();setInterval(load,60000)</script>"""
 
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
@@ -5703,7 +5861,7 @@ load();setInterval(load,60000)</script>"""
 
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
              "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
-             "/api/pairs", "/api/health")
+             "/api/pairs", "/api/health", "/api/people")
 
 
 def api_payload(path):
@@ -5719,6 +5877,8 @@ def api_payload(path):
     if path == "/api/health":
         import health
         return health.summary(SOURCE_HEALTH)
+    if path == "/api/people":
+        return api_people(master)
     if path == "/api/alerts":
         return evaluate_alerts(master)
     if path == "/api/events":
@@ -5758,6 +5918,7 @@ def view_only_note(who="", page_url=""):
         note += f' <a href="{_h.escape(href)}">{"Sign in again" if who else "Sign in"}</a>'
     return note
 _RO_HINTS = ("Read-only: start with\n <code>netinv serve --allow-write</code> to move devices.",
+             "Read-only: start with <code>netinv serve --allow-write</code> to assign devices.",
              "Read-only: start the server with --allow-write to log changes here, "
              "or use: netinv battery log &quot;&lt;device&gt;&quot;")
 
@@ -5772,7 +5933,8 @@ def export_site(out):
     note = f"Read-only snapshot taken {now_stamp()}; changes are made at home."
     pages = {"index.html": (_DASHBOARD, "devices"), "rooms/index.html": (_ROOMS_PAGE, "rooms"),
              "batteries/index.html": (_BATTERY_PAGE, "batteries"),
-             "traffic/index.html": (_TRAFFIC_PAGE, "traffic")}
+             "traffic/index.html": (_TRAFFIC_PAGE, "traffic"),
+             "people/index.html": (_PEOPLE_PAGE, "people")}
     files = {}
     banner = (f'<div style="background:var(--warn-bg);color:var(--fair);padding:6px 12px;'
               f'border-bottom:1px solid var(--warn-line);margin:0 -16px">{note}</div>')
@@ -5832,7 +5994,7 @@ def make_server(args):
     # on another machine, so it takes the same gates as an edit.
     WRITE_PATHS = ("/api/name", "/api/forget", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
-                   "/api/room-rename", "/api/traffic-run", "/api/carried",
+                   "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person",
                    *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
@@ -5912,7 +6074,8 @@ def make_server(args):
                 return
             page = {"/": (_DASHBOARD, "devices"), "/index.html": (_DASHBOARD, "devices"),
                     "/rooms": (_ROOMS_PAGE, "rooms"), "/batteries": (_BATTERY_PAGE, "batteries"),
-                    "/traffic": (_TRAFFIC_PAGE, "traffic")}.get(path)
+                    "/traffic": (_TRAFFIC_PAGE, "traffic"),
+                    "/people": (_PEOPLE_PAGE, "people")}.get(path)
             if page:
                 # inject whether this visitor may edit, so the UI shows edit controls
                 if self._may_edit():
@@ -6081,6 +6244,8 @@ def make_server(args):
                     self._forget(req)
                 elif path == "/api/carried":
                     self._carried(req)
+                elif path == "/api/person":
+                    self._person(req)
                 elif path == "/api/rename":
                     self._rename(req)
                 elif path in ("/api/type", "/api/app", "/api/delete"):
@@ -6393,6 +6558,35 @@ def make_server(args):
                   _json.dumps({"ok": True, "mac": row["MAC"], "name": row["Device"],
                                "macs": [master[norm_mac(m)]["MAC"] for m in macs]}).encode(),
                   "application/json")
+
+        def _person(self, req):
+            """People page edits: {"action": "assign", "person", "device"},
+            {"action": "unassign", "device"}, {"action": "presence", "device", "on"}."""
+            import people
+            rows = people.load(PEOPLE_CSV)
+            act, dev = req.get("action"), str(req.get("device", ""))
+            try:
+                if act == "assign":
+                    known = {r["Device"] for r in load_master().values() if r["Device"]}
+                    if dev not in known:
+                        raise LookupError("unknown device")
+                    people.assign(rows, req.get("person", ""), dev)
+                elif act == "unassign":
+                    if not people.unassign(rows, dev):
+                        raise LookupError("that device has no owner")
+                elif act == "presence":
+                    if not people.set_presence(rows, dev, bool(req.get("on"))):
+                        raise LookupError("that device has no owner")
+                else:
+                    raise ValueError("action must be assign, unassign or presence")
+            except ValueError as e:
+                _send(self, 400, _json.dumps({"error": str(e)}).encode(), "application/json")
+                return
+            except LookupError as e:
+                _send(self, 404, _json.dumps({"error": str(e)}).encode(), "application/json")
+                return
+            people.save(PEOPLE_CSV, rows)
+            _send(self, 200, b'{"ok":true}', "application/json")
 
         def _carried(self, req):
             """A carried name (carry_names): {"mac", "action": "confirm"} keeps
