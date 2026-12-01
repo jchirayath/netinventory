@@ -569,6 +569,27 @@ class TestRelayRules(_Files):
         with self.assertRaises(ValueError):
             netinv.relay_check("waterguru", {}, {"url", "token"})
 
+    def test_urls_from_the_website_follow_a_policy_on_the_pi(self):
+        lan = [(2, 1, 6, "", ("192.168.1.30", 8123))]
+        pub = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with mock.patch("socket.getaddrinfo", return_value=lan):
+            self.assertEqual(netinv.check_relayed_url("ha", "http://ha.lan:8123"),
+                             "http://ha.lan:8123")
+            for bad in ("http://ha.lan:22", "http://ha.lan", "ftp://ha.lan:8123"):
+                with self.assertRaises(ValueError, msg=bad):
+                    netinv.check_relayed_url("ha", bad)
+            with self.assertRaises(ValueError):                 # not public
+                netinv.check_relayed_url("waterguru", "https://ph.example")
+        with mock.patch("socket.getaddrinfo", return_value=pub):
+            with self.assertRaises(ValueError):                 # HA off the home network
+                netinv.check_relayed_url("ha", "https://ha.example:8123")
+            self.assertEqual(netinv.check_relayed_url("waterguru", "https://ph.example"),
+                             "https://ph.example")
+        # the URL already stored is always fine (an editor re-typing a token)
+        connectors.kc_set("ha", "url", "http://10.9.9.9:9000")
+        self.assertEqual(netinv.check_relayed_url("ha", "http://10.9.9.9:9000/"),
+                         "http://10.9.9.9:9000/")
+
     def test_the_pi_collects_stores_and_tries(self):
         import io
         items = {"items": [
