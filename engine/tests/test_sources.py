@@ -853,6 +853,159 @@ class TestSyncRace(unittest.TestCase):
             self.assertEqual(open(path).read(), old)
 
 
+class TestLoginTokens(unittest.TestCase):
+    def test_tokens_live_next_to_the_credentials_and_older_ones_move_there(self):
+        with tempfile.TemporaryDirectory() as home:
+            store_dir = os.path.join(home, ".netinv")
+            with mock.patch.dict(os.environ, {"HOME": home, "NETINV_CREDENTIALS":
+                                              os.path.join(store_dir, "credentials.json")}):
+                legacy = os.path.join(home, ".netinv_blink.json")
+                with open(legacy, "w") as f:
+                    f.write('{"token": "t"}')
+                p = connectors.token_path("blink")
+                self.assertEqual(p, os.path.join(store_dir, "blink-token.json"))
+                self.assertFalse(os.path.exists(legacy))            # moved
+                self.assertEqual(open(p).read(), '{"token": "t"}')
+                q = connectors.save_token("govee-app", '{"email": "a", "token": "g"}')
+                self.assertEqual(os.stat(q).st_mode & 0o777, 0o600)
+                # it travels under the old name, and lands at the new place
+                with mock.patch("sys.stdout.isatty", return_value=False), \
+                        mock.patch("connectors.kc_get", return_value=None), \
+                        mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+                    netinv.cmd_creds(mock.Mock(action="export", only=""))
+                tokens = json.loads(out.getvalue())["tokens"]
+                self.assertEqual(sorted(tokens), [".netinv_blink.json", ".netinv_govee.json"])
+
+    def test_a_read_only_home_still_reads_the_old_token(self):
+        with tempfile.TemporaryDirectory() as home:
+            with mock.patch.dict(os.environ, {"HOME": home, "NETINV_CREDENTIALS":
+                                              os.path.join(home, ".netinv", "credentials.json")}):
+                legacy = os.path.join(home, ".netinv_blink.json")
+                with open(legacy, "w") as f:
+                    f.write("{}")
+                with mock.patch("os.replace", side_effect=OSError("read-only")):
+                    self.assertEqual(connectors.token_path("blink"), legacy)
+
+
+class TestMailer(_Files):
+    """Email alerts as a source: one copy sends them all, or each its own."""
+
+    def setUp(self):
+        super().setUp()
+        for k, v in (("OUTBOX", self.p("outbox.csv")),):
+            m = mock.patch.object(netinv, k, v)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def test_routing(self):
+        self.assertEqual(netinv.mail_route(), ("direct", ""))          # no row: as before
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        self.assertEqual(netinv.mail_route(), ("queue", "web"))         # the Mac hands it over
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="scanner")
+        self.assertEqual(netinv.mail_route(), ("send", "scanner"))      # kept as said
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="")
+        self.assertEqual(netinv.mail_route(), ("direct", ""))
+        sources.update(netinv.SOURCES_CSV, "email", enabled=False)
+        self.assertEqual(netinv.mail_route(), ("off", ""))
+        self.assertFalse(netinv.send_email("s", "b")[0])
+
+    def test_queued_on_one_copy_sent_by_the_mailer_once(self):
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        ok, msg = netinv.send_email("netinventory: x", "body\nline 2")
+        self.assertEqual((ok, msg), (True, "queued for the website"))
+        self.assertTrue(netinv._MAIL_QUEUED[0])
+        self.assertEqual(netinv.outbox_pass(), 0)                      # not the mailer
+        sent = []
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch.object(netinv, "email_ready", return_value=True), \
+                mock.patch.object(netinv, "email_settings", return_value={"smtp_host": "m"}), \
+                mock.patch.object(netinv, "send_smtp",
+                                  side_effect=lambda s, b, c: sent.append((s, b)) or (True, "sent")):
+            self.assertEqual(netinv.outbox_pass(), 1)
+            self.assertEqual(netinv.outbox_pass(), 0)                  # gone: sent once
+        self.assertEqual(sent, [("netinventory: x", "body\nline 2")])
+        self.assertEqual(health.load(netinv.SOURCE_HEALTH)["email"]["state"], "ok")
+
+    def test_a_failed_send_stays_queued_with_why(self):
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        netinv.send_email("s", "b")
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch.object(netinv, "email_ready", return_value=True), \
+                mock.patch.object(netinv, "email_settings", return_value={}), \
+                mock.patch.object(netinv, "send_smtp", return_value=(False, "535 auth failed")):
+            netinv.outbox_pass()
+        rows = store.read_rows(netinv.OUTBOX, netinv.OUTBOX_FIELDS)
+        self.assertEqual((len(rows), rows[0]["Tries"], rows[0]["Error"]), (1, "1", "535 auth failed"))
+        self.assertEqual(health.load(netinv.SOURCE_HEALTH)["email"]["state"], "failing")
+
+    def test_the_page_lists_email_with_each_copy_by_default(self):
+        s = {x["source"]: x for x in netinv.api_sources(local=True)["sources"]}["email"]
+        self.assertEqual((s["runs_on"], s["runs_on_label"], s["account"]), ("", "each copy", True))
+        self.assertEqual([f["name"] for f in s["fields"]][-1], "from")
+        self.assertTrue(netinv.refreshable("email"))
+        self.assertEqual(netinv.check_node("email"), "scanner")       # the copy asked
+        self.assertEqual(sync.FILES["outbox.csv"][:2], ("merge3", ("Id",)))
+
+    def test_queued_mail_keeps_its_writers_recipient(self):
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        with mock.patch.object(netinv, "email_settings", return_value={"to": "home@example.org"}):
+            netinv.send_email("s", "b")
+        sent = []
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch.object(netinv, "email_ready", return_value=True), \
+                mock.patch.object(netinv, "email_settings", return_value={"to": "changed@example.net"}), \
+                mock.patch.object(netinv, "send_smtp",
+                                  side_effect=lambda s, b, c: sent.append(c["to"]) or (True, "sent")):
+            netinv.outbox_pass()
+        self.assertEqual(sent, ["home@example.org"])     # not the website's own setting
+
+    def test_a_message_that_breaks_the_sender_is_only_its_own_failure(self):
+        c = {"smtp_host": "m", "smtp_port": "587", "username": "u", "password": "p", "to": "t"}
+        with mock.patch.object(netinv, "smtp_connect", side_effect=RuntimeError("boom")):
+            self.assertEqual(netinv.send_smtp("a\r\nBcc: x", "b", c), (False, "boom"))
+
+    def test_the_website_connects_to_the_smtp_address_it_checked(self):
+        import socket
+        c = {"smtp_host": "mail.example.org", "smtp_port": "587"}
+        inside = [(2, 1, 6, "", ("172.30.0.3", 587))]
+        outside = [(2, 1, 6, "", ("93.184.216.34", 587))]
+        with mock.patch.object(connectors, "PUBLIC_ONLY", True):
+            with mock.patch("socket.getaddrinfo", return_value=inside), self.assertRaises(ValueError):
+                netinv.smtp_connect(c)
+            got = []
+            with mock.patch("socket.getaddrinfo", return_value=outside), \
+                    mock.patch("socket.create_connection",
+                               side_effect=lambda sa, t=None: got.append(sa) or (_ for _ in ()).throw(
+                                   OSError("stop here"))):
+                with self.assertRaises(OSError):
+                    netinv.smtp_connect(c)
+            self.assertEqual(got, [("93.184.216.34", 587)])
+        del socket
+
+    def test_the_mac_says_when_email_alerts_change(self):
+        sent = []
+        with mock.patch.object(netinv, "EMAIL_SEEN", self.p(".seen")), \
+                mock.patch.object(netinv, "email_settings", return_value={"to": "me@example.org"}), \
+                mock.patch.object(netinv, "send_email",
+                                  side_effect=lambda s, b, c=None: sent.append((s, b, c)) or (True, "")):
+            self.assertFalse(netinv.email_change_pass())          # first look: remembers
+            sources.update(netinv.SOURCES_CSV, "email", runs_on="web", who="alex@example.com")
+            self.assertTrue(netinv.email_change_pass())
+            self.assertFalse(netinv.email_change_pass())          # once
+        subj, body, c = sent[0]
+        self.assertIn("alex@example.com", body)
+        self.assertIn("the website", body)
+        self.assertEqual(c, {"to": "me@example.org"})            # straight from the Mac's login
+
+    def test_the_website_sends_a_login_only_to_a_public_server(self):
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch("socket.getaddrinfo",
+                           return_value=[(2, 1, 6, "", ("172.30.0.3", 587))]):
+            with self.assertRaises(ValueError):
+                netinv.set_credentials("email", {"smtp_host": "inside", "smtp_port": "587",
+                                                 "username": "u", "password": "p", "to": "t"})
+
+
 class TestHubPages(_Files):
     node = "hub"
 

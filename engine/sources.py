@@ -66,6 +66,8 @@ ABOUT = {
     "ha-presence": "Who is home, from the Home Assistant app's location on each phone.",
     "kasa": "TP-Link Kasa plugs found on the LAN (names and renames); no account.",
     "traffic": "A packet capture every hour or so: who talks to whom, and what looks wrong.",
+    "email": "Sends the alerts. Runs on picks one copy to send them all (the others hand "
+             "theirs over), or each copy sends its own. Its account is the SMTP login.",
     "tuya": "Smart Life / Tuya devices: names, rooms and batteries.",
     "wyze": "Wyze cameras and sensors: names.",
     "blink": "Blink cameras: names and batteries.",
@@ -194,7 +196,8 @@ def update(path, src, *, enabled=None, pause=None, note=None, runs_on=None, who=
             raise ValueError("runs_on: scanner, hub or web")
         if src in FIXED and r not in ("", "scanner"):
             raise ValueError(f"{src} is part of the network scan: it runs on the scanner")
-        row["RunsOn"] = "" if r == "scanner" else r
+        # email keeps "scanner" as said: blank there means each copy sends its own
+        row["RunsOn"] = "" if r == "scanner" and src != "email" else r
     row.update(Updated=now.isoformat(), By=str(who or "")[:80])
     if not any(row.get(k) for k in ("Enabled", "PausedUntil", "RunsOn", "Note")):
         rows.pop(src, None)

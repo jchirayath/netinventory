@@ -726,6 +726,20 @@ another node goes into `source_results.json` and its status into
 and the scanner merges the names and feeds the monitors from them exactly as
 if it had read them itself. A result older than 6 hours is ignored.
 
+### Email alerts
+
+**Email alerts** is a source too. **Sent by** picks the copy that sends every
+alert: the others write theirs to `outbox.csv` (synced) and that copy sends and
+removes them, dropping any it couldn't deliver for 72 hours. **Each copy sends
+its own** (the default) keeps every copy sending through its own SMTP login.
+Its account is the SMTP login (server, port, user, password, recipient, and an
+optional "send as" address), set up like any other source's: on the website for
+the website, through the website for the Pi. Changing the server needs the
+password again, and the website and the Pi send a login only to a public
+server. **Check now** signs in and leaves without sending. Turning it off stops
+all email. On the Mac, mail queued for another copy starts its sync within the
+minute.
+
 ### Traffic
 
 The Traffic page says which copy takes the samples, by name and home address

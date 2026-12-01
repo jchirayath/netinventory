@@ -15,6 +15,7 @@ import 'edit.dart';
 import 'history.dart';
 import 'insights.dart';
 import 'people.dart';
+import 'status.dart';
 import 'settings.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -485,6 +486,7 @@ class _HomePageState extends State<HomePage> {
                         error: _batteryError,
                         canEdit: _canEdit,
                         onChanged: _refresh),
+                    5 => StatusTab(api: _api, canEdit: _canEdit),
                     4 => PeopleTab(
                         api: _api,
                         people: _people,
@@ -676,6 +678,7 @@ class _HomePageState extends State<HomePage> {
           item(2, Icons.battery_std_rounded, 'Batteries',
               badge: lowBatteryCount((_batteries['devices'] as List?) ?? const [])),
           item(3, Icons.notifications_rounded, 'Activity', badge: attention),
+          item(5, Icons.monitor_heart_rounded, 'Status', badge: troubledCount(_health)),
         ]),
       ),
     );
@@ -887,7 +890,6 @@ class _HomePageState extends State<HomePage> {
         hideGuests: _hideGuests,
         collapsed: _collapsed);
     return Column(children: [
-      HealthBanner(health: _health),
       PairsBanner(api: _api, pairs: _pairs, canEdit: _canEdit, onChanged: _refresh),
       _controlBar(),
       const Divider(),

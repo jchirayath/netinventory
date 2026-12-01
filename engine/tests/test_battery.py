@@ -414,7 +414,7 @@ class TestCredsCopy(unittest.TestCase):
             # the old edit passcode is gone: an export no longer carries it
             self.assertIsNone(connectors.kc_get("serve", "passcode"))
             self.assertIsNone(connectors.kc_get("not-a-provider", "a"))
-            tok = os.path.join(dst, ".netinv_blink.json")
+            tok = os.path.join(dst, "blink-token.json")            # next to the credentials
             self.assertEqual(os.stat(tok).st_mode & 0o777, 0o600)
             self.assertFalse(os.path.exists(os.path.join(os.path.dirname(dst), "evil")))
             mock.patch.stopall()
