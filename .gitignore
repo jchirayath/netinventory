@@ -23,6 +23,8 @@ signal_history.csv.pruned
 internet.json
 ha_presence.json
 refresh_requests.csv
+sources.csv
+source_setup.json
 backups/
 audit.csv
 audit.csv.1

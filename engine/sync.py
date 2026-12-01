@@ -50,6 +50,8 @@ FILES = {
     "pairs_dismissed.csv": ("merge3", ("Key",), None, True),
     # Check now / Refresh all asked on any copy, run and cleared by the scanner
     "refresh_requests.csv": ("merge3", ("Source",), None, True),
+    # sources turned off or paused on the Sources page, on any copy
+    "sources.csv":         ("merge3", ("Source",), None, True),
     "devices.csv":         ("merge3", ("MAC",), ("Device", "Notes", "Forgotten"), False),
     # only in scanner mode, from the scanner to the other copy
     "monitor_state.json":  ("push", (), None, False),
@@ -60,6 +62,7 @@ FILES = {
     "signal_history.csv":  ("push", (), None, False),
     "internet.json":       ("push", (), None, False),
     "ha_presence.json":    ("push", (), None, False),
+    "source_setup.json":   ("push", (), None, False),
 }
 
 

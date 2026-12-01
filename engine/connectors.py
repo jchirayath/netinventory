@@ -1488,9 +1488,12 @@ def batteries(providers=None, log=print, ble=True, report=None):
     'ble' reading means it ran: how a 'ble' monitor tells 'not heard' from
     'not asked'. report(source, ok, count, message), if given, hears how
     each source went (health.py)."""
+    import sources
     report = report or (lambda *a: None)
     out = []
-    for p in providers or [p for p in BATTERY_READERS if creds(p) is not None]:
+    if providers is None:     # the schedule: not the ones turned off on the Sources page
+        providers = [p for p in BATTERY_READERS if sources.active(p) and creds(p) is not None]
+    for p in providers:
         c = creds(p)
         if c is None or p not in BATTERY_READERS:
             continue
@@ -1502,7 +1505,7 @@ def batteries(providers=None, log=print, ble=True, report=None):
             continue
         report(p, True, len(got), "")
         out += got
-    if ble:
+    if ble and sources.active("ble"):
         got = battery_ble()
         if got is None:
             log("  ! bluetooth: scan unavailable (pip install bleak; allow Bluetooth "
@@ -1530,9 +1533,11 @@ DISCOVERERS = {
 def discover(providers=None, report=None):
     """Run the given (or all configured) connectors; return normalized items.
     One failing connector is reported (and to report(), if given) and skipped."""
+    import sources
     report = report or (lambda *a: None)
     if providers is None:     # battery-only providers (govee-app) name nothing
-        providers = [p for p in configured_providers() if p in DISCOVERERS]
+        providers = [p for p in configured_providers()
+                     if p in DISCOVERERS and sources.active(p)]
     items = []
     for p in providers:
         c = creds(p)
