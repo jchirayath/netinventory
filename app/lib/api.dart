@@ -171,6 +171,45 @@ class Api {
   Future<WriteResult> setName(String mac, String name) =>
       _post('/api/name', {'mac': mac, 'name': name});
 
+  /// One MAC's comings and goings: {spans, stats, events, signal, ...}.
+  Future<Map<String, dynamic>> history(String mac) async =>
+      (await _get('/api/history?mac=${Uri.encodeQueryComponent(mac)}'))
+          as Map<String, dynamic>;
+
+  /// MACs that look like one device, and names carried to new private
+  /// addresses (kind 'carried') that want confirming.
+  Future<List<dynamic>> pairs() async =>
+      (await _get('/api/pairs')) as List<dynamic>;
+
+  /// Each data source: state ok / failing / idle, since when, why.
+  Future<List<dynamic>> health() async =>
+      (await _get('/api/health')) as List<dynamic>;
+
+  /// Each person: home or away, since, their devices, online periods.
+  Future<List<dynamic>> people() async =>
+      (await _get('/api/people')) as List<dynamic>;
+
+  /// Name several MACs as one device (all or nothing).
+  Future<WriteResult> linkMacs(List<String> macs, String name) =>
+      _post('/api/name', {'macs': macs, 'name': name});
+
+  /// Hide a suggested match for everyone ("Not the same"; 2-8 MACs).
+  Future<WriteResult> dismissPair(List<String> macs) =>
+      _post('/api/pair-dismiss', {'macs': macs});
+
+  /// Keep ('confirm') or clear ('undo') a name carried to a new address.
+  Future<WriteResult> settleCarried(String mac, String action) =>
+      _post('/api/carried', {'mac': mac, 'action': action});
+
+  /// People edits: assign a device to a person, unassign it, or say whether
+  /// it counts for home / away.
+  Future<WriteResult> assignDevice(String person, String device) =>
+      _post('/api/person', {'action': 'assign', 'person': person, 'device': device});
+  Future<WriteResult> unassignDevice(String device) =>
+      _post('/api/person', {'action': 'unassign', 'device': device});
+  Future<WriteResult> setPresence(String device, bool on) =>
+      _post('/api/person', {'action': 'presence', 'device': device, 'on': on});
+
   /// Log a battery change: device, event, date, battery, level, notes.
   Future<WriteResult> logBattery(Map<String, dynamic> entry) =>
       _post('/api/battery-log', entry);

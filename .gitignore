@@ -15,6 +15,11 @@ monitor_state.json
 battery_log.csv
 battery_history.csv
 traffic.json
+source_health.json
+people.csv
+pairs_dismissed.csv
+signal_history.csv
+signal_history.csv.pruned
 audit.csv
 audit.csv.1
 .sync/

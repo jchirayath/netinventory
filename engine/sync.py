@@ -46,12 +46,16 @@ FILES = {
     "rooms.csv":           ("merge3", ("Room",), None, True),
     "types.csv":           ("merge3", ("Type",), None, True),
     "apps.csv":            ("merge3", ("Key",), None, True),
+    "people.csv":          ("merge3", ("Person", "Device"), None, True),
+    "pairs_dismissed.csv": ("merge3", ("Key",), None, True),
     "devices.csv":         ("merge3", ("MAC",), ("Device", "Notes", "Forgotten"), False),
     # only in scanner mode, from the scanner to the other copy
     "monitor_state.json":  ("push", (), None, False),
     "events.csv":          ("push", (), None, False),
     "app_rooms.csv":       ("push", (), None, False),
     "traffic.json":        ("push", (), None, False),
+    "source_health.json":  ("push", (), None, False),
+    "signal_history.csv":  ("push", (), None, False),
 }
 
 

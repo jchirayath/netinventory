@@ -63,6 +63,16 @@ TYPES_CSV = os.path.join(DATA_DIR, "types.csv")  # board edits; built-in list un
 APPS_CSV = os.path.join(DATA_DIR, "apps.csv")
 MONITORS_CSV = os.path.join(DATA_DIR, "monitors.csv")    # see monitor.py
 MONITOR_STATE = os.path.join(DATA_DIR, "monitor_state.json")
+# How each data source's last read went (health.py).
+SOURCE_HEALTH = os.path.join(DATA_DIR, "source_health.json")
+# Wi-Fi signal per device over time, from the scheduled gateway reads.
+SIGNAL_HISTORY = os.path.join(DATA_DIR, "signal_history.csv")
+SIGNAL_FIELDS = ("Time", "MAC", "RSSI", "Link")
+SIGNAL_KEEP_DAYS = 30
+# Possible matches someone said are "not the same" (one row per MAC group).
+PAIRS_DISMISSED = os.path.join(DATA_DIR, "pairs_dismissed.csv")
+# Who owns which devices, for who's home (people.py).
+PEOPLE_CSV = os.path.join(DATA_DIR, "people.csv")
 BATTERY_LOG = os.path.join(DATA_DIR, "battery_log.csv")         # see battery.py
 BATTERY_HISTORY = os.path.join(DATA_DIR, "battery_history.csv")
 DEFAULT_IMPORT = os.path.expanduser("~/Documents/DevicesMacs.csv")
@@ -102,6 +112,8 @@ STALE_DAYS = int(_cfg("stale_days", "NETINV_STALE_DAYS", "30"))
 # instead of STALE_DAYS, so visitors don't pile up as unknowns.
 GUEST_DAYS = int(_cfg("guest_days", "NETINV_GUEST_DAYS", "3"))
 GUEST_STALE_DAYS = int(_cfg("guest_stale_days", "NETINV_GUEST_STALE_DAYS", "14"))
+# Notify when someone arrives or leaves (watch --notify / --email).
+PEOPLE_NOTIFY = _cfg("people_notify", "NETINV_PEOPLE_NOTIFY", "no").lower() in ("yes", "1", "true", "on")
 # events.csv join-history retention.
 EVENTS_RETENTION_DAYS = int(_cfg("events_retention_days",
                                  "NETINV_EVENTS_RETENTION_DAYS", "365"))
@@ -114,6 +126,11 @@ HEARTBEAT_URL = _cfg("heartbeat_url", "NETINV_HEARTBEAT_URL", "")
 # watch syncs with it every SYNC_EVERY.
 SYNC_TARGET = _cfg("sync_target", "NETINV_SYNC_TARGET", "")
 SYNC_EVERY = _cfg("sync_every", "NETINV_SYNC_EVERY", "15m")
+# watch reads the gateway this often for signal, names and link only (never
+# presence: its list marks clients of the pods offline); "0" turns it off.
+GATEWAY_EVERY = _cfg("gateway_every", "NETINV_GATEWAY_EVERY", "30m")
+# A device that dropped off this many times in 7 days is listed as unreliable.
+FLAKY_DROPS = int(_cfg("flaky_drops", "NETINV_FLAKY_DROPS", "10"))
 # ssh identity for the sync target (e.g. ~/.ssh/homehub_ed25519), and whether
 # this copy is the scanner whose scan data and monitor state the target shows.
 SYNC_KEY = _cfg("sync_key", "NETINV_SYNC_KEY", "")
@@ -759,7 +776,29 @@ def _router_cooldown_remaining():
     return max(0, int(left + 0.999))
 
 
+def source_ok(source, ok, count=None, message=""):
+    """Record one read of a data source in source_health.json (never raises)."""
+    import health
+    try:
+        health.record(SOURCE_HEALTH, source, ok, count=count, message=message)
+    except OSError as e:
+        warn(f"couldn't record {source} health in {SOURCE_HEALTH}: {e}")
+
+
+_ROUTER_WHY = [""]
+
+
 def router_scan(user, password):
+    """Read the gateway's device list (_router_read), and record in
+    source_health.json whether it worked and, if not, why."""
+    _ROUTER_WHY[0] = ""
+    rows = _router_read(user, password)
+    source_ok("gateway", bool(rows), count=len(rows) or None,
+              message="" if rows else (_ROUTER_WHY[0] or "no device data"))
+    return rows
+
+
+def _router_read(user, password):
     """Scrape the Xfinity/Technicolor gateway's connected-devices page.
 
     Session reuse: the authenticated cookie is cached to router_cookies.txt and
@@ -770,6 +809,7 @@ def router_scan(user, password):
     cd = _router_cooldown_remaining()
     if cd > 0:
         print(f"  ! router in lockout cooldown (~{cd} min left); skipping login")
+        _ROUTER_WHY[0] = f"login failed recently; waiting {cd} min before retrying"
         return []
 
     base = f"http://{ROUTER_HOST}"
@@ -796,6 +836,7 @@ def router_scan(user, password):
         # 2) Session missing/expired -> log in once.
         if not password:
             print("  ! router: no password available; skipping")
+            _ROUTER_WHY[0] = "no gateway password stored (netinv set-router-password)"
             return []
         try:
             opener.open(f"{base}/index.jst", timeout=10).read()
@@ -806,6 +847,7 @@ def router_scan(user, password):
                                timeout=15).read().decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             print(f"  ! router login/scrape failed: {e}")
+            _ROUTER_WHY[0] = f"couldn't reach the gateway: {e}"
             return []
         if not _router_valid(html):
             # The page can't tell us why: every gateway page carries "locked"
@@ -818,6 +860,8 @@ def router_scan(user, password):
                   f"gateway locked the account.\n    Not retrying for {ROUTER_COOLDOWN_MIN} "
                   f"min. Check the password at http://{ROUTER_HOST}, then run "
                   f"./netinv.py set-router-password (clears the wait).")
+            _ROUTER_WHY[0] = ("login refused: wrong password, or the gateway locked the "
+                              "account (check it at the gateway, then netinv set-router-password)")
             return []
         try:
             cj.save(ignore_discard=True, ignore_expires=True)
@@ -949,7 +993,27 @@ def same_vendor(a, b):
     return bool(a and b) and (a in b or b in a)
 
 
-def merge(master, sightings):
+# A poll that finds well under this share of the devices online before it
+# (and at least PARTIAL_MIN of them were) saw only part of the network: a
+# sweep skipped, the gateway listing just its own clients. It records who
+# it saw but marks nobody as gone, so histories and offline alerts aren't
+# fed made-up departures. watch accepts the drop after PARTIAL_POLLS such
+# polls in a row (a real mass departure, a power cut).
+PARTIAL_SHARE = 0.6
+PARTIAL_MIN = 10
+PARTIAL_POLLS = 3
+
+
+def is_partial(was_online, now_online):
+    """True when a poll saw too few of the devices that were online."""
+    return was_online >= PARTIAL_MIN and now_online < PARTIAL_SHARE * was_online
+
+
+def merge(master, sightings, guard=True):
+    """Fold one poll's sightings into master; returns the MACs online now.
+    guard: when the poll looks partial (is_partial), devices it didn't see
+    keep their status, and merge.partial is set for the caller to report."""
+    was_online = sum(1 for r in master.values() if r.get("Status") == "online")
     # The gateway is authoritative for online/offline when it ran: the local
     # ARP cache keeps stale entries, so a device the router lists as offline is
     # offline even if it lingers in ARP.
@@ -1003,7 +1067,7 @@ def merge(master, sightings):
         elif s["online"]:
             scan_seen.add(mac)
 
-    seen_now = set()
+    online_now = {}
     for mac, row in master.items():
         if mac in router_online:
             online = True
@@ -1017,14 +1081,21 @@ def merge(master, sightings):
             online = True           # on the wire but unknown to the gateway
         else:
             online = False
-        if online:
+        online_now[mac] = online
+    merge.partial = guard and is_partial(was_online, sum(online_now.values()))
+    seen_now = set()
+    for mac, row in master.items():
+        if online_now[mac]:
             row["Status"] = "online"
             row["LastSeen"] = dt.date.today().isoformat()   # not TODAY: a watch runs for days
             row["Forgotten"] = ""        # forgotten, but it came back: show it again
             seen_now.add(mac)
-        else:
+        elif not (merge.partial and row["Status"] == "online"):
             row["Status"] = stale_status(row["LastSeen"], is_guest(row))
     return seen_now
+
+
+merge.partial = False
 
 
 def poll_is_blind(sightings):
@@ -1469,6 +1540,9 @@ def report_new(master, before_macs, do_notify=False):
     if do_notify:
         for r in new:
             label = r["Device"] or r["Hostname"] or r["Vendor"] or r["MAC"]
+            if CARRIED_NOTE in (r.get("Notes") or ""):
+                # its name is a guess from the network name it sent: say so
+                label = f"new address claiming to be {label}"
             notify("New device on network", f"{label} ({r['IP'] or r['MAC']})")
     print(f"  logged to {EVENTS_LOG}")
     return new
@@ -1568,6 +1642,89 @@ def last_event_times():
     return _LAST_EVENT["map"]
 
 
+_DROPS = {"key": None, "map": {}, "day": None}
+
+
+def drops_7d():
+    """MAC -> how many times it dropped off (leave events) in the last 7
+    days. Cached on events.csv's size and mtime (and the date)."""
+    try:
+        st = os.stat(EVENTS_LOG)
+    except OSError:
+        return {}
+    key = (st.st_mtime_ns, st.st_size, dt.date.today())
+    if _DROPS["key"] != key:
+        since = (dt.datetime.now() - dt.timedelta(days=7)).isoformat(timespec="seconds")
+        m = {}
+        with open(EVENTS_LOG, newline="") as f:
+            for r in csv.DictReader(f, delimiter=";"):
+                if r.get("Event") in _DOWN_EVENTS and (r.get("Timestamp") or "") >= since:
+                    mac = (r.get("MAC") or "").upper()
+                    m[mac] = m.get(mac, 0) + 1
+        _DROPS.update(key=key, map=m)
+    return _DROPS["map"]
+
+
+def gateway_refresh(master, creds):
+    """A gateway read for what only it knows: each Wi-Fi client's signal,
+    link and name. Presence is left to the scan (the gateway lists pod
+    clients as offline). Appends signal_history.csv. Returns how many
+    known devices it refreshed."""
+    rows = router_scan(*creds)
+    stamp, n, hist = now_stamp(), 0, []
+    for s in rows:
+        row = master.get(s["mac"])
+        if row is None or not s["online"]:
+            continue
+        n += 1
+        if s.get("rssi") is not None:
+            row["RSSI"] = str(s["rssi"])
+            hist.append({"Time": stamp, "MAC": s["mac"], "RSSI": str(s["rssi"]), "Link": s.get("link", "")})
+        row["Link"] = better(s.get("link", ""), row["Link"])
+        if name_quality(s["hostname"]) > name_quality(row["Hostname"]):
+            row["Hostname"] = s["hostname"].strip()
+    if hist:
+        append_signal(hist)
+    return n
+
+
+def append_signal(rows, keep_days=SIGNAL_KEEP_DAYS):
+    """Add readings to signal_history.csv; once a day, drop ones older than keep_days."""
+    import store
+    new = not os.path.exists(SIGNAL_HISTORY)
+    with open(SIGNAL_HISTORY, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=SIGNAL_FIELDS, delimiter=";", lineterminator="\n")
+        if new:
+            w.writeheader()
+        w.writerows(rows)
+    marker = SIGNAL_HISTORY + ".pruned"
+    today = dt.date.today().isoformat()
+    try:
+        done = open(marker).read().strip() == today
+    except OSError:
+        done = False
+    if not done:
+        cut = (dt.datetime.now() - dt.timedelta(days=keep_days)).isoformat(timespec="seconds")
+        kept = [r for r in store.read_rows(SIGNAL_HISTORY, SIGNAL_FIELDS) if r["Time"] >= cut]
+        store.write_rows(SIGNAL_HISTORY, SIGNAL_FIELDS, kept)
+        with open(marker, "w") as f:
+            f.write(today)
+
+
+def signal_of(mac, since):
+    """[[time, rssi]] for one MAC since `since` (ISO), oldest first."""
+    import store
+    mac = norm_mac(mac)
+    out = []
+    for r in store.read_rows(SIGNAL_HISTORY, SIGNAL_FIELDS):
+        if r["MAC"] == mac and r["Time"] >= since:
+            try:
+                out.append([r["Time"], int(r["RSSI"])])
+            except ValueError:
+                pass
+    return out
+
+
 def last_seen_at(row, events):
     """When the device was last seen, to the minute where the join history
     knows it ('YYYY-MM-DDTHH:MM:SS'); else LastSeen's date."""
@@ -1591,9 +1748,11 @@ def api_devices(master):
     """Inventory as a list of JSON-ready dicts (sorted by IP)."""
     out = []
     events = last_event_times()
+    drops = drops_7d()
     for r in sorted(master.values(), key=lambda x: ip_key(x["IP"])):
         d = {k: r.get(k, "") for k in FIELDS}
         d["last_seen_at"] = last_seen_at(r, events)
+        d["drops_7d"] = drops.get(r["MAC"].upper(), 0)
         d["category"] = categorize(r)
         d["band"] = band(r["Link"])
         d["link_class"] = link_class(r["Link"])
@@ -1647,27 +1806,25 @@ _UP_EVENTS = ("join", "back", "online")
 _DOWN_EVENTS = ("leave", "offline")
 
 
-def api_history(mac, days=30, now=None, master=None):
-    """GET /api/history?mac=: one device's comings and goings.
-    spans: [start, end] online periods overlapping the last `days` days (end
-    None = still online); events: newest first; stats: share of the window
-    online, visits begun in it, and the median visit. Times are local ISO
-    stamps, as events.csv writes them."""
-    mac = norm_mac(mac or "")
-    if mac.count(":") != 5:
-        return None
-    now = now or dt.datetime.now().replace(microsecond=0)
-    start = now - dt.timedelta(days=days)
-    master = load_master() if master is None else master
-    row = master.get(mac) or {}
-    events = []
+def events_by_mac(macs):
+    """{MAC: its events.csv rows, oldest first} for these MACs, in one read."""
+    want = {norm_mac(m) for m in macs}
+    out = {m: [] for m in want}
     if os.path.exists(EVENTS_LOG):
         with open(EVENTS_LOG, newline="") as f:
             for r in csv.DictReader(f, delimiter=";"):
-                if norm_mac(r.get("MAC") or "") == mac:
-                    events.append(r)
-    events.sort(key=lambda r: r.get("Timestamp") or "")
+                m = norm_mac(r.get("MAC") or "")
+                if m in out:
+                    out[m].append(r)
+    for evs in out.values():
+        evs.sort(key=lambda r: r.get("Timestamp") or "")
+    return out
 
+
+def online_spans(events, status, start):
+    """A device's online periods [[start, end|None]] from `start` on, from its
+    events (oldest first); status (its current one) settles a device with
+    no events at all."""
     def when(r):
         try:
             return dt.datetime.fromisoformat(r["Timestamp"])
@@ -1683,7 +1840,7 @@ def api_history(mac, days=30, now=None, master=None):
     elif inside:
         up = inside[0][1] in _DOWN_EVENTS          # its first move tells what it was
     else:
-        up = row.get("Status") == "online"
+        up = status == "online"
     spans, opened = [], (start if up else None)
     for t, e in inside:
         if e in _UP_EVENTS and opened is None:
@@ -1693,6 +1850,70 @@ def api_history(mac, days=30, now=None, master=None):
             opened = None
     if opened is not None:
         spans.append([opened, None])
+    return spans
+
+
+def api_people(master, days=7, now=None):
+    """GET /api/people: each person, home or away and since when, their
+    devices, and their merged online periods over `days` days. A MAC whose
+    name was only carried over (unconfirmed) doesn't count."""
+    import home
+    import people
+    now = now or dt.datetime.now().replace(microsecond=0)
+    start = now - dt.timedelta(days=days)
+    rows = people.load(PEOPLE_CSV)
+    by_name = {}
+    for r in master.values():
+        if r["Device"] and CARRIED_NOTE not in (r.get("Notes") or ""):
+            by_name.setdefault(home.same_name(r["Device"]).lower(), []).append(r)
+    macs_of = {p["Device"]: by_name.get(home.same_name(p["Device"]).lower(), []) for p in rows}
+    evs = events_by_mac([m["MAC"] for p in rows if p["Presence"] == "yes" for m in macs_of[p["Device"]]])
+    events = last_event_times()
+    iso = lambda t: t.isoformat(timespec="seconds") if t else None   # noqa: E731
+    out = []
+    for person in people.persons(rows):
+        devs, spans = [], []
+        for p in (x for x in rows if x["Person"] == person):
+            ms = macs_of[p["Device"]]
+            devs.append({"device": p["Device"], "presence": p["Presence"] == "yes",
+                         "status": "online" if any(m["Status"] == "online" for m in ms)
+                         else (ms[0]["Status"] if ms else ""),
+                         "last_seen_at": max((last_seen_at(m, events) for m in ms), default=""),
+                         "macs": [m["MAC"] for m in ms],
+                         "category": categorize(ms[0]) if ms else ""})
+            if p["Presence"] == "yes":
+                for m in ms:
+                    spans += [tuple(s) for s in online_spans(evs.get(m["MAC"], []), m["Status"], start)]
+        merged = people.merge_spans(spans, now)
+        home_now, since = people.state(merged, now)
+        out.append({"person": person, "home": home_now, "since": iso(since),
+                    "tracked": any(d["presence"] for d in devs), "devices": devs,
+                    "spans": [[iso(a), iso(b)] for a, b in merged], "days": days, "now": iso(now)})
+    return out
+
+
+def people_changes(before, after):
+    """[(person, 'arrived'|'left', since)] between two api_people() answers."""
+    was = {p["person"]: p["home"] for p in before}
+    return [(p["person"], "arrived" if p["home"] else "left", p["since"])
+            for p in after if p["tracked"] and p["person"] in was and was[p["person"]] != p["home"]]
+
+
+def api_history(mac, days=30, now=None, master=None):
+    """GET /api/history?mac=: one device's comings and goings.
+    spans: [start, end] online periods overlapping the last `days` days (end
+    None = still online); events: newest first; stats: share of the window
+    online, visits begun in it, and the median visit. Times are local ISO
+    stamps, as events.csv writes them."""
+    mac = norm_mac(mac or "")
+    if mac.count(":") != 5:
+        return None
+    now = now or dt.datetime.now().replace(microsecond=0)
+    start = now - dt.timedelta(days=days)
+    master = load_master() if master is None else master
+    row = master.get(mac) or {}
+    events = events_by_mac([mac]).get(mac, [])
+    spans = online_spans(events, row.get("Status", ""), start)
 
     online = sum(((b or now) - a).total_seconds() for a, b in spans)
     visits = [((b or now) - a).total_seconds() for a, b in spans if a > start]
@@ -1705,6 +1926,7 @@ def api_history(mac, days=30, now=None, master=None):
         "status": row.get("Status", ""), "ip": row.get("IP", ""),
         "vendor": row.get("Vendor", ""), "first_seen": row.get("FirstSeen", ""),
         "last_seen": row.get("LastSeen", ""),
+        "signal": signal_of(mac, start.isoformat(timespec="seconds")),
         "last_seen_at": last_seen_at({"MAC": mac, "LastSeen": row.get("LastSeen", "")},
                                      {mac: events[-1].get("Timestamp", "")} if events else {}),
         "now": iso(now), "start": iso(start), "days": days,
@@ -2150,6 +2372,48 @@ def get_router_creds():
     return user, pw
 
 
+CARRIED_NOTE = "name carried from"
+
+
+def carry_names(master):
+    """A phone that joins on a new private Wi-Fi address keeps its name: an
+    unnamed private (randomized) MAC whose distinctive network name belongs
+    to exactly one named device, all of whose MACs with that name are private
+    too, takes that device's name. (Real-MAC look-alikes, such as an Apple TV
+    and a plug both called 'Living Room', are left to the Devices page.)
+    A network name is whatever a device chooses to send, so this is only a
+    guess: it happens only while every old address is offline (a phone has
+    one address at a time), the row's Notes say the name was carried and
+    needs confirming, and the new-device alert says it's a new address
+    claiming that name. Returns [(mac, name)]; run before auto_name, which
+    would otherwise name it after its network name."""
+    owners = {}
+    for r in master.values():
+        h = r["Hostname"].strip()
+        if not h or name_quality(h) < 2 or _GENERIC_HOST.match(h):
+            continue
+        owners.setdefault(h.lower(), []).append(r)
+    moved = []
+    for r in master.values():
+        if r["Device"] or not is_local_admin_mac(r["MAC"]):
+            continue
+        rows = [o for o in owners.get(r["Hostname"].strip().lower(), []) if o is not r]
+        names = {o["Device"] for o in rows}
+        if len(names) != 1 or "" in names:
+            continue
+        if not all(is_local_admin_mac(o["MAC"]) for o in rows):
+            continue
+        if any(o["Status"] == "online" for o in rows):
+            continue        # the old address is still here: two devices, not one
+        r["Device"] = rows[0]["Device"]
+        r["Notes"] = (f"{CARRIED_NOTE} {rows[0]['MAC']} (same network name); confirm "
+                      + (r["Notes"] or "")).strip()
+        moved.append((r["MAC"], r["Device"]))
+        log(f"named new private address {r['MAC']} '{r['Device']}' (same network "
+            f"name '{r['Hostname']}' as its old address)")
+    return moved
+
+
 def auto_name(master):
     """Fill blank Device names from a high-quality discovered Hostname. Never
     overwrites a name you've set. Returns the number of devices auto-named.
@@ -2192,12 +2456,16 @@ def cmd_update(args):
 
     before_status = {m: r["Status"] for m, r in master.items()}
     seen = merge(master, sightings)
+    if merge.partial:
+        print(f"  ! this scan saw only {len(seen)} of the devices online before it: "
+              "marking nobody as gone (run with a full sweep to check them)")
     filled = enrich_vendors(master)
     if filled:
         print(f"  filled {filled} vendor(s) via OUI lookup")
     if args.cloud:
         import connectors
-        cloud_merge(master, connectors.discover())
+        cloud_merge(master, connectors.discover(report=source_ok))
+    carry_names(master)
     if args.auto_name:
         named = auto_name(master)
         print(f"  auto-named {named} device(s) from discovery")
@@ -2235,7 +2503,10 @@ def cmd_watch(args):
     print(f"  watching {SUBNET} every {args.interval}s "
           f"(router={'on' if use_router else 'off'}, notify={'on' if args.notify else 'off'})"
           f" — Ctrl-C to stop")
-    creds = get_router_creds() if use_router else (None, None)
+    import monitor
+    gateway_every = 0 if use_router else (monitor.parse_duration(GATEWAY_EVERY) or 0)
+    creds = get_router_creds() if (use_router or gateway_every) else (None, None)
+    last_gateway = 0.0
     import monitor
     sync_every = monitor.parse_duration(SYNC_EVERY) or 900
     last_sync = 0.0
@@ -2246,12 +2517,17 @@ def cmd_watch(args):
         listener = JoinListener(TRAFFIC_VIA, SYNC_KEY)
         print(f"  listening for DHCP/ARP joins on {TRAFFIC_VIA}")
     n = 0
+    partial_streak = 0
+    present = None                       # who was home last poll (PEOPLE_NOTIFY)
     while True:
         n += 1
         if listener:
             listener.ensure()
         master = load_master()
         base = user_snapshot(master)
+        if gateway_every and creds[1] and time.time() - last_gateway >= gateway_every:
+            last_gateway = time.time()
+            log(f"gateway: refreshed signal for {gateway_refresh(master, creds)} device(s)")
         before = set(master)
         before_status = {m: r["Status"] for m, r in master.items()}
         before_detail = detail_snapshot(master)
@@ -2273,11 +2549,25 @@ def cmd_watch(args):
         # every status as it is instead of marking the house offline, logging
         # a 'leave' per device and alerting on each monitor half an hour on.
         blind = poll_is_blind(sightings)
+        source_ok("scan", not blind, count=len({s["mac"] for s in sightings}) or None,
+                  message=f"the scan heard nothing on {SUBNET}" if blind else "")
         if blind:
             warn(f"poll #{n}: the scan heard nothing on {SUBNET}; presence left unchanged")
             seen = set()
         else:
-            seen = merge(master, sightings)
+            # A drop that lasts PARTIAL_POLLS polls is real: accept it.
+            seen = merge(master, sightings, guard=partial_streak + 1 < PARTIAL_POLLS)
+            partial = merge.partial
+            if partial:
+                partial_streak += 1
+                warn(f"poll #{n}: saw only {len(seen)} devices, far fewer than were online; "
+                     f"marking nobody as gone ({partial_streak}/{PARTIAL_POLLS})")
+            elif is_partial(sum(1 for v in before_status.values() if v == "online"), len(seen)):
+                warn(f"poll #{n}: still few devices after {PARTIAL_POLLS} polls; accepting it")
+                partial_streak = 0
+            else:
+                partial_streak = 0
+            carry_names(master)
             auto_name(master)
             save_master(master, base)
             write_reports(master)
@@ -2290,7 +2580,22 @@ def cmd_watch(args):
                 email_events(master, new, changes, long_absent(back, before_seen))
         if not args.no_monitor:
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
-                         lan_checked=not blind)
+                         lan_checked=not (blind or merge.partial))
+        health_alerts(do_email=args.email, do_notify=args.notify)
+        if n % 30 == 1:                      # about hourly: forecasts move slowly
+            try:
+                forecast_alerts(do_email=args.email, do_notify=args.notify)
+            except (OSError, ValueError) as e:
+                warn(f"battery forecast: {e}")
+        if PEOPLE_NOTIFY and not blind and not merge.partial:
+            now_present = api_people(shown(master))
+            for who, what, since in people_changes(present or [], now_present):
+                log(f"{who} {what}")
+                if args.notify:
+                    notify(f"{who} {what}", f"at {(since or '')[11:16]}")
+                if args.email:
+                    send_email(f"netinventory: {who} {what}", f"{who} {what} at {since}.")
+            present = now_present
         if traffic_every and not args.once and time.time() - last_traffic >= traffic_every:
             last_traffic = time.time()
             threading.Thread(target=traffic_refresh, daemon=True).start()
@@ -2310,6 +2615,24 @@ def cmd_watch(args):
 # --------------------------------------------------------------------------- #
 MONITOR_WORD = {"offline": "OFFLINE", "online": "BACK ONLINE",
                 "battery-low": "BATTERY LOW", "battery-ok": "BATTERY OK"}
+
+
+def health_alerts(do_email=False, do_notify=False):
+    """Tell once when a data source has been failing for a day (health.py)."""
+    import health
+    for a in health.due_alerts(SOURCE_HEALTH):
+        title = f"netinventory: {a['label']} has stopped working"
+        body = (f"{a['label']} has been failing since {a['failing_since'].replace('T', ' ')}"
+                + (f" (last worked {a['last_ok'].replace('T', ' ')})" if a["last_ok"] else "")
+                + f".\n\n{a['message'] or 'No reason given.'}\n\nUntil it is fixed, what "
+                  "netinventory shows from it is out of date.")
+        log(f"alert {title}: {a['message']}")
+        if do_notify:
+            notify(title, a["message"] or "failing for a day")
+        if do_email:
+            ok, msg = send_email(title, body)
+            if not ok:
+                warn(f"health alert email: {msg}")
 
 
 def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
@@ -2335,7 +2658,7 @@ def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
     if wants_cloud and (cloud == "now" or (cloud == "auto" and (
             last is None or (now - last).total_seconds() >= every))):
         import connectors
-        readings = connectors.batteries()
+        readings = connectors.batteries(report=source_ok)
         meta["cloud_at"] = monitor._iso(now)
         print(f"  monitors: {len(readings)} battery reading(s) from the clouds")
     home_rows = home.load_home(HOME_CSV)
@@ -2544,7 +2867,8 @@ def api_batteries():
     # even when nothing reports the level, like the U-Bolt; log its changes by hand).
     devices = [d for d, m in mons.items()
                if m["BatteryBelow"] or d in levels or details[d]["type"] == "lock"]
-    summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels)
+    summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels,
+                                  thresholds=battery_thresholds(mons))
     state = monitor.load_state(MONITOR_STATE)
     for s in summaries:
         s.update(details.get(s["device"]) or battery_details(
@@ -2557,6 +2881,44 @@ def api_batteries():
             # for the Edit details form
             "rooms": [r["Room"] for r in rooms if r["Room"]],
             "types": home.type_names(home.load_types(TYPES_CSV))}
+
+
+def battery_thresholds(mons):
+    """{device: its BatteryBelow %} from monitors.csv rows (blank = default)."""
+    out = {}
+    for d, m in mons.items():
+        try:
+            out[d] = int(str(m.get("BatteryBelow", "")).strip().rstrip("%"))
+        except ValueError:
+            pass
+    return out
+
+
+def forecast_alerts(do_email=False, do_notify=False, ahead_days=7):
+    """Remind once, about a week ahead, that a battery's forecast says it will
+    reach its low level: time to buy batteries before the alarm."""
+    import monitor
+    state = monitor.load_state(MONITOR_STATE)
+    told = state.setdefault("_meta", {}).setdefault("forecast_told", {})
+    due = []
+    for s in api_batteries()["devices"]:
+        f = s.get("forecast")
+        if f and f["days"] <= ahead_days and told.get(s["device"]) != f"{s['last_changed']}":
+            told[s["device"]] = f"{s['last_changed']}"
+            due.append((s, f))
+    if not due:
+        return []
+    monitor.save_state(MONITOR_STATE, state)
+    for s, f in due:
+        title = f"netinventory: {s['device']} battery low by {f['date']}"
+        msg = (f"{s['device']} is at {s['pct']}% and falling about {f['per_month']} points a month; "
+               f"it should reach {f['at']}% around {f['date']}." + (f" It takes {s['battery']}." if s.get("battery") else ""))
+        log(f"alert {title}")
+        if do_notify:
+            notify(title, msg)
+        if do_email:
+            send_email(title, msg)
+    return due
 
 
 def api_battery(device):
@@ -2931,7 +3293,7 @@ def cmd_monitor(args):
         return
     if act == "batteries":
         import connectors
-        readings = connectors.batteries()
+        readings = connectors.batteries(report=source_ok)
         for rd in sorted(readings, key=lambda r: (r["pct"] if r["pct"] is not None else 999)):
             pct = f"{rd['pct']}%" if rd["pct"] is not None else "?"
             print(f"  {pct:>5}  {rd['provider']:6} {rd['name'][:34]:34} {str(rd['level'])[:8]:8} "
@@ -2944,7 +3306,7 @@ def cmd_monitor(args):
         import home
         master = load_master()
         print("  asking the clouds for battery levels…")
-        rows = monitor.suggest(master, connectors.batteries(), mons,
+        rows = monitor.suggest(master, connectors.batteries(report=source_ok), mons,
                                home.load_home(HOME_CSV), local_macs())
         if not rows:
             print("  nothing new to suggest")
@@ -3211,14 +3573,67 @@ def pair_suggestions(master, by_mac=False):
     return out
 
 
+def settle_carried(mac, action):
+    """Confirm or undo a name carry_names gave a new private address.
+    Returns (HTTP code, JSON body)."""
+    if action not in ("confirm", "undo"):
+        return 400, {"error": "action must be confirm or undo"}
+    master = load_master()
+    row = master.get(norm_mac(mac or ""))
+    if row is None or CARRIED_NOTE not in (row.get("Notes") or ""):
+        return 404, {"error": "no carried name on that MAC"}
+    row["Notes"] = re.sub(re.escape(CARRIED_NOTE) + r" \S+ \(same network name\); confirm ?",
+                          "", row["Notes"]).strip()
+    if action == "undo":
+        row["Device"] = ""
+    save_master(master)
+    write_reports(master)
+    return 200, {"ok": True, "mac": row["MAC"], "name": row["Device"]}
+
+
+def pair_key(macs):
+    """One key per MAC group, whatever the order or spelling."""
+    return ",".join(sorted(norm_mac(m) for m in macs))
+
+
+def dismissed_pairs():
+    import store
+    return {r["Key"] for r in store.read_rows(PAIRS_DISMISSED, ("Key", "When"))}
+
+
+def dismiss_pair(macs):
+    """Remember that these MACs are not one device. (code, body)."""
+    import store
+    if not isinstance(macs, list) or not 2 <= len(macs) <= 8 or not all(
+            isinstance(m, str) and norm_mac(m).count(":") == 5 for m in macs):
+        return 400, {"error": "macs: 2-8 MAC addresses"}
+    rows = store.read_rows(PAIRS_DISMISSED, ("Key", "When"))
+    key = pair_key(macs)
+    if key not in {r["Key"] for r in rows}:
+        rows.append({"Key": key, "When": now_stamp()})
+        store.write_rows(PAIRS_DISMISSED, ("Key", "When"), rows)
+    return 200, {"ok": True, "key": key}
+
+
 def api_pairs(master):
-    """GET /api/pairs: likely same-device MAC groups for the Devices page."""
-    return [{"name": p["name"], "confidence": p["confidence"], "host": p["host"],
+    """GET /api/pairs: likely same-device MAC groups for the Devices page,
+    then names carry_names gave new private addresses (kind 'carried'),
+    which want confirming. Groups dismissed as "not the same" are left out."""
+    gone = dismissed_pairs()
+    carried = [{"kind": "carried", "name": r["Device"], "macs": [r["MAC"]],
+                "host": r["Hostname"], "confidence": "unconfirmed",
+                "from": (re.search(re.escape(CARRIED_NOTE) + r" (\S+)", r["Notes"]) or ["", ""])[1],
+                "rows": [{"MAC": r["MAC"], "IP": r["IP"], "link": link_class(r["Link"]),
+                          "Vendor": r["Vendor"], "Device": r["Device"],
+                          "Hostname": r["Hostname"], "Status": r["Status"]}]}
+               for r in master.values() if CARRIED_NOTE in (r.get("Notes") or "")]
+    return carried + [{"name": p["name"], "confidence": p["confidence"], "host": p["host"],
              "macs": [r["MAC"] for r in p["rows"]],
              "rows": [{"MAC": r["MAC"], "IP": r["IP"], "link": link_class(r["Link"]),
                        "Vendor": r["Vendor"], "Device": r["Device"],
                        "Hostname": r["Hostname"], "Status": r["Status"]} for r in p["rows"]]}
-            for p in pair_suggestions(master)]
+            for p in pair_suggestions(master)
+            if pair_key([r["MAC"] for r in p["rows"]]) not in gone]
 
 
 def cmd_pairs(args):
@@ -4069,7 +4484,7 @@ code{background:var(--surface-2);color:var(--accent-soft)}
 ::selection{background:rgba(45,212,191,.3)}
 """
 
-_PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"),
+_PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"), ("people", "people", "People"),
               ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"))
 
 
@@ -4090,6 +4505,7 @@ def render_page(page, active, writable=False, ro_note=None):
             .replace("__WRITABLE__", "true" if writable else "false")
             .replace("__AUTHJS__", _AUTH_JS + _SEEN_JS)
             .replace("__HISTCSS__", _HISTORY_CSS)
+            .replace("__FLAKY__", str(FLAKY_DROPS))
             .replace("__HISTJS__", _HISTORY_JS))
     for hint in _RO_HINTS if ro_note is not None else ():
         html = html.replace(hint, ro_note)
@@ -4133,6 +4549,12 @@ tr.dim td{color:var(--faint)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .sig-good{color:var(--good)}.sig-fair{color:var(--fair)}.sig-weak{color:var(--weak);font-weight:600}
 tbody tr[data-mac]{cursor:pointer}
+.health{border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.08);border-radius:8px;padding:8px 12px;margin:0 0 .6rem}
+.health.calm{border-color:var(--line);background:none;padding:4px 12px}
+.health summary{cursor:pointer}.health .bad{color:var(--weak);font-weight:600}
+.health table{border-collapse:collapse;margin-top:6px;width:100%}
+.health td{padding:3px 10px 3px 0;border:0;white-space:normal;vertical-align:top}
+.health .st-ok{color:var(--good)}.health .st-failing{color:var(--weak);font-weight:600}.health .st-idle{color:var(--fair)}
 .pairs{border:1px solid var(--warn-line);background:var(--warn-bg);border-radius:8px;padding:8px 12px;margin:0 0 .6rem}
 .pairs summary{cursor:pointer}
 .pairs .pg{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
@@ -4143,7 +4565,9 @@ tbody tr[data-mac]{cursor:pointer}
 __HISTCSS__
 __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
+<div id=health class=health hidden></div>
 <div id=pairs class=pairs hidden></div>
+<div id=flaky class=pairs hidden></div>
 <div class=bar>
  <input id=q placeholder="search all fields…">
  <label>Group <select id=gb>
@@ -4173,6 +4597,7 @@ const COLS=[
  {k:'Vendor',l:'Vendor',t:'text'},
  {k:'MAC',l:'MAC',t:'mac'},
  {k:'Hostname',l:'Host',t:'text'},
+ {k:'drops_7d',l:'Drops 7d',t:'num'},
  {k:'LastSeen',l:'Last seen',t:'text',g:d=>d.Status=='online'?'9999 now':(d.last_seen_at||d.LastSeen||'')},
  {k:'Source',l:'Source',t:'enum'},
 ];
@@ -4190,6 +4615,7 @@ function dot(s){const c=s=='online'?'#34d399':(s=='defunct'?'#64748b':'#fbbf24')
  return `<span class=dot style=background:${c}></span>`}
 function cmp1(a,b,c){
  if(c.t=='ip')return ipn(a.IP)-ipn(b.IP);
+ if(c.t=='num')return (+val(a,c)||0)-(+val(b,c)||0);
  const x=(''+ (val(a,c)||'')).toLowerCase(),y=(''+ (val(b,c)||'')).toLowerCase();
  return x<y?-1:x>y?1:0}
 function cmp(a,b){
@@ -4305,6 +4731,36 @@ q.addEventListener('input',()=>{ST.q=q.value;renderBody()});
 gb.addEventListener('change',()=>{ST.group=gb.value;renderBody()});
 cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');cg.onclick=()=>tog('guest');rst.onclick=reset;
 __HISTJS__
+// ---- unreliable this week: devices (not phones, which sleep) that keep dropping off ----
+const FLAKY=__FLAKY__;
+function renderFlaky(){
+ const f=D.filter(d=>d.drops_7d>=FLAKY&&d.category!='Phone / Tablet'&&!d.guest&&d.Device)
+  .sort((a,b)=>b.drops_7d-a.drops_7d).slice(0,8);
+ if(!f.length){flaky.hidden=true;return}
+ const open=flaky.querySelector('details')?.open;
+ flaky.innerHTML=`<details${open?' open':''}><summary><b>${f.length}</b> unreliable this week: `+
+  esc(f.slice(0,3).map(d=>`${d.Device} (${d.drops_7d}×)`).join(', '))+(f.length>3?'…':'')+`</summary>`+
+  f.map(d=>`<div class=pg data-mac="${esc(d.MAC)}" style=cursor:pointer><span>${esc(d.Device)} `+
+   `<span class=pm>${esc(d.MAC)} · ${esc(d.band||d.Link||'')}${d.rssi!=null?' · '+d.rssi+' dBm':''}</span></span>`+
+   `<span class=why>dropped off ${d.drops_7d} times in 7 days${d.signal=='weak'?'; weak signal':''}</span></div>`).join('')+
+  `<div class=why style="padding-top:6px">A device that drops off a lot usually has weak Wi-Fi where it sits, or a power-saving setting; click one for its timeline.</div></details>`;
+ flaky.hidden=false;
+ flaky.querySelectorAll('[data-mac]').forEach(el=>el.onclick=()=>showDevice(el.dataset.mac))}
+// ---- data sources: is each one still answering? (/api/health) ----
+async function loadHealth(){let H;try{H=await (await fetch('api/health')).json()}catch(e){return}
+ if(!H.length){health.hidden=true;return}
+ const bad=H.filter(h=>h.state!='ok'),open=health.querySelector('details')?.open;
+ const when=s=>s?seenAt(s):'never';
+ const line=h=>h.state=='failing'?`failing since ${when(h.failing_since)}`+(h.last_ok?` (last worked ${when(h.last_ok)})`:'')
+  :h.state=='idle'?`not read since ${when(h.last_try)}: its data is old`
+  :`OK, ${when(h.last_ok)}`+(h.count!=null?` · ${h.count} found`:'');
+ health.className='health'+(bad.some(h=>h.state=='failing')?'':' calm');
+ health.innerHTML=`<details${open?' open':''}><summary>`+(bad.length
+  ?bad.map(h=>`<span class=bad>${esc(h.label)}</span>: ${esc(line(h))}`).join(' · ')
+  :`All ${H.length} data sources working`)+` <span class=dim>(data sources)</span></summary><table>`+
+  H.map(h=>`<tr><td>${esc(h.label)}</td><td class=st-${h.state}>${esc(line(h))}</td>`+
+   `<td style=color:var(--muted)>${esc(h.state=='ok'?'':h.message)}</td></tr>`).join('')+`</table></details>`;
+ health.hidden=false}
 // ---- MACs that look like one device (wired + Wi-Fi, or a new private address) ----
 const PKEY='netinv.pairs.dismissed';
 function dismissed(){try{return JSON.parse(localStorage.getItem(PKEY)||'[]')}catch(e){return []}}
@@ -4314,17 +4770,30 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
  if(!P.length){pairs.hidden=true;return}
  const open=pairs.querySelector('details')?.open;
  pairs.innerHTML=`<details${open?' open':''}><summary><b>${P.length}</b> possible match${P.length>1?'es':''}: `+
-  `devices that look like one device on two connections or addresses (review)</summary>`+P.map((p,i)=>
+  `devices that look like one device on two connections or addresses (review)</summary>`+P.map((p,i)=>p.kind=='carried'?
+  `<div class=pg data-i=${i}><span>${esc(p.name)} <span class=pm>${esc(p.macs[0])}${p.rows[0].IP?' · '+esc(p.rows[0].IP):''}</span></span>`+
+  `<span class=why>a new private address got this name because it sent the same network name “${esc(p.host)}” `+
+  `as ${esc(p.from)}; anything can send that name, so confirm it's really this device</span>`+
+  (WRITABLE?`<button class=btn data-act=confirm>Confirm</button><button class=btn data-act=undo>Undo</button>`:'')+`</div>`:
   `<div class=pg data-i=${i}><span>${p.rows.map(r=>`${esc(r.Device||r.Hostname||'(unnamed)')} `+
    `<span class=pm>${esc(r.MAC)} · ${esc(r.link||'link unknown')}${r.IP?' · '+esc(r.IP):''}</span>`).join(' &nbsp;+&nbsp; ')}</span>`+
   `<span class=why>both report the network name “${esc(p.host)}” (${esc(p.confidence)})</span>`+
   (WRITABLE?`<input value="${esc(p.name)}" maxlength=64 aria-label="name for the linked device">`+
    `<button class=btn data-act=link>Link as one device</button>`:'')+
-  `<button class=btn data-act=no title="hide this suggestion in this browser">Not the same</button></div>`).join('')+`</details>`;
+  `<button class=btn data-act=no title="${WRITABLE?'hide this suggestion for everyone':'hide this suggestion in this browser'}">Not the same</button></div>`).join('')+`</details>`;
  pairs.hidden=false;
  pairs.querySelectorAll('.pg').forEach(el=>{const p=P[+el.dataset.i];
-  el.querySelector('[data-act=no]').onclick=()=>{
-   try{localStorage.setItem(PKEY,JSON.stringify([...dismissed(),psig(p)]))}catch(e){}loadPairs()};
+  if(p.kind=='carried'){el.querySelectorAll('[data-act=confirm],[data-act=undo]').forEach(b=>b.onclick=async()=>{
+    b.disabled=true;
+    try{const r=await apiPost('/api/carried',{mac:p.macs[0],action:b.dataset.act});
+     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));b.disabled=false;return}
+     await load();loadPairs()}catch(e){alert('Failed: '+e);b.disabled=false}});return}
+  el.querySelector('[data-act=no]').onclick=async()=>{
+   if(WRITABLE){try{const r=await apiPost('/api/pair-dismiss',{macs:p.macs});
+     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));return}}
+    catch(e){alert('Failed: '+e);return}}
+   else{try{localStorage.setItem(PKEY,JSON.stringify([...dismissed(),psig(p)]))}catch(e){}}
+   loadPairs()};
   const b=el.querySelector('[data-act=link]');if(!b)return;
   b.onclick=async()=>{const name=el.querySelector('input').value.trim();if(!name)return;
    b.disabled=true;
@@ -4336,8 +4805,90 @@ function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
   meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
- if(!ST.built){buildFilters();ST.built=true}render()}
-load();setInterval(load,15000);loadPairs()</script>"""
+ if(!ST.built){buildFilters();ST.built=true}render();renderFlaky()}
+load();setInterval(load,15000);loadPairs();loadHealth();setInterval(loadHealth,60000)</script>"""
+
+
+# People: who's home, from their phones and watches (people.py).
+_PEOPLE_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory people</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+#sum{color:var(--muted);margin:.2rem 0 .8rem}
+.people{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,26rem),1fr));gap:12px}
+.pc{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.pc h2{font-size:1.05rem;margin:0;display:flex;align-items:center;gap:8px}
+.pc .st{font-size:13px;font-weight:600;padding:1px 9px;border-radius:10px}
+.pc .st.home{background:rgba(52,211,153,.15);color:var(--good)}
+.pc .st.away{background:rgba(100,116,139,.2);color:var(--muted)}
+.pc .since{color:var(--muted);font-size:12.5px;margin:4px 0 10px}
+.pc ul{list-style:none;padding:0;margin:0 0 10px}
+.pc li{display:flex;gap:8px;align-items:center;padding:4px 0;border-top:1px solid var(--line);cursor:pointer}
+.pc li .n{flex:1}.pc li .w{color:var(--muted);font-size:12px}
+.pc li label{font-size:11.5px;color:var(--muted);cursor:pointer;display:flex;gap:3px;align-items:center}
+.pc li .x{border:0;background:none;color:var(--faint);cursor:pointer;font-size:15px}.pc li .x:hover{color:var(--weak)}
+.pc .add{display:flex;gap:6px;margin-top:6px}.pc .add select{flex:1;min-width:0}
+.pc h3{font-size:.8rem;color:var(--muted);margin:10px 0 4px;font-weight:600}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
+.newp{display:flex;gap:6px;margin:0 0 12px;flex-wrap:wrap}
+.newp input,.newp select,.pc select{padding:4px 8px;border-radius:6px}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
+.none{color:var(--muted)}
+__HISTCSS__
+__THEME__</style>
+<h1>People</h1><div id=sum>loading…</div>
+<p class=ro id=ro hidden>Read-only: start with <code>netinv serve --allow-write</code> to assign devices.</p>
+<form class=newp id=newp hidden><input id=np placeholder="person's name" maxlength=40>
+ <select id=nd></select><button class=btn type=submit>Add person</button></form>
+<div class=people id=pp></div>
+<dialog id=hv><div id=hvb></div></dialog>
+<script>
+const WRITABLE=__WRITABLE__;
+const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+__AUTHJS__
+__HISTJS__
+let P=[],DEV=[];
+const color=s=>s=='online'?'#34d399':(s=='offline'?'#fbbf24':'#64748b');
+function free(){const owned=new Set(P.flatMap(p=>p.devices.map(d=>d.device)));
+ const named=[...new Set(DEV.filter(d=>d.Device).map(d=>d.Device))].filter(n=>!owned.has(n));
+ const phone=n=>/phone|watch|pixel|galaxy|ipad/i.test(n)?0:1;
+ return named.sort((a,b)=>phone(a)-phone(b)||a.localeCompare(b))}
+function opts(){return '<option value="">pick a device…</option>'+free().map(n=>`<option>${esc(n)}</option>`).join('')}
+function card(p,i){
+ const st=!p.tracked?'<span class="st away">not tracked</span>':
+  `<span class="st ${p.home?'home':'away'}">${p.home?'Home':'Away'}</span>`;
+ const since=!p.tracked?'Mark a phone or watch "counts" to see when they come and go.':
+  p.since?(p.home?'arrived ':'left ')+seenAt(p.since):'not seen in the last '+p.days+' days';
+ const devs=p.devices.map((d,j)=>`<li data-i=${i} data-j=${j}><span class=dot style=background:${color(d.status)}></span>`+
+  `<span class=n>${esc(d.device)}</span><span class=w>${d.status=='online'?'now':esc(seenAt(d.last_seen_at))}</span>`+
+  (WRITABLE?`<label title="counts for home / away"><input type=checkbox data-act=presence ${d.presence?'checked':''}>counts</label>`+
+   `<button class=x data-act=unassign title="not theirs">×</button>`:(d.presence?'<span class=w>· counts</span>':''))+`</li>`).join('');
+ return `<div class=pc><h2>${esc(p.person)} ${st}</h2><div class=since>${esc(since)}</div><ul>${devs}</ul>`+
+  (WRITABLE?`<div class=add><select data-i=${i}>${opts()}</select><button class=btn data-act=assign data-i=${i}>Add device</button></div>`:'')+
+  (p.tracked?`<h3>At home, last ${p.days} days</h3>${timeline(p)}`:'')+`</div>`}
+function render(){
+ const tracked=P.filter(p=>p.tracked),home=tracked.filter(p=>p.home).map(p=>p.person);
+ sum.textContent=!P.length?'No people yet.'+(WRITABLE?' Add someone and the devices they carry.':'')
+  :home.length?`Home now: ${home.join(', ')}`:`Nobody tracked is home`+(tracked.length?'':' (no phone or watch counts yet)');
+ pp.innerHTML=P.map(card).join('')||'<div class=none>People appear here once their devices are assigned.</div>';
+ if(WRITABLE){newp.hidden=false;nd.innerHTML=opts()}else ro.hidden=false}
+async function edit(body){try{const r=await apiPost('/api/person',body);
+ if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));return}
+ await load()}catch(e){alert('Failed: '+e)}}
+pp.addEventListener('click',e=>{const a=e.target.closest('[data-act]');
+ if(a&&a.dataset.act=='assign'){const sel=pp.querySelector(`select[data-i="${a.dataset.i}"]`);
+  if(sel.value)edit({action:'assign',person:P[+a.dataset.i].person,device:sel.value});return}
+ const li=e.target.closest('li');if(!li)return;const d=P[+li.dataset.i].devices[+li.dataset.j];
+ if(a&&a.dataset.act=='unassign'){edit({action:'unassign',device:d.device});return}
+ if(a&&a.dataset.act=='presence'){edit({action:'presence',device:d.device,on:a.checked});return}
+ if(e.target.closest('label'))return;
+ showHistory({title:d.device,status:d.status,meta:[P[+li.dataset.i].person,d.category],macs:d.macs,
+  nomac:'This device has no network address recorded, so there is no history.'})});
+newp.addEventListener('submit',e=>{e.preventDefault();if(np.value.trim()&&nd.value)
+ edit({action:'assign',person:np.value.trim(),device:nd.value}).then(()=>{np.value=''})});
+hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
+async function load(){[P,DEV]=await Promise.all([fetch('api/people').then(r=>r.json()),fetch('api/devices').then(r=>r.json())]);render()}
+load();setInterval(load,60000)</script>"""
 
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
@@ -5107,7 +5658,24 @@ async function showHistory(info,mac){
   ['First seen',(h.first_seen||'—').slice(0,10)]]
   .map(([k,v])=>`<div class=tile><div class=k>${esc(k)}</div><div class=v>${esc(v)}</div></div>`).join('');
  box.innerHTML=`<div class=tiles>${tiles}</div>`+
-  `<h3>Online, last ${h.days} days</h3>${timeline(h)}<h3>Events</h3>${eventsTable(h)}`}
+  `<h3>Online, last ${h.days} days</h3>${timeline(h)}`+
+  (h.signal&&h.signal.length>1?`<h3>Wi-Fi signal, last ${h.days} days</h3>${signalChart(h)}`:'')+
+  `<h3>Events</h3>${eventsTable(h)}`}
+// Signal over time (gateway reads): a line, with bands for good / fair / weak.
+function signalChart(h){
+ const pts=h.signal.map(([t,v])=>[pt(t),v]),t0=pt(h.start),t1=pt(h.now),W=600,H=110,pad=4;
+ const lo=Math.min(-90,...pts.map(p=>p[1])),hi=Math.max(-40,...pts.map(p=>p[1]));
+ const x=t=>pad+(t-t0)/(t1-t0)*(W-2*pad),y=v=>pad+(hi-v)/(hi-lo)*(H-2*pad);
+ const band=(a,b,c)=>`<rect x=0 width=${W} y=${y(Math.min(a,hi))} height=${Math.max(0,y(Math.max(b,lo))-y(Math.min(a,hi)))} fill="${c}" opacity=.08></rect>`;
+ const line=pts.map((p,i)=>(i?'L':'M')+x(p[0]).toFixed(1)+' '+y(p[1]).toFixed(1)).join(' ');
+ const vals=pts.map(p=>p[1]),avg=Math.round(vals.reduce((a,b)=>a+b,0)/vals.length);
+ const last=pts[pts.length-1];
+ return `<svg viewBox="0 0 ${W} ${H}" width=100% height=${H} preserveAspectRatio=none role=img `+
+  `aria-label="signal from ${Math.min(...vals)} to ${Math.max(...vals)} dBm">`+
+  band(hi,-67,'#34d399')+band(-67,-75,'#fbbf24')+band(-75,lo,'#f87171')+
+  `<path d="${line}" fill=none stroke="var(--accent)" stroke-width=1.6 vector-effect=non-scaling-stroke></path></svg>`+
+  `<div class=meta>now ${last[1]} dBm · average ${avg} · worst ${Math.min(...vals)} · best ${Math.max(...vals)} `+
+  `(${vals.length} readings; above −67 is good, below −75 weak)</div>`}
 hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 """
 
@@ -5234,7 +5802,10 @@ function lvl(s){if(s.pct==null)return '<span class=ro>no reading</span>'+offline
 function spark(tr){if(!tr||tr.length<2)return '';const w=80,h=18;
  const pts=tr.map((p,i)=>`${(i/(tr.length-1)*w).toFixed(1)},${(h-p.pct/100*h).toFixed(1)}`).join(' ');
  return `<svg class=spark width=${w} height=${h} aria-label="level trend"><polyline fill=none stroke="${color(tr[tr.length-1].pct)}" stroke-width=1.5 points="${pts}"/></svg>`}
-function due(s){if(!s.next_due)return '-';const late=s.next_due<=today();
+// The level trend's forecast (when it reaches its low %) beats the average gap between changes.
+function due(s){const f=s.forecast;
+ if(f)return `<span class="${f.days<=7?'due':''}" title="falling about ${f.per_month} points a month; reaches ${f.at}% around ${esc(f.date)}">~${esc(f.date)}</span>`;
+ if(!s.next_due)return '-';const late=s.next_due<=today();
  return `<span class="${late?'due':''}">${esc(s.next_due)}</span>`}
 function pass(txt){const q=document.getElementById('q').value.toLowerCase();return !q||txt.toLowerCase().includes(q)}
 const GLBL={room:'(no room)',type:'(no type)',app_label:'(no app)'};
@@ -5287,7 +5858,7 @@ async function openDevice(dev){const s=B.devices.find(x=>x.device==dev);if(!s)re
    (WRITABLE?`<button class="btn pri" data-log="${esc(dev)}">Log change</button>`:'')+`<button class=btn id=dvx>Close</button></div>`+
    `<div style=margin-top:.5rem>${lvl(s)}</div><dl>`+kv('Room',s.room)+kv('Type',s.type)+kv('App',s.app_label)+
    kv('Battery',s.battery)+kv('Last changed',s.last_changed)+kv('Days since',s.days_since)+
-   kv('Lasts about',s.avg_days?s.avg_days+' days':'')+kv('Next due',s.next_due)+kv('Reported by',s.provider)+`</dl>`+
+   kv('Lasts about',s.avg_days?s.avg_days+' days':'')+kv('Next due',s.next_due)+(s.forecast?kv('Forecast',`reaches ${s.forecast.at}% around ${s.forecast.date} (falling ~${s.forecast.per_month} points a month)`):'')+kv('Reported by',s.provider)+`</dl>`+
    `<h3>Level over time</h3>`+chart(hist,log)+(full||hist.length<2?'':'<p class=ro>Showing the latest readings.</p>')+readRows(hist)+
    `<h3>Battery changes (${log.length})</h3>`+logRows(log);
   dvx.onclick=()=>dv.close()};
@@ -5506,7 +6077,7 @@ load();setInterval(load,60000)</script>"""
 
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
              "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
-             "/api/pairs")
+             "/api/pairs", "/api/health", "/api/people")
 
 
 def api_payload(path):
@@ -5519,6 +6090,11 @@ def api_payload(path):
         return api_summary(master)
     if path == "/api/pairs":
         return api_pairs(master)
+    if path == "/api/health":
+        import health
+        return health.summary(SOURCE_HEALTH)
+    if path == "/api/people":
+        return api_people(master)
     if path == "/api/alerts":
         return evaluate_alerts(master)
     if path == "/api/events":
@@ -5558,6 +6134,7 @@ def view_only_note(who="", page_url=""):
         note += f' <a href="{_h.escape(href)}">{"Sign in again" if who else "Sign in"}</a>'
     return note
 _RO_HINTS = ("Read-only: start with\n <code>netinv serve --allow-write</code> to move devices.",
+             "Read-only: start with <code>netinv serve --allow-write</code> to assign devices.",
              "Read-only: start the server with --allow-write to log changes here, "
              "or use: netinv battery log &quot;&lt;device&gt;&quot;")
 
@@ -5572,7 +6149,8 @@ def export_site(out):
     note = f"Read-only snapshot taken {now_stamp()}; changes are made at home."
     pages = {"index.html": (_DASHBOARD, "devices"), "rooms/index.html": (_ROOMS_PAGE, "rooms"),
              "batteries/index.html": (_BATTERY_PAGE, "batteries"),
-             "traffic/index.html": (_TRAFFIC_PAGE, "traffic")}
+             "traffic/index.html": (_TRAFFIC_PAGE, "traffic"),
+             "people/index.html": (_PEOPLE_PAGE, "people")}
     files = {}
     banner = (f'<div style="background:var(--warn-bg);color:var(--fair);padding:6px 12px;'
               f'border-bottom:1px solid var(--warn-line);margin:0 -16px">{note}</div>')
@@ -5581,7 +6159,7 @@ def export_site(out):
         # Every page says it's a snapshot (the dashboard has no read-only
         # hint to replace), and none polls for news that can't come.
         html = html.replace("</style>", "</style>" + banner, 1)
-        html = re.sub(r"setInterval\(load,\d+\)", "0", html)
+        html = re.sub(r"setInterval\(load\w*,\d+\)", "0", html)
         if "/" in rel:
             html = html.replace("<meta charset=utf-8>", '<meta charset=utf-8><base href="../">', 1)
         files[rel] = html.encode()
@@ -5632,7 +6210,8 @@ def make_server(args):
     # on another machine, so it takes the same gates as an edit.
     WRITE_PATHS = ("/api/name", "/api/forget", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
-                   "/api/room-rename", "/api/traffic-run", *CATEGORY_PATHS, *BATTERY_PATHS)
+                   "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person", "/api/pair-dismiss",
+                   *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
     import hmac
@@ -5711,7 +6290,8 @@ def make_server(args):
                 return
             page = {"/": (_DASHBOARD, "devices"), "/index.html": (_DASHBOARD, "devices"),
                     "/rooms": (_ROOMS_PAGE, "rooms"), "/batteries": (_BATTERY_PAGE, "batteries"),
-                    "/traffic": (_TRAFFIC_PAGE, "traffic")}.get(path)
+                    "/traffic": (_TRAFFIC_PAGE, "traffic"),
+                    "/people": (_PEOPLE_PAGE, "people")}.get(path)
             if page:
                 # inject whether this visitor may edit, so the UI shows edit controls
                 if self._may_edit():
@@ -5878,6 +6458,13 @@ def make_server(args):
                     self._name(req)
                 elif path == "/api/forget":
                     self._forget(req)
+                elif path == "/api/carried":
+                    self._carried(req)
+                elif path == "/api/person":
+                    self._person(req)
+                elif path == "/api/pair-dismiss":
+                    code, body = dismiss_pair(req.get("macs"))
+                    _send(self, code, _json.dumps(body).encode(), "application/json")
                 elif path == "/api/rename":
                     self._rename(req)
                 elif path in ("/api/type", "/api/app", "/api/delete"):
@@ -6190,6 +6777,41 @@ def make_server(args):
                   _json.dumps({"ok": True, "mac": row["MAC"], "name": row["Device"],
                                "macs": [master[norm_mac(m)]["MAC"] for m in macs]}).encode(),
                   "application/json")
+
+        def _person(self, req):
+            """People page edits: {"action": "assign", "person", "device"},
+            {"action": "unassign", "device"}, {"action": "presence", "device", "on"}."""
+            import people
+            rows = people.load(PEOPLE_CSV)
+            act, dev = req.get("action"), str(req.get("device", ""))
+            try:
+                if act == "assign":
+                    known = {r["Device"] for r in load_master().values() if r["Device"]}
+                    if dev not in known:
+                        raise LookupError("unknown device")
+                    people.assign(rows, req.get("person", ""), dev)
+                elif act == "unassign":
+                    if not people.unassign(rows, dev):
+                        raise LookupError("that device has no owner")
+                elif act == "presence":
+                    if not people.set_presence(rows, dev, bool(req.get("on"))):
+                        raise LookupError("that device has no owner")
+                else:
+                    raise ValueError("action must be assign, unassign or presence")
+            except ValueError as e:
+                _send(self, 400, _json.dumps({"error": str(e)}).encode(), "application/json")
+                return
+            except LookupError as e:
+                _send(self, 404, _json.dumps({"error": str(e)}).encode(), "application/json")
+                return
+            people.save(PEOPLE_CSV, rows)
+            _send(self, 200, b'{"ok":true}', "application/json")
+
+        def _carried(self, req):
+            """A carried name (carry_names): {"mac", "action": "confirm"} keeps
+            it, "undo" clears it; either way the unconfirmed note goes."""
+            code, body = settle_carried(req.get("mac", ""), req.get("action", ""))
+            _send(self, code, _json.dumps(body).encode(), "application/json")
 
         def _forget(self, req):
             code, body = forget_device(req.get("mac", ""))

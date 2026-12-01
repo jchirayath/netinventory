@@ -12,6 +12,9 @@ import 'auth.dart';
 import 'batteries.dart';
 import 'board.dart';
 import 'edit.dart';
+import 'history.dart';
+import 'insights.dart';
+import 'people.dart';
 import 'settings.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -36,13 +39,15 @@ bool passDevice(Map d,
     bool onlyWeak = false,
     bool onlyOffline = false,
     bool onlyUnnamed = false,
-    bool hideDefunct = false}) {
+    bool hideDefunct = false,
+    bool hideGuests = false}) {
   final q = filter.toLowerCase();
   if (q.isNotEmpty && !jsonEncode(d).toLowerCase().contains(q)) return false;
   if (onlyWeak && d['signal'] != 'weak') return false;
   if (onlyOffline && d['Status'] != 'offline') return false;
   if (onlyUnnamed && '${d['Device'] ?? ''}'.trim().isNotEmpty) return false;
   if (hideDefunct && d['Status'] == 'defunct') return false;
+  if (hideGuests && d['guest'] == true) return false;
   return true;
 }
 
@@ -117,6 +122,7 @@ List viewRows(List devices,
     bool onlyOffline = false,
     bool onlyUnnamed = false,
     bool hideDefunct = false,
+    bool hideGuests = false,
     Set<String> collapsed = const {}}) {
   final list = devices
       .map((d) => d as Map)
@@ -125,7 +131,8 @@ List viewRows(List devices,
           onlyWeak: onlyWeak,
           onlyOffline: onlyOffline,
           onlyUnnamed: onlyUnnamed,
-          hideDefunct: hideDefunct))
+          hideDefunct: hideDefunct,
+          hideGuests: hideGuests))
       .toList()
     ..sort((a, b) => cmpDevice(a, b, sortKey, sortAsc));
   if (groupBy.isEmpty) return list;
@@ -181,6 +188,10 @@ class _HomePageState extends State<HomePage> {
   String? _boardError;
   List<dynamic> _monitors = [];
   List<dynamic> _events = [];
+  List<dynamic> _people = [];
+  String? _peopleError;
+  List<dynamic> _pairs = [];
+  List<dynamic> _health = [];
   bool _canEdit = true; // from /api/me; an older agent lets the server decide
   String _filter = '';
   String? _error;
@@ -196,7 +207,8 @@ class _HomePageState extends State<HomePage> {
   bool _onlyWeak = false,
       _onlyOffline = false,
       _onlyUnnamed = false,
-      _hideDefunct = false;
+      _hideDefunct = false,
+      _hideGuests = false;
   final Set<String> _collapsed = {};
 
   @override
@@ -292,12 +304,18 @@ class _HomePageState extends State<HomePage> {
       final bd = _optional(api.board, <String, dynamic>{});
       final m = _optional(api.monitors, <dynamic>[]);
       final ev = _optional(api.events, <dynamic>[]);
+      final pp = _optional(api.people, <dynamic>[]);
+      final pr = _optional(api.pairs, <dynamic>[]);
+      final hl = _optional(api.health, <dynamic>[]);
       // a failed /api/me keeps what we knew; the server still has the say
       final me = api.me().then<Me?>((m) => m).catchError((_) => null);
       final (bat, batErr) = await b;
       final (board, boardErr) = await bd;
       final (mons, _) = await m;
       final (events, _) = await ev;
+      final (people, peopleErr) = await pp;
+      final (pairs, _) = await pr;
+      final (health, _) = await hl;
       final who = await me;
       if (!mounted || api != _api) return; // the host changed meanwhile
       setState(() {
@@ -310,6 +328,10 @@ class _HomePageState extends State<HomePage> {
         _boardError = boardErr;
         _monitors = mons;
         _events = events;
+        _people = people;
+        _peopleError = peopleErr;
+        _pairs = pairs;
+        _health = health;
         if (who != null) _canEdit = who.canEdit;
         _error = null;
         _needSignIn = false;
@@ -425,6 +447,9 @@ class _HomePageState extends State<HomePage> {
       _board = {};
       _monitors = [];
       _events = [];
+      _people = [];
+      _pairs = [];
+      _health = [];
       _canEdit = true;
     });
     _refresh();
@@ -458,6 +483,13 @@ class _HomePageState extends State<HomePage> {
                         api: _api,
                         data: _batteries,
                         error: _batteryError,
+                        canEdit: _canEdit,
+                        onChanged: _refresh),
+                    4 => PeopleTab(
+                        api: _api,
+                        people: _people,
+                        devices: _devices,
+                        error: _peopleError,
                         canEdit: _canEdit,
                         onChanged: _refresh),
                     _ => ActivityTab(
@@ -640,6 +672,7 @@ class _HomePageState extends State<HomePage> {
         child: Row(children: [
           item(0, Icons.lan_rounded, 'Devices'),
           item(1, Icons.meeting_room_rounded, 'Rooms'),
+          item(4, Icons.people_alt_rounded, 'People'),
           item(2, Icons.battery_std_rounded, 'Batteries',
               badge: lowBatteryCount((_batteries['devices'] as List?) ?? const [])),
           item(3, Icons.notifications_rounded, 'Activity', badge: attention),
@@ -742,6 +775,7 @@ class _HomePageState extends State<HomePage> {
               _kv('Category', '${d['category']}'),
               _kv('Link', '${d['band']}'),
               _kv('Status', '${d['Status']}'),
+              _kv('Last seen', deviceSeen(d, DateTime.now())),
               if (b != null) ...[
                 _kv('Room', '${b['room'] ?? ''}'),
                 _kv('Type', typeLabel('${b['type'] ?? ''}')),
@@ -763,6 +797,14 @@ class _HomePageState extends State<HomePage> {
               ] else
                 Text('No Wi-Fi signal reported (wired, or off the gateway).',
                     style: TextStyle(fontSize: 12.5, color: Brand.offline)),
+              const Divider(height: 20),
+              DeviceHistory(
+                  api: _api,
+                  macs: {
+                    '${d['MAC']}',
+                    for (final m in (b?['macs'] as List?) ?? const []) '$m'
+                  }.toList(),
+                  initial: '${b?['last_mac'] ?? d['MAC']}'),
               if (b == null && _canEdit) ...[
                 const Divider(height: 20),
                 TextField(
@@ -842,8 +884,11 @@ class _HomePageState extends State<HomePage> {
         onlyOffline: _onlyOffline,
         onlyUnnamed: _onlyUnnamed,
         hideDefunct: _hideDefunct,
+        hideGuests: _hideGuests,
         collapsed: _collapsed);
     return Column(children: [
+      HealthBanner(health: _health),
+      PairsBanner(api: _api, pairs: _pairs, canEdit: _canEdit, onChanged: _refresh),
       _controlBar(),
       const Divider(),
       Expanded(
@@ -907,7 +952,10 @@ class _HomePageState extends State<HomePage> {
                                 ? cs.onSurface.withValues(alpha: .45)
                                 : cs.onSurface)),
                   ),
-                  if (unnamed) ...[
+                  if (d['guest'] == true) ...[
+                    const SizedBox(width: 6),
+                    _tag('guest', Brand.teal),
+                  ] else if (unnamed) ...[
                     const SizedBox(width: 6),
                     _tag('unnamed', Brand.fair),
                   ],
@@ -919,6 +967,8 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 2),
                 Text(
                     [
+                      if (offline && deviceSeen(d, DateTime.now()).isNotEmpty)
+                        'seen ${deviceSeen(d, DateTime.now())}',
                       '${d['IP']}'.isEmpty ? '—' : '${d['IP']}',
                       '${d['MAC']}',
                       if ('${d['Vendor']}'.isNotEmpty) '${d['Vendor']}',
@@ -1050,6 +1100,7 @@ class _HomePageState extends State<HomePage> {
       chip('Offline', _onlyOffline, () => _onlyOffline = !_onlyOffline),
       chip('Unnamed', _onlyUnnamed, () => _onlyUnnamed = !_onlyUnnamed),
       chip('Hide defunct', _hideDefunct, () => _hideDefunct = !_hideDefunct),
+      chip('Hide guests', _hideGuests, () => _hideGuests = !_hideGuests),
     ];
 
     // One row in a Mac window; search over a wrapped control row on a phone.

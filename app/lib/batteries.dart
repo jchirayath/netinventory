@@ -158,10 +158,30 @@ String batteryOfflineText(Map s, String today) {
 }
 
 /// True when the expected next change ([s]['next_due'], YYYY-MM-DD) is
-/// today or past.
+/// today or past, or the level forecast is a week off or less.
 bool batteryDue(Map s, String today) {
+  final f = s['forecast'];
+  if (f is Map && f['days'] is int && (f['days'] as int) <= 7) return true;
   final due = '${s['next_due'] ?? ''}';
   return due.isNotEmpty && due.compareTo(today) <= 0;
+}
+
+/// "reaches 20% around 2027-05-24 (falling ~12.9 points a month)" from the
+/// level trend's [s]['forecast'] ({date, days, per_month, at}), or ''.
+String batteryForecastText(Map s) {
+  final f = s['forecast'];
+  if (f is! Map || f['date'] == null) return '';
+  return 'reaches ${f['at'] ?? 20}% around ${f['date']}'
+      '${f['per_month'] != null ? ' (falling ~${f['per_month']} points a month)' : ''}';
+}
+
+/// When to expect the next change: the forecast date ("~2027-05-24"), else
+/// the average gap's next_due, else ''.
+String batteryNextText(Map s) {
+  final f = s['forecast'];
+  if (f is Map && f['date'] != null) return '~${f['date']}';
+  final due = '${s['next_due'] ?? ''}';
+  return due.isEmpty ? '' : 'next ~$due';
 }
 
 int lowBatteryCount(List devices) => devices
@@ -472,6 +492,8 @@ class _BatteriesTabState extends State<BatteriesTab> {
             _kv('Lasts about',
                 s['avg_days'] == null ? '' : '${s['avg_days']} days'),
             _kv('Next due', '${s['next_due'] ?? ''}'),
+            if (batteryForecastText(s).isNotEmpty)
+              _kv('Forecast', batteryForecastText(s)),
             _kv('Reported by', '${s['provider'] ?? ''}'),
             const SizedBox(height: 12),
             FutureBuilder<List<LevelReading>>(
@@ -733,8 +755,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
                         '${s['app_label']}',
                       if ('${s['battery'] ?? ''}'.isNotEmpty) '${s['battery']}',
                       last.isEmpty ? 'no change logged' : 'changed $last',
-                      if ('${s['next_due'] ?? ''}'.isNotEmpty)
-                        'next ~${s['next_due']}',
+                      if (batteryNextText(s).isNotEmpty) batteryNextText(s),
                     ].join('  ·  ');
                     return InkWell(
                       onTap: () => _showDevice(s),

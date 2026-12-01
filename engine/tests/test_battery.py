@@ -107,6 +107,39 @@ class TestSummary(unittest.TestCase):
         self.assertIsNone(out[0]["avg_days"])
 
 
+class TestForecast(unittest.TestCase):
+    TODAY = dt.date(2026, 11, 30)
+
+    def hist(self, *pts, level=None):
+        return [{"Time": f"2026-{m:02d}-{d:02d}T12:00:00", "Pct": str(p), "Level": level or str(p)}
+                for m, d, p in pts]
+
+    def test_a_steady_fall_gives_a_date(self):
+        h = self.hist((10, 1, 90), (10, 31, 80), (11, 30, 70))     # 10 points a month
+        f = battery.forecast(h, today=self.TODAY)
+        self.assertEqual(f["per_month"], 10.0)
+        self.assertEqual(f["at"], 20)
+        self.assertTrue(140 <= f["days"] <= 160, f)              # ~5 months to 20%
+        self.assertEqual(battery.forecast(h, threshold=60, today=self.TODAY)["days"] <= 31, True)
+
+    def test_no_forecast_without_a_trend_to_trust(self):
+        self.assertIsNone(battery.forecast(self.hist((11, 28, 90), (11, 29, 89), (11, 30, 88)),
+                                           today=self.TODAY))                         # 2 days only
+        self.assertIsNone(battery.forecast(self.hist((10, 1, 80), (11, 1, 81), (11, 30, 80)),
+                                           today=self.TODAY))                         # not falling
+        self.assertIsNone(battery.forecast(self.hist((10, 1, 100), (11, 1, 100), (11, 30, 30),
+                                                     level="ok"), today=self.TODAY))  # Blink words
+        self.assertIsNone(battery.forecast(self.hist((10, 1, 40), (11, 1, 25), (11, 30, 10)),
+                                           today=self.TODAY))                         # already low
+
+    def test_only_readings_since_the_last_change_count(self):
+        h = self.hist((9, 1, 30), (9, 30, 20), (10, 1, 100), (10, 31, 90), (11, 30, 80))
+        f = battery.forecast(h, since="2026-10-01", today=self.TODAY)    # new batteries 10-01
+        self.assertEqual(f["per_month"], 10.0)
+        self.assertIsNone(battery.forecast(self.hist((10, 1, 100), (10, 31, 97), (11, 30, 94)),
+                                           today=self.TODAY))     # 3 a month: years away
+
+
 class TestDetails(unittest.TestCase):
     """battery_details: telling two 'Garage door' / 'Front Door' devices apart."""
     HOME = [
