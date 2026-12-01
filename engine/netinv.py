@@ -2580,6 +2580,11 @@ def cmd_watch(args):
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
                          lan_checked=not (blind or merge.partial))
         health_alerts(do_email=args.email, do_notify=args.notify)
+        if n % 30 == 1:                      # about hourly: forecasts move slowly
+            try:
+                forecast_alerts(do_email=args.email, do_notify=args.notify)
+            except (OSError, ValueError) as e:
+                warn(f"battery forecast: {e}")
         if PEOPLE_NOTIFY and not blind and not merge.partial:
             now_present = api_people(shown(master))
             for who, what, since in people_changes(present or [], now_present):
@@ -2860,7 +2865,8 @@ def api_batteries():
     # even when nothing reports the level, like the U-Bolt; log its changes by hand).
     devices = [d for d, m in mons.items()
                if m["BatteryBelow"] or d in levels or details[d]["type"] == "lock"]
-    summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels)
+    summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels,
+                                  thresholds=battery_thresholds(mons))
     state = monitor.load_state(MONITOR_STATE)
     for s in summaries:
         s.update(details.get(s["device"]) or battery_details(
@@ -2873,6 +2879,44 @@ def api_batteries():
             # for the Edit details form
             "rooms": [r["Room"] for r in rooms if r["Room"]],
             "types": home.type_names(home.load_types(TYPES_CSV))}
+
+
+def battery_thresholds(mons):
+    """{device: its BatteryBelow %} from monitors.csv rows (blank = default)."""
+    out = {}
+    for d, m in mons.items():
+        try:
+            out[d] = int(str(m.get("BatteryBelow", "")).strip().rstrip("%"))
+        except ValueError:
+            pass
+    return out
+
+
+def forecast_alerts(do_email=False, do_notify=False, ahead_days=7):
+    """Remind once, about a week ahead, that a battery's forecast says it will
+    reach its low level: time to buy batteries before the alarm."""
+    import monitor
+    state = monitor.load_state(MONITOR_STATE)
+    told = state.setdefault("_meta", {}).setdefault("forecast_told", {})
+    due = []
+    for s in api_batteries()["devices"]:
+        f = s.get("forecast")
+        if f and f["days"] <= ahead_days and told.get(s["device"]) != f"{s['last_changed']}":
+            told[s["device"]] = f"{s['last_changed']}"
+            due.append((s, f))
+    if not due:
+        return []
+    monitor.save_state(MONITOR_STATE, state)
+    for s, f in due:
+        title = f"netinventory: {s['device']} battery low by {f['date']}"
+        msg = (f"{s['device']} is at {s['pct']}% and falling about {f['per_month']} points a month; "
+               f"it should reach {f['at']}% around {f['date']}." + (f" It takes {s['battery']}." if s.get("battery") else ""))
+        log(f"alert {title}")
+        if do_notify:
+            notify(title, msg)
+        if do_email:
+            send_email(title, msg)
+    return due
 
 
 def api_battery(device):
@@ -5726,7 +5770,10 @@ function lvl(s){if(s.pct==null)return '<span class=ro>no reading</span>'+offline
 function spark(tr){if(!tr||tr.length<2)return '';const w=80,h=18;
  const pts=tr.map((p,i)=>`${(i/(tr.length-1)*w).toFixed(1)},${(h-p.pct/100*h).toFixed(1)}`).join(' ');
  return `<svg class=spark width=${w} height=${h} aria-label="level trend"><polyline fill=none stroke="${color(tr[tr.length-1].pct)}" stroke-width=1.5 points="${pts}"/></svg>`}
-function due(s){if(!s.next_due)return '-';const late=s.next_due<=today();
+// The level trend's forecast (when it reaches its low %) beats the average gap between changes.
+function due(s){const f=s.forecast;
+ if(f)return `<span class="${f.days<=7?'due':''}" title="falling about ${f.per_month} points a month; reaches ${f.at}% around ${esc(f.date)}">~${esc(f.date)}</span>`;
+ if(!s.next_due)return '-';const late=s.next_due<=today();
  return `<span class="${late?'due':''}">${esc(s.next_due)}</span>`}
 function pass(txt){const q=document.getElementById('q').value.toLowerCase();return !q||txt.toLowerCase().includes(q)}
 const GLBL={room:'(no room)',type:'(no type)',app_label:'(no app)'};
@@ -5779,7 +5826,7 @@ async function openDevice(dev){const s=B.devices.find(x=>x.device==dev);if(!s)re
    (WRITABLE?`<button class="btn pri" data-log="${esc(dev)}">Log change</button>`:'')+`<button class=btn id=dvx>Close</button></div>`+
    `<div style=margin-top:.5rem>${lvl(s)}</div><dl>`+kv('Room',s.room)+kv('Type',s.type)+kv('App',s.app_label)+
    kv('Battery',s.battery)+kv('Last changed',s.last_changed)+kv('Days since',s.days_since)+
-   kv('Lasts about',s.avg_days?s.avg_days+' days':'')+kv('Next due',s.next_due)+kv('Reported by',s.provider)+`</dl>`+
+   kv('Lasts about',s.avg_days?s.avg_days+' days':'')+kv('Next due',s.next_due)+(s.forecast?kv('Forecast',`reaches ${s.forecast.at}% around ${s.forecast.date} (falling ~${s.forecast.per_month} points a month)`):'')+kv('Reported by',s.provider)+`</dl>`+
    `<h3>Level over time</h3>`+chart(hist,log)+(full||hist.length<2?'':'<p class=ro>Showing the latest readings.</p>')+readRows(hist)+
    `<h3>Battery changes (${log.length})</h3>`+logRows(log);
   dvx.onclick=()=>dv.close()};

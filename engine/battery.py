@@ -176,11 +176,57 @@ def _days(a, b):
     return (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days
 
 
-def summarize(devices, log_rows, history_rows, levels, today=None):
+FORECAST_AT = 20          # % at which a forecast says "replace by"
+FORECAST_MIN_DAYS = 7     # readings must span at least this long
+FORECAST_MAX_DAYS = 400   # further out than this is "not for a long time"
+
+
+def forecast(history, since="", threshold=FORECAST_AT, today=None):
+    """When a battery reaches `threshold`%, from a straight-line fit of its
+    numeric readings since `since` (its last change) over the last 90 days.
+    history: [{'Time', 'Pct', 'Level'}] oldest first. Returns {'date', 'days',
+    'per_month'} or None: too few readings (3+ over FORECAST_MIN_DAYS), a
+    word-only level (Blink 'ok'), not falling, or already below."""
+    today = today or dt.date.today()
+    start = max(since or "", (today - dt.timedelta(days=90)).isoformat())
+    pts = []
+    for h in history:
+        if h.get("Time", "") < start or not str(h.get("Pct", "")).isdigit():
+            continue
+        lvl = str(h.get("Level", ""))
+        if lvl and not lvl.replace(".", "", 1).isdigit():
+            continue                              # 'ok', 'high': not a measurement
+        try:
+            t = dt.datetime.fromisoformat(h["Time"])
+        except ValueError:
+            continue
+        pts.append(((t - dt.datetime(2000, 1, 1)).total_seconds() / 86400, int(h["Pct"])))
+    if len(pts) < 3 or pts[-1][0] - pts[0][0] < FORECAST_MIN_DAYS:
+        return None
+    n = len(pts)
+    mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
+    var = sum((x - mx) ** 2 for x, _ in pts)
+    slope = sum((x - mx) * (y - my) for x, y in pts) / var if var else 0
+    if slope >= -0.01:                            # under 0.3 points a month: steady
+        return None
+    now_x = (dt.datetime.combine(today, dt.time()) - dt.datetime(2000, 1, 1)).total_seconds() / 86400
+    level_now = my + slope * (now_x - mx)
+    if level_now <= threshold:
+        return None                               # already low: the alarm covers it
+    days = int((threshold - level_now) / slope)
+    if days > FORECAST_MAX_DAYS:
+        return None
+    return {"date": (today + dt.timedelta(days=days)).isoformat(), "days": days,
+            "per_month": round(-slope * 30, 1), "at": threshold}
+
+
+def summarize(devices, log_rows, history_rows, levels, today=None, thresholds=None):
     """One summary per battery device, worst first.
     devices: names to include (monitored battery devices plus any with log
-    entries); levels: {device: {'pct', 'label', 'provider', 'at'}} now."""
+    entries); levels: {device: {'pct', 'label', 'provider', 'at'}} now.
+    thresholds: {device: its low-battery %} for the forecast."""
     today = today or dt.date.today().isoformat()
+    thresholds = thresholds or {}
     by_dev = {}
     for r in log_rows:
         by_dev.setdefault(r["Device"], []).append(r)
@@ -211,6 +257,8 @@ def summarize(devices, log_rows, history_rows, levels, today=None):
             "entries": len(entries),
             "trend": [{"t": h["Time"], "pct": int(h["Pct"])} for h in hist.get(dev, [])[-60:]
                       if h["Pct"].isdigit()],
+            "forecast": forecast(hist.get(dev, []), last,
+                                 thresholds.get(dev) or FORECAST_AT, dt.date.fromisoformat(today)),
         })
     return sorted(out, key=lambda s: (s["pct"] is None, s["pct"] if s["pct"] is not None else 0,
                                       s["device"].lower()))
