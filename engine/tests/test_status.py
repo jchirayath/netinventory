@@ -373,7 +373,8 @@ class TestPageAndEmail(unittest.TestCase):
         with mock.patch.object(netinv, "PUBLIC_URL", "https://net.example.org"):
             body = netinv.event_email([("join", r)])[1]
         self.assertIn("https://net.example.org/?device=6A:00:00:00:00:07", body)
-        self.assertNotIn("Open:", netinv.event_email([("join", r)])[1])
+        with mock.patch.object(netinv, "PUBLIC_URL", ""):
+            self.assertNotIn("Open:", netinv.event_email([("join", r)])[1])
 
     def test_new_files_sync(self):
         self.assertEqual(sync.FILES["refresh_requests.csv"][0], "merge3")

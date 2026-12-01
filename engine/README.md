@@ -124,6 +124,7 @@ overwrites a name you set.
 ../deploy.sh user@host [--copy-credentials]                      # install/update on a Pi
 ./netinv.py backup [--list]                                      # back up now (watch does it daily)
 ./netinv.py restore YYYY-MM-DD [file ...]                        # put a day's backup back
+./netinv.py source list | on|off|resume SRC | pause SRC [1h|1d|1w] | note SRC "why"
 ../scan-jobs.sh update | auto-update on|off                      # pull main, restart the jobs
 
 # Credentials and settings
@@ -688,6 +689,29 @@ What watch does for this page, each with a setting in `~/.netinv/config`:
 
 With `public_url` set, new-device emails link to the device on that site
 (`/?device=<MAC>` opens its dialog: name, room, owner).
+
+## The Sources page
+
+The **Sources** tab lists every data source: the accounts (Tuya, Blink, Home
+Assistant, Flume, WaterGuru, ...) and the ones that need none (the gateway,
+mDNS, SSDP, Bluetooth, the internet check, Home Assistant's phone trackers,
+Kasa). For each: what it does, whether it's set up, whether it's working.
+
+- **Turn off / Turn on**: a source that's off isn't read on its schedule until
+  someone turns it back on. **Pause** turns it off for an hour, a day or a
+  week, after which it comes back by itself. **Add note** says why. An off or
+  paused source never alerts and doesn't count as failing. These are kept in
+  `sources.csv`, which syncs like the other edits, so any editor can change
+  them on any copy and the Mac picks them up at its next sync. **Check now**
+  still reads a source that is off.
+- **Set up / Edit account / Delete**: only on the Mac that scans, from its own
+  dashboard (`http://localhost:<port>/sources`). Credentials go into that Mac's
+  Keychain, exactly like `netinv set-cloud`; a blank field keeps what's stored,
+  and saving tests the source at once. Secrets are never shown again and never
+  sent to the Pi or net.aspl.net (a stored account email or URL shows only on
+  that Mac's own page). Elsewhere the page says which fields are stored, from
+  `source_setup.json`, which the Mac refreshes every 10 minutes, and how to set
+  up the rest. Delete removes the stored credentials and the source's status.
 
 ## Status / staleness
 

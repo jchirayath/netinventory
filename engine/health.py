@@ -61,6 +61,13 @@ def load(path):
         return {}
 
 
+def forget(path, source):
+    """Drop source's entry (the source was deleted)."""
+    d = load(path)
+    if d.pop(source, None) is not None:
+        store.write_text(path, json.dumps(d, indent=1, sort_keys=True))
+
+
 def record(path, source, ok, *, count=None, message="", now=None):
     """One read of `source`: ok, or failed with `message`. Returns its entry."""
     t = _iso(_now(now))
@@ -80,11 +87,14 @@ def record(path, source, ok, *, count=None, message="", now=None):
     return s
 
 
-def summary(path, now=None):
+def summary(path, now=None, off=None):
     """Every source for the page, worst first: [{source, label, state,
     last_ok, last_try, failing_since, message, count}]; state is ok,
-    failing or idle (not read in IDLE_AFTER_H)."""
+    failing, idle (not read in IDLE_AFTER_H), or off / paused for the
+    sources in `off` ({source: 'off' | 'paused'}, from sources.inactive):
+    nothing is wrong with those, they were turned off."""
     now = _now(now)
+    off = off or {}
     out = []
     for src, s in load(path).items():
         if not isinstance(s, dict):
@@ -92,24 +102,29 @@ def summary(path, now=None):
         state = s.get("state", "ok")
         tried = _parse(s.get("last_try"))
         idle_h = IDLE_AFTER.get(src, IDLE_AFTER_H)
-        if state == "ok" and tried and (now - tried).total_seconds() > idle_h * 3600:
+        if src in off:
+            state = off[src]
+        elif state == "ok" and tried and (now - tried).total_seconds() > idle_h * 3600:
             state = "idle"
         out.append({"source": src, "label": LABELS.get(src, src), "state": state,
                     "kind": KINDS.get(src, "cloud"),
                     "last_ok": s.get("last_ok", ""), "last_try": s.get("last_try", ""),
                     "failing_since": s.get("failing_since", ""),
                     "message": s.get("message", ""), "count": s.get("count")})
-    rank = {"failing": 0, "idle": 1, "ok": 2}
+    rank = {"failing": 0, "idle": 1, "ok": 2, "paused": 3, "off": 4}
     return sorted(out, key=lambda x: (rank.get(x["state"], 3), x["label"]))
 
 
-def due_alerts(path, now=None, after_h=None):
+def due_alerts(path, now=None, after_h=None, off=()):
     """Sources failing for after_h hours that haven't been alerted on; marks
-    them alerted (until they recover), so each outage alerts once."""
+    them alerted (until they recover), so each outage alerts once. Sources
+    in `off` (turned off or paused) don't alert."""
     now = _now(now)
     d = load(path)
     due = []
     for src, s in d.items():
+        if src in off:
+            continue
         since = _parse(s.get("failing_since")) if isinstance(s, dict) else None
         wait = after_h if after_h is not None else ALERT_AFTER.get(src, ALERT_AFTER_H)
         if since and not s.get("alerted") and (now - since).total_seconds() >= wait * 3600:
