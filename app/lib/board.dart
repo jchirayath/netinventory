@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'edit.dart';
+import 'sync.dart';
 import 'theme.dart';
 
 // --- Pure view logic (unit-tested without a running app) -------------------
@@ -280,18 +281,28 @@ class _RoomsTabState extends State<RoomsTab> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-          child: TextField(
-            style: const TextStyle(fontSize: 13),
-            decoration: const InputDecoration(
-              prefixIcon: Icon(Icons.search_rounded, size: 17),
-              prefixIconConstraints: BoxConstraints(
-                minWidth: 34,
-                minHeight: 30,
+          child: Row(children: [
+            Expanded(
+              child: TextField(
+                style: const TextStyle(fontSize: 13),
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.search_rounded, size: 17),
+                  prefixIconConstraints: BoxConstraints(
+                    minWidth: 34,
+                    minHeight: 30,
+                  ),
+                  hintText: 'Search rooms and devices…',
+                ),
+                onChanged: (v) => setState(() => _q = v),
               ),
-              hintText: 'Search rooms and devices…',
             ),
-            onChanged: (v) => setState(() => _q = v),
-          ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () => showSyncToApps(context, widget.api, canEdit: widget.canEdit),
+              icon: const Icon(Icons.sync_rounded, size: 16),
+              label: const Text('Sync to apps'),
+            ),
+          ]),
         ),
         const Divider(),
         Expanded(
