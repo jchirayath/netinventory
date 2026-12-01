@@ -507,12 +507,22 @@ def _resolve_arp(ips):
         arp = subprocess.run(["arp", "-an"], capture_output=True,
                              text=True, timeout=15).stdout
     except Exception:  # noqa: BLE001
-        return out
+        arp = ""
     for ln in arp.splitlines():
         a = re.search(r"\((\d+\.\d+\.\d+\.\d+)\)", ln)
         b = re.search(r"at ([0-9a-fA-F:]+) on", ln)
         if a and b:
             out[a.group(1)] = _norm_mac(b.group(1))
+    if not out:                 # Linux without net-tools (the Pi): iproute2
+        try:
+            neigh = subprocess.run(["ip", "neigh", "show"], capture_output=True,
+                                   text=True, timeout=15).stdout
+        except Exception:  # noqa: BLE001
+            neigh = ""
+        for ln in neigh.splitlines():
+            m = re.match(r"(\d+\.\d+\.\d+\.\d+) .*\blladdr ([0-9a-fA-F:]{17})\b", ln)
+            if m:
+                out[m.group(1)] = _norm_mac(m.group(2))
     return out
 
 
@@ -779,17 +789,26 @@ def blink_locate(c, sweep, only=None, wait=45, settle=90, poll=2, log=print,
     return blink_run(c, work) or []
 
 
+SMARTTHINGS_401 = ("SmartThings refused the token (401). Its personal access tokens now "
+                   "expire after 24 hours, so a new one only lasts a day; Home Assistant's "
+                   "SmartThings integration already brings these devices and their batteries "
+                   "(consider turning SmartThings off here)")
+
+
 def discover_smartthings(c):
     """SmartThings via official REST API + PAT. Returns device labels."""
     req = urllib.request.Request(
         "https://api.smartthings.com/v1/devices",
         headers={"Authorization": f"Bearer {c['token']}"})
+    # A failure raises, so it's recorded as failing (discover reports it),
+    # not as "working, 0 found".
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             data = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception as e:  # noqa: BLE001
-        print(f"  ! smartthings: {e}")
-        return []
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RuntimeError(SMARTTHINGS_401) from None
+        raise RuntimeError(f"SmartThings answered HTTP {e.code}") from None
     out = []
     for d in data.get("items", []):
         name = d.get("label") or d.get("name") or ""

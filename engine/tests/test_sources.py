@@ -669,6 +669,36 @@ class TestRemoteOutages(_Files):
         self.assertIn("seen by the Pi", sent[0][1])
 
 
+class TestSmartThingsFailure(unittest.TestCase):
+    def test_a_refused_token_is_failing_not_zero_found(self):
+        import urllib.error
+        got = []
+        err = urllib.error.HTTPError("https://api.smartthings.com/v1/devices", 401,
+                                     "Unauthorized", {}, None)
+        with mock.patch.object(connectors, "creds", return_value={"token": "old"}), \
+                mock.patch("urllib.request.urlopen", side_effect=err), \
+                mock.patch("builtins.print"):
+            items = connectors.discover(["smartthings"], report=lambda *a: got.append(a))
+        self.assertEqual(items, [])
+        src, ok, _count, msg = got[0]
+        self.assertEqual((src, ok), ("smartthings", False))
+        self.assertIn("24 hours", msg)
+
+
+class TestArpOnLinux(unittest.TestCase):
+    def test_ip_neigh_when_there_is_no_arp_command(self):
+        neigh = ("192.0.2.39 dev wlan0 lladdr 6a:00:00:00:00:0a REACHABLE\n"
+                 "192.0.2.40 dev wlan0  FAILED\n")
+
+        def run(cmd, **kw):
+            if cmd[0] == "arp":
+                raise FileNotFoundError("arp")
+            return mock.Mock(stdout=neigh)
+        with mock.patch("subprocess.Popen"), mock.patch("subprocess.run", side_effect=run):
+            got = connectors._resolve_arp({"192.0.2.39", "192.0.2.40"})
+        self.assertEqual(got, {"192.0.2.39": "6A:00:00:00:00:0A"})
+
+
 class TestHubPages(_Files):
     node = "hub"
 

@@ -361,7 +361,7 @@ class TestSuggest(unittest.TestCase):
         master = {
             "AA:BB:CC:00:00:01": row("QNAP NAS", "AA:BB:CC:00:00:01"),
             "AA:BB:CC:00:00:02": row("Jacob's Mac Studio", "AA:BB:CC:00:00:02"),
-            "AA:BB:CC:00:00:03": row("Anshul's MacBook Pro", "AA:BB:CC:00:00:03"),
+            "AA:BB:CC:00:00:03": row("Sam's MacBook Pro", "AA:BB:CC:00:00:03"),
             "AA:BB:CC:00:00:04": row("Front Door Camera", "AA:BB:CC:00:00:04",
                                      apps="blink=Front Door"),
             "AA:BB:CC:00:00:05": row("Wifi Smart Lock", "AA:BB:CC:00:00:05"),
@@ -379,7 +379,7 @@ class TestSuggest(unittest.TestCase):
             master, rds, [mon("Wifi Smart Lock")], self_macs={"AA:BB:CC:00:00:02"})}
         self.assertEqual(got["QNAP NAS"]["OfflineAfter"], "30m")
         self.assertNotIn("Jacob's Mac Studio", got)         # this machine
-        self.assertNotIn("Anshul's MacBook Pro", got)       # laptop
+        self.assertNotIn("Sam's MacBook Pro", got)       # laptop
         self.assertNotIn("Wifi Smart Lock", got)            # already monitored
         self.assertNotIn("Old NAS", got)                    # defunct
         self.assertNotIn("Echo Dot with clock", got)        # 'clock' is not a lock
