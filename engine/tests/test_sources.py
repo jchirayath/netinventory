@@ -759,6 +759,80 @@ class TestEmailWhoTells(_Files):
         ha.assert_called_once_with(do_email=True)
 
 
+class TestSyncRace(unittest.TestCase):
+    """A write on the other copy during a sync's round trip is never
+    overwritten with the older merge: the import is refused, and run again."""
+
+    def test_a_write_mid_sync_is_kept(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            def put(d, entry):
+                with open(os.path.join(d, "nodes.json"), "w") as f:
+                    json.dump(entry, f)
+            put(a, {"scanner": {"at": "2026-12-01T10:00:00"}})
+            put(b, {"hub": {"at": "2026-12-01T10:00:00", "email": False}})
+
+            class Racy(sync.LocalTarget):
+                raced = False
+
+                def export(self):
+                    got = super().export()
+                    if not Racy.raced:          # the Pi writes while we merge
+                        Racy.raced = True
+                        put(b, {"hub": {"at": "2026-12-01T10:05:00", "email": True}})
+                    return got
+            t = Racy(b)
+            with self.assertRaises(sync.Conflict):
+                sync.sync(a, t, log=lambda m: None, scanner=True)
+            sync.sync(a, t, log=lambda m: None, scanner=True)      # again: in step
+            for d in (a, b):
+                got = json.load(open(os.path.join(d, "nodes.json")))
+                self.assertTrue(got["hub"]["email"], d)
+                self.assertIn("scanner", got)
+
+    def test_ssh_target_conflict_and_an_older_copy(self):
+        t = sync.SshTarget("pi@192.0.2.4", "/opt/x")
+        t._seen = {"nodes.json": "abc"}
+        with mock.patch.object(t, "_run", side_effect=RuntimeError(
+                "ssh pi@192.0.2.4: CONFLICT: nodes.json")):
+            with self.assertRaises(sync.Conflict):
+                t.import_({"nodes.json": "{}"})
+        calls = []
+
+        def old_copy(sub, stdin=None):
+            calls.append(json.loads(stdin))
+            if sync.GUARDED in calls[-1]:
+                raise RuntimeError("ssh pi@192.0.2.4: ValueError: refusing to write '__guarded__'")
+            return ""
+        with mock.patch.object(t, "_run", side_effect=old_copy):
+            t.import_({"nodes.json": "{}"})
+        self.assertEqual(calls[0]["expect"], {"nodes.json": "abc"})
+        self.assertEqual(calls[1], {"nodes.json": "{}"})          # the old way
+
+    def test_the_receiving_side_refuses_a_stale_merge(self):
+        import subprocess
+        engine = os.path.dirname(HERE)
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "nodes.json"), "w") as f:
+                f.write('{"hub": 1}')
+            now = sync.fingerprint('{"hub": 1}')
+            env = dict(os.environ, NETINV_HOME=d, HOME=d)
+
+            def run(body):
+                return subprocess.run([sys.executable, "netinv.py", "sync-import"], cwd=engine,
+                                      input=json.dumps(body), capture_output=True, text=True,
+                                      env=env, timeout=60)
+            r = run({sync.GUARDED: 1, "files": {"nodes.json": "{}"},
+                     "expect": {"nodes.json": "stale"}})
+            self.assertEqual(r.returncode, 3)
+            self.assertIn("CONFLICT: nodes.json", r.stderr)
+            self.assertEqual(open(os.path.join(d, "nodes.json")).read(), '{"hub": 1}')
+            r = run({sync.GUARDED: 1, "files": {"nodes.json": "{}"}, "expect": {"nodes.json": now}})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(open(os.path.join(d, "nodes.json")).read(), "{}")
+            self.assertEqual(run({"nodes.json": "[]"}).returncode, 0)       # an older copy's
+            self.assertEqual(open(os.path.join(d, "nodes.json")).read(), "[]")
+
+
 class TestHubPages(_Files):
     node = "hub"
 

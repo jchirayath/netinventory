@@ -243,17 +243,33 @@ def import_dir(data_dir, files):
         store.write_text(os.path.join(data_dir, name), text)
 
 
+# An import that says what it expects each file to be (the fingerprints of
+# the export it merged from): the other copy refuses it (Conflict) if any of
+# those files changed in the meantime, so a write made there during the round
+# trip (the Pi's sources service, every few minutes) is never overwritten with
+# the older merge. A copy too old to know this refuses the marker as an
+# unknown file; then the import goes the old way.
+GUARDED = "__guarded__"
+
+
+def _fingerprints(files):
+    return {n: fingerprint(f.get("text", "")) for n, f in files.items()}
+
+
 class LocalTarget:
     """Another data directory on this machine (a second copy, or tests)."""
 
     def __init__(self, path):
         self.path, self.label = os.path.abspath(path), os.path.abspath(path)
+        self._seen = {}
 
     def export(self):
-        return export_dir(self.path)
+        got = export_dir(self.path)
+        self._seen = _fingerprints(got)
+        return got
 
     def import_(self, files):
-        import_dir(self.path, files)
+        agent_import(self.path, files, {n: self._seen.get(n, "") for n in files})
 
 
 class SshTarget:
@@ -267,6 +283,7 @@ class SshTarget:
             raise ValueError(f"bad ssh host {host!r}")
         self.host, self.path, self.label = host, path, f"{host}:{path}"
         self.key = os.path.expanduser(key) if key else ""
+        self._seen = {}
 
     def _run(self, sub, stdin=None):
         engine = shlex.quote(self.path.rstrip("/") + "/engine")
@@ -281,10 +298,23 @@ class SshTarget:
         return r.stdout
 
     def export(self):
-        return json.loads(self._run("sync-export"))
+        got = json.loads(self._run("sync-export"))
+        self._seen = _fingerprints(got)
+        return got
 
     def import_(self, files):
-        self._run("sync-import", stdin=json.dumps(files))
+        body = {GUARDED: 1, "files": files,
+                "expect": {n: self._seen.get(n, "") for n in files}}
+        try:
+            self._run("sync-import", stdin=json.dumps(body))
+        except RuntimeError as e:
+            m = re.search(r"CONFLICT: (\S+)", str(e))
+            if m:
+                raise Conflict(m.group(1)) from None
+            if f"refusing to write {GUARDED!r}" in str(e):   # an older copy
+                self._run("sync-import", stdin=json.dumps(files))
+                return
+            raise
 
 
 def _read(path, missing=""):
