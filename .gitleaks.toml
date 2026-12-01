@@ -1,0 +1,7 @@
+# gitleaks (the CI leak-check job): its default rules, minus false alarms.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "CocoaPods lock files: package checksums (flutter_web_auth_2's name trips generic-api-key)"
+paths = ['''(^|/)Podfile\.lock$''']
