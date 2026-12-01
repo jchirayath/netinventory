@@ -949,7 +949,27 @@ def same_vendor(a, b):
     return bool(a and b) and (a in b or b in a)
 
 
-def merge(master, sightings):
+# A poll that finds well under this share of the devices online before it
+# (and at least PARTIAL_MIN of them were) saw only part of the network: a
+# sweep skipped, the gateway listing just its own clients. It records who
+# it saw but marks nobody as gone, so histories and offline alerts aren't
+# fed made-up departures. watch accepts the drop after PARTIAL_POLLS such
+# polls in a row (a real mass departure, a power cut).
+PARTIAL_SHARE = 0.6
+PARTIAL_MIN = 10
+PARTIAL_POLLS = 3
+
+
+def is_partial(was_online, now_online):
+    """True when a poll saw too few of the devices that were online."""
+    return was_online >= PARTIAL_MIN and now_online < PARTIAL_SHARE * was_online
+
+
+def merge(master, sightings, guard=True):
+    """Fold one poll's sightings into master; returns the MACs online now.
+    guard: when the poll looks partial (is_partial), devices it didn't see
+    keep their status, and merge.partial is set for the caller to report."""
+    was_online = sum(1 for r in master.values() if r.get("Status") == "online")
     # The gateway is authoritative for online/offline when it ran: the local
     # ARP cache keeps stale entries, so a device the router lists as offline is
     # offline even if it lingers in ARP.
@@ -1003,7 +1023,7 @@ def merge(master, sightings):
         elif s["online"]:
             scan_seen.add(mac)
 
-    seen_now = set()
+    online_now = {}
     for mac, row in master.items():
         if mac in router_online:
             online = True
@@ -1017,14 +1037,21 @@ def merge(master, sightings):
             online = True           # on the wire but unknown to the gateway
         else:
             online = False
-        if online:
+        online_now[mac] = online
+    merge.partial = guard and is_partial(was_online, sum(online_now.values()))
+    seen_now = set()
+    for mac, row in master.items():
+        if online_now[mac]:
             row["Status"] = "online"
             row["LastSeen"] = dt.date.today().isoformat()   # not TODAY: a watch runs for days
             row["Forgotten"] = ""        # forgotten, but it came back: show it again
             seen_now.add(mac)
-        else:
+        elif not (merge.partial and row["Status"] == "online"):
             row["Status"] = stale_status(row["LastSeen"], is_guest(row))
     return seen_now
+
+
+merge.partial = False
 
 
 def poll_is_blind(sightings):
@@ -2192,6 +2219,9 @@ def cmd_update(args):
 
     before_status = {m: r["Status"] for m, r in master.items()}
     seen = merge(master, sightings)
+    if merge.partial:
+        print(f"  ! this scan saw only {len(seen)} of the devices online before it: "
+              "marking nobody as gone (run with a full sweep to check them)")
     filled = enrich_vendors(master)
     if filled:
         print(f"  filled {filled} vendor(s) via OUI lookup")
@@ -2246,6 +2276,7 @@ def cmd_watch(args):
         listener = JoinListener(TRAFFIC_VIA, SYNC_KEY)
         print(f"  listening for DHCP/ARP joins on {TRAFFIC_VIA}")
     n = 0
+    partial_streak = 0
     while True:
         n += 1
         if listener:
@@ -2277,7 +2308,18 @@ def cmd_watch(args):
             warn(f"poll #{n}: the scan heard nothing on {SUBNET}; presence left unchanged")
             seen = set()
         else:
-            seen = merge(master, sightings)
+            # A drop that lasts PARTIAL_POLLS polls is real: accept it.
+            seen = merge(master, sightings, guard=partial_streak + 1 < PARTIAL_POLLS)
+            partial = merge.partial
+            if partial:
+                partial_streak += 1
+                warn(f"poll #{n}: saw only {len(seen)} devices, far fewer than were online; "
+                     f"marking nobody as gone ({partial_streak}/{PARTIAL_POLLS})")
+            elif is_partial(sum(1 for v in before_status.values() if v == "online"), len(seen)):
+                warn(f"poll #{n}: still few devices after {PARTIAL_POLLS} polls; accepting it")
+                partial_streak = 0
+            else:
+                partial_streak = 0
             auto_name(master)
             save_master(master, base)
             write_reports(master)
@@ -2290,7 +2332,7 @@ def cmd_watch(args):
                 email_events(master, new, changes, long_absent(back, before_seen))
         if not args.no_monitor:
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
-                         lan_checked=not blind)
+                         lan_checked=not (blind or merge.partial))
         if traffic_every and not args.once and time.time() - last_traffic >= traffic_every:
             last_traffic = time.time()
             threading.Thread(target=traffic_refresh, daemon=True).start()

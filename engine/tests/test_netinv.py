@@ -106,7 +106,7 @@ class TestStatus(unittest.TestCase):
     def test_guest_is_an_unnamed_short_visit(self):
         visit = {"Device": "", "FirstSeen": "2026-11-25T19:41:00", "LastSeen": "2026-11-26"}
         self.assertTrue(netinv.is_guest(visit))
-        self.assertFalse(netinv.is_guest(dict(visit, Device="Kirti's iPhone")))   # named: yours
+        self.assertFalse(netinv.is_guest(dict(visit, Device="Sam's iPhone")))   # named: yours
         self.assertFalse(netinv.is_guest(dict(visit, FirstSeen="2026-07-14")))    # keeps coming back
         self.assertFalse(netinv.is_guest(dict(visit, FirstSeen="")))              # no history to go on
 
@@ -811,6 +811,22 @@ class TestPresence(unittest.TestCase):
         netinv.merge(master, [dict(seen, vendor="Roku, Inc.", source="ssdp")])
         self.assertEqual(master[mac]["Vendor"], "Roku, Inc.")
 
+    def test_a_partial_poll_marks_nobody_gone(self):
+        macs = [f"AA:BB:CC:00:01:{i:02X}" for i in range(20)]
+        master = {m: self.row(m, "online") for m in macs}
+        saw = lambda ms: [{"mac": m, "ip": "", "hostname": "", "vendor": "",  # noqa: E731
+                           "online": True, "source": "scan"} for m in ms]
+        seen = netinv.merge(master, saw(macs[:8]))           # 8 of 20: partial
+        self.assertTrue(netinv.merge.partial)
+        self.assertEqual(len(seen), 8)
+        self.assertTrue(all(r["Status"] == "online" for r in master.values()))
+        netinv.merge(master, saw(macs[:15]))                 # 15 of 20: a normal poll
+        self.assertFalse(netinv.merge.partial)
+        self.assertEqual(sum(r["Status"] == "online" for r in master.values()), 15)
+        master = {m: self.row(m, "online") for m in macs}
+        netinv.merge(master, saw(macs[:8]), guard=False)     # watch accepting a lasting drop
+        self.assertEqual(sum(r["Status"] == "online" for r in master.values()), 8)
+
     def test_event_email_shows_what_changed(self):
         r = self.row("AA:BB:CC:00:00:02", "online", Device="Doorbell")
         subject, body = netinv.event_email(
@@ -1383,10 +1399,10 @@ class TestLinkPairs(_ServerCase):
 
     def setUp(self):
         self.master = {}
-        for mac, ip, link, dev in (("D4:A2:CD:FF:4E:A3", "10.0.0.44", "Ethernet", "Dell GEV"),
-                                   ("04:F0:EE:A1:4B:22", "10.0.0.199", "Wi-Fi 5 GHz", "")):
+        for mac, ip, link, dev in (("00:00:5E:00:53:20", "10.0.0.44", "Ethernet", "Office Desktop"),
+                                   ("00:00:5E:00:53:21", "10.0.0.199", "Wi-Fi 5 GHz", "")):
             r = {k: "" for k in netinv.FIELDS}
-            r.update(MAC=mac, IP=ip, Link=link, Device=dev, Hostname="GCHM2KC4E", Status="online")
+            r.update(MAC=mac, IP=ip, Link=link, Device=dev, Hostname="DESKTOP-TEST1", Status="online")
             self.master[mac] = r
         self.saved = []
         for name, fn in (("load_master", lambda: {k: dict(v) for k, v in self.master.items()}),
@@ -1400,21 +1416,21 @@ class TestLinkPairs(_ServerCase):
     def test_pairs_suggests_the_shared_name(self):
         p = json.loads(self.get("/api/pairs"))
         self.assertEqual(len(p), 1)
-        self.assertEqual(p[0]["name"], "Dell GEV")
+        self.assertEqual(p[0]["name"], "Office Desktop")
         self.assertEqual(p[0]["confidence"], "strong")      # wired + Wi-Fi
         self.assertEqual(sorted(p[0]["macs"]), sorted(self.master))
 
     def test_link_names_every_mac(self):
-        code, j = self.post("/api/name", {"macs": list(self.master), "name": "Dell GEV"})
+        code, j = self.post("/api/name", {"macs": list(self.master), "name": "Office Desktop"})
         self.assertEqual(code, 200)
-        self.assertEqual({r["Device"] for r in self.saved[-1].values()}, {"Dell GEV"})
+        self.assertEqual({r["Device"] for r in self.saved[-1].values()}, {"Office Desktop"})
 
     def test_link_is_all_or_nothing(self):
-        code, _ = self.post("/api/name", {"macs": ["04:F0:EE:A1:4B:22", "AA:AA:AA:AA:AA:AA"],
-                                          "name": "Dell GEV"})
+        code, _ = self.post("/api/name", {"macs": ["00:00:5E:00:53:21", "AA:AA:AA:AA:AA:AA"],
+                                          "name": "Office Desktop"})
         self.assertEqual(code, 404)
         self.assertEqual(self.saved, [])
-        self.assertEqual(self.post("/api/name", {"macs": "04:F0:EE:A1:4B:22", "name": "x"})[0], 400)
+        self.assertEqual(self.post("/api/name", {"macs": "00:00:5E:00:53:21", "name": "x"})[0], 400)
 
 
 if __name__ == "__main__":

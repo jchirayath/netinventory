@@ -512,7 +512,7 @@ def new_row(master_row, room):
 
 
 # Curly and straight quotes count as the same: a Mac reports
-# "Jacob’s Mac Studio", a person types "Jacob's Mac Studio".
+# "Alex’s Mac Studio", a person types "Alex's Mac Studio".
 _QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
 
 
