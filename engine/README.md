@@ -726,6 +726,18 @@ another node goes into `source_results.json` and its status into
 and the scanner merges the names and feeds the monitors from them exactly as
 if it had read them itself. A result older than 6 hours is ignored.
 
+### Traffic
+
+The Traffic page says which copy takes the samples, by name and home address
+(never an ssh user), how it captures and how often, and changes it (the same
+as Traffic's Runs on here). The Mac starts each capture on the Pi over ssh
+and analyses it itself; the Pi captures and analyses on its own with
+`traffic_via = sudo`, so samples keep coming while the Mac sleeps. Run now on
+a copy that doesn't capture asks the one that does.
+
+Every page works at phone width, and edits made on any copy (the website
+from anywhere, the Mac at home) reach the others within minutes.
+
 Which node a process is comes from `node` in its config (`NETINV_NODE`), else:
 a `sync_target` makes it the scanner, an `agent_url` the hub, and an agent
 token alone the hub when it has an address on the home network, else web.
@@ -740,8 +752,13 @@ An account lives on the node that runs the source, in that node's Keychain
 
 - **the Mac**: Set up here on its own dashboard (`http://localhost:<port>/sources`),
   or `netinv set-cloud`;
-- **the Pi**: **Copy to the Pi** on the Mac's dashboard stores the Mac's
-  account on the Pi over the sync's ssh link (`creds-import`, piped);
+- **the Pi**: on net.aspl.net, signed in as an editor: **Set up on the Pi**
+  sends it through the website, which holds it in memory only (never on
+  disk, never in a synced file, at most 10 minutes) until the Pi's sources
+  service collects it over the agent's HTTPS link and token
+  (`POST /api/agent/creds`), stores it and tries it; the card says when it
+  has. Or **Copy to the Pi** on the Mac's dashboard (`creds-import` over the
+  sync's ssh link);
 - **the website**: Set up here, signed in as an editor.
 
 A blank field keeps what's stored, and saving tests the source at once.

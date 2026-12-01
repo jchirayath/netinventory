@@ -513,6 +513,106 @@ class TestWebGuards(_Files):
             self.assertEqual(netinv._infer_node(), "hub")
 
 
+class TestRelay(_ServerCase):
+    """Accounts typed on the website for the Pi: held in memory, collected
+    by the Pi over the agent's link, then forgotten."""
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        files_in(self, self._td.name, "web")
+        m = mock.patch.object(netinv, "agent_token", return_value="agent-tok")
+        m.start()
+        self.addCleanup(m.stop)
+
+    def test_typed_on_the_website_collected_by_the_pi(self):
+        hdr = {"X-Auth-Request-Email": "alex@example.com", "X-Auth-Request-Groups": "editors",
+               "X-Forwarded-For": "10.0.0.5"}
+        self.start(local=False, editors="editors", trusted="127.0.0.1")
+        body = {"source": "tuya", "node": "hub",
+                "fields": {"access_id": "id1", "access_secret": "s3c", "region": "us"}}
+        self.assertEqual(self.post("/api/source-credentials", body)[0], 403)      # not an editor
+        self.assertEqual(self.post("/api/source-credentials", body, hdr),
+                         (202, {"relayed": True, "to": "the Pi"}))
+        self.assertEqual(self.post("/api/source-credentials",
+                                   {"source": "tuya", "node": "hub", "fields": {"nope": "1"}},
+                                   hdr)[0], 400)
+        src = {s["source"]: s for s in json.loads(self.get("/api/sources", hdr))["sources"]}
+        self.assertEqual(src["tuya"]["relay"]["state"], "waiting")
+        self.assertNotIn("s3c", self.get("/api/sources", hdr))
+        for d in os.listdir(self._td.name):                  # never on disk
+            if os.path.isfile(os.path.join(self._td.name, d)):
+                self.assertNotIn("s3c", open(os.path.join(self._td.name, d)).read(), d)
+        # the Pi: only with the agent token
+        self.assertIn(self.post("/api/agent/creds", {"op": "take"})[0], (401, 403))
+        code, got = self.post("/api/agent/creds", {"op": "take"},
+                              {"Authorization": "Bearer agent-tok"})
+        self.assertEqual(code, 200)
+        self.assertEqual(got["items"][0]["fields"]["access_secret"], "s3c")
+        self.assertEqual(self.post("/api/agent/creds", {"op": "take"},
+                                   {"Authorization": "Bearer agent-tok"})[1], {"items": []})
+        src = {s["source"]: s for s in json.loads(self.get("/api/sources", hdr))["sources"]}
+        self.assertEqual(src["tuya"]["relay"]["state"], "taken")
+
+
+class TestRelayRules(_Files):
+    node = "hub"
+
+    def test_relay_check(self):
+        self.assertEqual(netinv.relay_check("smartthings", {"token": " t "}, set()), {"token": "t"})
+        with self.assertRaises(ValueError):
+            netinv.relay_check("waterguru", {"url": "https://x"}, set())     # token needed
+        # the Pi holds both: a new address needs the token again
+        with self.assertRaises(ValueError):
+            netinv.relay_check("waterguru", {"url": "https://y"}, {"url", "token"})
+        self.assertEqual(netinv.relay_check("waterguru", {"token": "n"}, {"url", "token"}),
+                         {"token": "n"})
+        with self.assertRaises(ValueError):
+            netinv.relay_check("waterguru", {}, {"url", "token"})
+
+    def test_the_pi_collects_stores_and_tries(self):
+        import io
+        items = {"items": [
+            {"source": "flume", "op": "set", "by": "alex@example.com",
+             "fields": {"client_id": "c", "client_secret": "s", "username": "u", "password": "p"}},
+            {"source": "waterguru", "op": "set", "by": "x", "fields": {"url": "https://ph"}}]}
+
+        class Opener:
+            def open(self, req, timeout=None):
+                Opener.req = req
+                return io.BytesIO(json.dumps(items).encode())
+        with mock.patch.object(netinv, "AGENT_URL", "https://net.example.org"), \
+                mock.patch.object(netinv, "agent_token", return_value="agent-tok"), \
+                mock.patch.object(sync, "agent_opener", return_value=Opener()), \
+                mock.patch.object(netinv, "refresh_source") as rs, mock.patch("builtins.print"):
+            self.assertEqual(netinv.relay_take(), 1)
+        self.assertEqual(Opener.req.full_url, "https://net.example.org/api/agent/creds")
+        self.assertEqual(Opener.req.get_header("Authorization"), "Bearer agent-tok")
+        self.assertEqual(connectors.creds("flume")["password"], "p")
+        rs.assert_called_once_with("flume")
+        self.assertIn("wasn't stored",
+                      health.load(netinv.SOURCE_HEALTH)["waterguru"]["message"])
+
+
+class TestTrafficPlace(_Files):
+    def test_the_page_says_who_captures_and_how(self):
+        sources.update(netinv.SOURCES_CSV, "traffic", runs_on="hub")
+        sources.put_node(dict(CAN_ALL, host="homehub", ip="192.0.2.4",
+                              capture="captures on this machine (sudo)", traffic_every="1h"),
+                         node="hub")
+        with mock.patch.object(netinv, "TRAFFIC_JSON", self.p("traffic.json")):
+            t = netinv.api_traffic()
+        w = {x["node"]: x for x in t["places"]}
+        self.assertEqual((t["runs_on"], t["runs_on_label"]), ("hub", "the Pi"))
+        self.assertEqual((w["hub"]["host"], w["hub"]["ip"]), ("homehub", "192.0.2.4"))
+        self.assertTrue(t["can_run"])
+        self.assertEqual(t["every"], "1h")
+        self.assertFalse(w["web"]["can"])
+        with mock.patch.object(netinv, "TRAFFIC_VIA", "pi@192.0.2.4"):
+            self.assertNotIn("pi@", netinv._capture_how())
+        with mock.patch.object(netinv, "TRAFFIC_VIA", "sudo"):
+            self.assertEqual(netinv._capture_how(), "captures on this machine (sudo)")
+
+
 class TestPage(unittest.TestCase):
     def test_sources_tab_badge_and_page_script(self):
         import shutil
@@ -522,8 +622,10 @@ class TestPage(unittest.TestCase):
         self.assertIn("id=navbad", html)                     # the Status tab's count
         self.assertNotIn("loadHealth", netinv._DASHBOARD)    # off the Devices page now
         self.assertNotIn("__WRITABLE__", html)
+        pages = html + "".join(netinv.render_page(getattr(netinv, p), "x", writable=True)
+                               for p in ("_TRAFFIC_PAGE", "_STATUS_PAGE", "_DASHBOARD"))
         if shutil.which("node"):                 # a Python escape can break a JS string
-            for sc in html.split("<script>")[1:]:
+            for sc in pages.split("<script>")[1:]:
                 with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
                     f.write(sc.split("</script>")[0])
                 self.addCleanup(os.remove, f.name)
