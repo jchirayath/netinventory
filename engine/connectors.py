@@ -234,9 +234,16 @@ TOKEN_NAMES = {"blink": ".netinv_blink.json", "govee-app": ".netinv_govee.json"}
 def token_path(provider):
     """Where provider's cached login token lives. A token an older copy left
     in ~ is moved here the first time; if it can't be (a read-only ~), it is
-    read where it is."""
-    new = os.path.join(os.path.dirname(_cred_file()), f"{provider}-token.json")
-    legacy = os.path.expanduser("~/" + TOKEN_NAMES[provider])
+    read where it is. Only the known providers: the names are constants,
+    never built from what a caller passed."""
+    if provider == "blink":
+        name, old = "blink-token.json", ".netinv_blink.json"
+    elif provider == "govee-app":
+        name, old = "govee-app-token.json", ".netinv_govee.json"
+    else:
+        raise ValueError(f"no login token for {provider!r}")
+    new = os.path.join(os.path.dirname(_cred_file()), name)
+    legacy = os.path.join(os.path.expanduser("~"), old)
     if not os.path.exists(new) and os.path.exists(legacy):
         try:
             os.makedirs(os.path.dirname(new), mode=0o700, exist_ok=True)

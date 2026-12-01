@@ -189,6 +189,30 @@ class Api {
   Future<List<dynamic>> people() async =>
       (await _get('/api/people')) as List<dynamic>;
 
+  // The Status tab: how each source is doing, and the Sources view.
+  Future<Map<String, dynamic>> status() async =>
+      (await _get('/api/status')) as Map<String, dynamic>;
+  Future<Map<String, dynamic>> sources() async =>
+      (await _get('/api/sources')) as Map<String, dynamic>;
+
+  /// Check a source now ('*': every copy reads all of its); 202 = asked.
+  Future<WriteResult> refresh(String source) => _post('/api/refresh', {'source': source});
+
+  /// Turn a source on or off, pause it ('1h', '1d', '1w'; '' resumes), pick
+  /// the copy that runs it ('' for Email alerts: each copy sends its own).
+  Future<WriteResult> sourceSet(String source, {bool? enabled, String? pause, String? runsOn, String? note}) =>
+      _post('/api/source-set', {
+        'source': source,
+        'enabled': ?enabled,
+        'pause': ?pause,
+        'runs_on': ?runsOn,
+        'note': ?note,
+      });
+
+  /// Store an account on `node` (the website itself, or the Pi through it: 202).
+  Future<WriteResult> sourceCredentials(String source, Map<String, String> fields, String node) =>
+      _post('/api/source-credentials', {'source': source, 'fields': fields, 'node': node});
+
   /// Name several MACs as one device (all or nothing).
   Future<WriteResult> linkMacs(List<String> macs, String name) =>
       _post('/api/name', {'macs': macs, 'name': name});

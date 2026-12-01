@@ -1616,7 +1616,13 @@ def outbox_pass():
             warn(f"email: dropped undeliverable \"{r['Subject']}\" from {r['Created']}")
             gone.add(r["Id"])
             continue
-        ok, msg = send_smtp(r["Subject"], r["Body"], dict(s, to=r.get("To") or s.get("to")))
+        # Only the copies themselves write outbox.csv (no page or app call
+        # does), so its recipient is theirs; still, one plain address or
+        # this copy's own setting, never a list someone slipped in.
+        to = (r.get("To") or "").strip()
+        if not re.fullmatch(r"[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[^@\s,;<>\"']+", to):
+            to = s.get("to")
+        ok, msg = send_smtp(r["Subject"], r["Body"], dict(s, to=to))
         if ok:
             gone.add(r["Id"])
         else:
