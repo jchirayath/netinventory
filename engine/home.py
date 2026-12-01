@@ -173,11 +173,53 @@ def load_apps(path):
 # (a quantified group like '(a+)+' or '(a|ab)*', a back-reference, a
 # lookaround) is refused. None is needed to name a brand.
 MATCH_HAY_MAX = 512
-_RISKY_RE = re.compile(r"\)[*+?{]|\\[1-9]|\(\?[=!<]")
+
+
+def _risky(pattern):
+    """Whether a pattern can take more than linear time. Decided on the
+    pattern as Python parses it, not its text (verbose mode, comments and
+    named groups can't hide anything): a repeat (more than once) holding
+    another repeat or a choice, a back-reference, a lookaround."""
+    try:
+        import re._parser as sre        # Python 3.11+
+    except ImportError:                 # 3.10
+        import sre_parse as sre
+    try:
+        tree = sre.parse(pattern or "")
+    except re.error:
+        return False                    # invalid: refused (or not run) elsewhere
+    consts = sre._constants if hasattr(sre, "_constants") else __import__("sre_constants")
+    repeats = (consts.MAX_REPEAT, consts.MIN_REPEAT)
+    bad = (consts.GROUPREF, consts.GROUPREF_EXISTS, consts.ASSERT, consts.ASSERT_NOT)
+
+    def walk(items, in_repeat):
+        for op, av in items:
+            if op in bad:
+                return True
+            if op in repeats:
+                lo, hi, sub = av
+                many = hi is consts.MAXREPEAT or hi > 1
+                if in_repeat and many:
+                    return True
+                if walk(sub, in_repeat or many):
+                    return True
+            elif op is consts.BRANCH:
+                if in_repeat:
+                    return True
+                if any(walk(alt, in_repeat) for alt in av[1]):
+                    return True
+            elif op is consts.SUBPATTERN:
+                if walk(av[-1], in_repeat):
+                    return True
+            elif op in (consts.ATOMIC_GROUP,) if hasattr(consts, "ATOMIC_GROUP") else ():
+                if walk(av, in_repeat):
+                    return True
+        return False
+    return walk(tree, False)
 
 
 def _match(pattern, hay):
-    if _RISKY_RE.search(pattern or ""):   # a hand-edited apps.csv: never run one
+    if _risky(pattern):                 # a hand-edited apps.csv: never run one
         return False
     try:
         return bool(pattern) and re.search(pattern, hay[:MATCH_HAY_MAX]) is not None
@@ -226,7 +268,7 @@ def _app_fields(label, portal, match):
         raise ValueError("portal must be an http(s):// address, 'local', or blank")
     if len(match) > 200:
         raise ValueError("match is longer than 200 characters")
-    if _RISKY_RE.search(match):
+    if _risky(match):
         raise ValueError("match can't use a repeated group, a back-reference or a lookaround "
                          "(they can make matching hang); list the names with | instead")
     try:

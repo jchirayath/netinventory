@@ -180,6 +180,9 @@ class _StatusTabState extends State<StatusTab> {
                   onPressed: () => _write(widget.api.refresh('*'), 'Asked every copy to read its sources'),
                   child: const Text('Refresh all')),
       ]),
+      if ('${st['version'] ?? ''}'.isNotEmpty)
+        Text('${nodeName('${st['node'] ?? ''}').replaceFirst('the ', 'The ')} runs version ${st['version']}',
+            style: TextStyle(fontSize: 11.5, color: Brand.offline)),
       const SizedBox(height: 6),
       for (final s in sources) _healthRow(s, now),
       const SizedBox(height: 10),

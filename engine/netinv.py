@@ -5927,6 +5927,9 @@ header.top{display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap;padding:1
 .brand svg{display:block;border-radius:7px}
 .brand b{color:var(--accent);font-weight:600}
 nav.tabs{display:flex;gap:2px;flex-wrap:wrap}
+header.top .ver{margin-left:auto;font:11.5px ui-monospace,Menlo,monospace;color:var(--muted);text-decoration:none;
+ border:1px solid var(--line);border-radius:6px;padding:1px 6px;white-space:nowrap}
+header.top .ver:hover{color:var(--accent);border-color:var(--accent)}
 nav.tabs a{color:var(--muted);text-decoration:none;padding:6px 11px;border-radius:7px}
 nav.tabs a:hover{color:var(--text);background:var(--surface)}
 nav.tabs a.on{color:var(--accent);background:rgba(45,212,191,.12)}
@@ -5967,7 +5970,8 @@ code{background:var(--surface-2);color:var(--accent-soft)}
 
 _PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"), ("people", "people", "People"),
               ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"),
-              ("sources", "sources", "Sources"), ("status", "status", "Status"))
+              ("sources", "sources", "Sources"), ("status", "status", "Status"),
+              ("help", "help", "Help"))
 
 
 def render_page(page, active, writable=False, ro_note=None):
@@ -5985,8 +5989,13 @@ def render_page(page, active, writable=False, ro_note=None):
              "const n=H.filter(h=>h.state=='failing'||h.state=='idle').length,b=document.getElementById('navbad');"
              "if(n&&b){b.textContent=n;b.title=n+' data source'+(n>1?'s':'')+' failing or out of date';"
              "b.hidden=false}}catch(e){}})()</script>")
+    # which code this copy runs, on every page (Status explains the rest)
+    import html as _h
+    ver = _h.escape(running_version() or "")
+    ver = (f'<a class=ver href="status" title="the version this copy ({_h.escape(node_label(NODE))}) '
+           f'runs; Status says whether it is the latest">{ver}</a>' if ver else "")
     header = (f'<header class=top><a class=brand href="./">{_logo(30)}'
-              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav></header>{badge}')
+              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav>{ver}</header>{badge}')
     html = (page.replace("__THEME__", _THEME_CSS)
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)
@@ -6696,6 +6705,106 @@ $('q').addEventListener('input',render);
 async function load(){S=await (await fetch('api/sources')).json();if(!$('dlg').open)render()}
 load();setInterval(load,30000)</script>"""
 
+
+# Help: the repo's own docs, rendered in the page as DOM nodes (never as an
+# HTML string, so a doc can't inject markup); links only to http(s), in-page
+# anchors and the other help pages.
+_HELP_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory help</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+.docs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px}
+.docs a{border:1px solid var(--line);border-radius:6px;padding:4px 10px;text-decoration:none;color:var(--muted);font-size:13px}
+.docs a.on{color:var(--accent);border-color:var(--accent)}
+#doc{max-width:56rem;line-height:1.55;font-size:14px}
+#doc h1{font-size:1.4rem}#doc h2{font-size:1.15rem;margin-top:1.6em;border-bottom:1px solid var(--line);padding-bottom:4px}
+#doc h3{font-size:1rem;margin-top:1.3em}#doc h4{font-size:.95rem}
+#doc code{font-size:12.5px;background:var(--surface-2);border-radius:4px;padding:0 4px}
+#doc pre{background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow-x:auto}
+#doc pre code{background:none;padding:0}
+#doc table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}
+#doc th,#doc td{border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}
+#doc blockquote{border-left:3px solid var(--line);margin:0;padding:2px 12px;color:var(--muted)}
+#doc a{color:var(--accent)}
+.mut{color:var(--muted)}
+__THEME__</style>
+<h1>Help</h1>
+<div class=docs id=docs></div>
+<div id=doc class=mut>loading…</div>
+<script>
+const $=id=>document.getElementById(id);
+function h(tag,attrs,...kids){const e=document.createElement(tag);
+ for(const [k,v] of Object.entries(attrs||{}))if(v!=null)e.setAttribute(k,v);
+ for(const k of kids.flat())e.append(k instanceof Node?k:String(k));return e}
+const slug=s=>s.toLowerCase().replace(/[^a-z0-9 -]/g,'').trim().replace(/ +/g,'-');
+// links between the docs, as their file names appear in them
+const DOC_LINKS={'README.md':'readme','../README.md':'readme','engine/README.md':'engine',
+ 'app/README.md':'app','../app/README.md':'app'};
+function safeHref(href){
+ href=href.trim();
+ if(/^https?:\/\//i.test(href))return {href,external:true};
+ if(href.startsWith('#'))return {href};
+ const [file,anchor]=href.replace(/^(\.\/)+/,'').split('#');
+ const doc=DOC_LINKS[file];
+ if(doc)return {href:'?doc='+doc+(anchor?'#'+anchor:'')};
+ return null}
+function inline(text){
+ const out=[],re=/(`[^`]+`)|(\*\*[^*]+\*\*)|(\[[^\]]+\]\([^)\s]+\))|(\*[^*\s][^*]*\*|_[^_\s][^_]*_)/g;
+ let last=0,m;
+ while((m=re.exec(text))){
+  if(m.index>last)out.push(text.slice(last,m.index));
+  const t=m[0];
+  if(m[1])out.push(h('code',{},t.slice(1,-1)));
+  else if(m[2])out.push(h('strong',{},inline(t.slice(2,-2))));
+  else if(m[3]){const [,label,href]=t.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/),s=safeHref(href);
+   out.push(s?h('a',{href:s.href,target:s.external?'_blank':null,rel:s.external?'noopener noreferrer':null},inline(label)):inline(label))}
+  else if(m[4])out.push(h('em',{},inline(t.slice(1,-1))));
+  last=m.index+t.length}
+ if(last<text.length)out.push(text.slice(last));
+ return out}
+const cells=row=>row.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());
+function render(md){
+ const frag=document.createDocumentFragment(),lines=md.replace(/\r/g,'').split('\n'),para=[];
+ const flush=()=>{if(para.length)frag.append(h('p',{},inline(para.join(' '))));para.length=0};
+ let i=0;
+ while(i<lines.length){
+  const line=lines[i];
+  if(/^```/.test(line)){flush();const code=[];i++;
+   while(i<lines.length&&!/^```/.test(lines[i])){code.push(lines[i]);i++}
+   frag.append(h('pre',{},h('code',{},code.join('\n'))));i++;continue}
+  const hm=line.match(/^(#{1,4})\s+(.*)$/);
+  if(hm){flush();frag.append(h('h'+hm[1].length,{id:slug(hm[2].replace(/`/g,''))},inline(hm[2])));i++;continue}
+  if(/^\s*\|/.test(line)&&i+1<lines.length&&/^\s*\|?\s*:?-{3,}/.test(lines[i+1])){flush();
+   const head=cells(line);i+=2;const rows=[];
+   while(i<lines.length&&/^\s*\|/.test(lines[i])){rows.push(cells(lines[i]));i++}
+   frag.append(h('table',{},h('thead',{},h('tr',{},head.map(c=>h('th',{},inline(c))))),
+    h('tbody',{},rows.map(r=>h('tr',{},r.map(c=>h('td',{},inline(c))))))));continue}
+  const lm=line.match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+  if(lm){flush();const list=h(/\d/.test(lm[2])?'ol':'ul');
+   while(i<lines.length){const m2=lines[i].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+    if(m2){list.append(h('li',{},inline(m2[3])));i++}
+    else if(/^\s{2,}\S/.test(lines[i])&&list.lastChild){list.lastChild.append(' ',...inline(lines[i].trim()));i++}
+    else break}
+   frag.append(list);continue}
+  if(/^>\s?/.test(line)){flush();const q=[];
+   while(i<lines.length&&/^>\s?/.test(lines[i])){q.push(lines[i].replace(/^>\s?/,''));i++}
+   frag.append(h('blockquote',{},h('p',{},inline(q.join(' ')))));continue}
+  if(/^<\/?[a-z][^>]*>\s*$/i.test(line.trim())){flush();i++;continue}   // raw HTML: skipped
+  if(!line.trim()){flush();i++;continue}
+  para.push(line.trim());i++}
+ flush();return frag}
+async function load(){
+ let idx=[];
+ try{idx=await (await fetch('api/help')).json()}catch(e){}
+ if(!idx.length){$('doc').textContent='No help pages on this copy.';return}
+ const want=new URLSearchParams(location.search).get('doc');
+ const cur=idx.find(d=>d.id==want)||idx[0];
+ $('docs').replaceChildren(...idx.map(d=>h('a',{href:'?doc='+d.id,class:d.id==cur.id?'on':null},d.title)));
+ try{const d=await (await fetch('api/help/'+encodeURIComponent(cur.id))).json();
+  $('doc').className='';$('doc').replaceChildren(render(d.markdown||''));
+  if(location.hash){const el=document.getElementById(decodeURIComponent(location.hash.slice(1)));if(el)el.scrollIntoView()}}
+ catch(e){$('doc').textContent='This help page could not be loaded.'}}
+load()</script>"""
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
 # Room in home.csv. Same look as _DASHBOARD; writes need --allow-write.
@@ -7977,6 +8086,28 @@ $('run').addEventListener('click',async()=>{
 load();setInterval(load,60000)</script>"""
 
 
+# The Help page's docs: id -> title and path from the engine folder. A copy
+# that has only the engine (the website) shows the ones it has.
+HELP_DOCS = (("engine", "Setup, commands and pages", "README.md"),
+             ("readme", "Overview", os.path.join("..", "README.md")),
+             ("app", "The phone app", os.path.join("..", "app", "README.md")))
+
+
+def api_help(doc=None):
+    """GET /api/help: [{id, title}] of the docs on this copy; with doc, its
+    {id, title, markdown}, or None for an unknown or missing one. Only the
+    listed files, never a path from the request."""
+    have = [(i, t, os.path.join(HERE, p)) for i, t, p in HELP_DOCS
+            if os.path.isfile(os.path.join(HERE, p))]
+    if doc is None:
+        return [{"id": i, "title": t} for i, t, _p in have]
+    hit = next((x for x in have if x[0] == doc), None)
+    if hit is None:
+        return None
+    with open(hit[2], encoding="utf-8") as f:
+        return {"id": hit[0], "title": hit[1], "markdown": f.read()[:400000]}
+
+
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
              "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
              "/api/pairs", "/api/health", "/api/people", "/api/status", "/api/sources")
@@ -8058,7 +8189,8 @@ def export_site(out):
              "traffic/index.html": (_TRAFFIC_PAGE, "traffic"),
              "people/index.html": (_PEOPLE_PAGE, "people"),
              "status/index.html": (_STATUS_PAGE, "status"),
-             "sources/index.html": (_SOURCES_PAGE, "sources")}
+             "sources/index.html": (_SOURCES_PAGE, "sources"),
+             "help/index.html": (_HELP_PAGE, "help")}
     files = {}
     banner = (f'<div style="background:var(--warn-bg);color:var(--fair);padding:6px 12px;'
               f'border-bottom:1px solid var(--warn-line);margin:0 -16px">{note}</div>')
@@ -8221,7 +8353,8 @@ def make_server(args):
                     "/traffic": (_TRAFFIC_PAGE, "traffic"),
                     "/people": (_PEOPLE_PAGE, "people"),
                     "/status": (_STATUS_PAGE, "status"),
-                    "/sources": (_SOURCES_PAGE, "sources")}.get(path)
+                    "/sources": (_SOURCES_PAGE, "sources"),
+                    "/help": (_HELP_PAGE, "help")}.get(path)
             if page:
                 # inject whether this visitor may edit, so the UI shows edit controls
                 if self._may_edit():
@@ -8255,6 +8388,13 @@ def make_server(args):
                           "application/json")
                     return
                 _send(self, 200, _json.dumps(hist).encode(), "application/json")
+                return
+            if path == "/api/help" or path.startswith("/api/help/"):
+                data = api_help(path[len("/api/help/"):] if path != "/api/help" else None)
+                if data is None:
+                    self.send_error(404)
+                    return
+                _send(self, 200, _json.dumps(data).encode(), "application/json")
                 return
             if path == "/api/sources":   # this Mac's own page sees stored account names
                 data = api_sources(local=_local_client(self.client_address[0], self.headers),
