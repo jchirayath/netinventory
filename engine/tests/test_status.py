@@ -209,14 +209,20 @@ class TestRefresh(_Files):
         netinv.request_refresh("tuya")
         netinv.request_refresh("*")
         rows = store.read_rows(netinv.REFRESH_REQUESTS, netinv.REFRESH_FIELDS)
-        self.assertEqual([r["Source"] for r in rows], ["tuya", "*"])
-        with mock.patch.object(netinv, "refresh_source") as rs, mock.patch("builtins.print"):
+        self.assertEqual([r["Source"] for r in rows], ["tuya", "*", "*hub", "*web"])
+        with mock.patch.object(netinv, "refresh_source") as rs, \
+                mock.patch.object(netinv, "NODE", "scanner"), mock.patch("builtins.print"):
             self.assertTrue(netinv.refresh_requests_pass({}))
-        self.assertEqual(sorted(c.args[0] for c in rs.call_args_list),
-                         ["code", "gateway", "ha-presence", "internet", "tuya"])
-        self.assertEqual(store.read_rows(netinv.REFRESH_REQUESTS, netinv.REFRESH_FIELDS), [])
-        with mock.patch.object(netinv, "refresh_source") as rs:
-            self.assertFalse(netinv.refresh_requests_pass({}))
+        ran = {c.args[0] for c in rs.call_args_list}
+        self.assertLessEqual({"code", "gateway", "ha-presence", "internet", "tuya"}, ran)
+        self.assertNotIn("traffic", ran)                    # a capture is never part of it
+        # each other copy answers its own Refresh all
+        self.assertEqual([r["Source"] for r in store.read_rows(netinv.REFRESH_REQUESTS,
+                                                               netinv.REFRESH_FIELDS)],
+                         ["*hub", "*web"])
+        with mock.patch.object(netinv, "refresh_source") as rs, \
+                mock.patch.object(netinv, "NODE", "scanner"):
+            self.assertIsNone(netinv.refresh_requests_pass({}))
         rs.assert_not_called()
         with self.assertRaises(ValueError):
             netinv.request_refresh("scan")                  # runs every poll anyway
@@ -233,7 +239,7 @@ class TestRefresh(_Files):
         health.record(netinv.SOURCE_HEALTH, "tuya", True, count=4)
         health.record(netinv.SOURCE_HEALTH, "scan", True, count=90)
         netinv.request_refresh("tuya")
-        with mock.patch.object(netinv, "agent_token", return_value=""):
+        with mock.patch.object(netinv, "NODE", "web"):
             s = netinv.api_status()
         src = {x["source"]: x for x in s["sources"]}
         self.assertTrue(src["tuya"]["refreshable"])
@@ -291,7 +297,7 @@ class TestRefreshEndpoint(_ServerCase):
         self.start()
 
     def test_a_server_copy_queues_the_request(self):
-        with mock.patch.object(netinv, "runs_checks_here", return_value=False):
+        with mock.patch.object(netinv, "NODE", "web"):
             self.assertEqual(self.post("/api/refresh", {"source": "scan"})[0], 400)
             self.assertEqual(self.post("/api/refresh", {"source": "tuya"}), (202, {"queued": True}))
         self.assertEqual([r["Source"] for r in store.read_rows(netinv.REFRESH_REQUESTS,
@@ -378,7 +384,7 @@ class TestPageAndEmail(unittest.TestCase):
 
     def test_new_files_sync(self):
         self.assertEqual(sync.FILES["refresh_requests.csv"][0], "merge3")
-        self.assertEqual(sync.FILES["internet.json"][0], "push")
+        self.assertEqual(sync.FILES["internet.json"][0], "newest")
         self.assertIn("refresh_requests.csv", netinv.backup_files())
 
 

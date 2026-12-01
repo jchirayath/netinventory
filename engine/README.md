@@ -124,7 +124,8 @@ overwrites a name you set.
 ../deploy.sh user@host [--copy-credentials]                      # install/update on a Pi
 ./netinv.py backup [--list]                                      # back up now (watch does it daily)
 ./netinv.py restore YYYY-MM-DD [file ...]                        # put a day's backup back
-./netinv.py source list | on|off|resume SRC | pause SRC [1h|1d|1w] | note SRC "why"
+./netinv.py source list | on|off|resume SRC | pause SRC [1h|1d|1w] | note SRC "why" | runs-on SRC NODE
+./netinv.py sources-run                                          # the Pi: run its assigned sources
 ../scan-jobs.sh update | auto-update on|off                      # pull main, restart the jobs
 
 # Credentials and settings
@@ -695,23 +696,60 @@ With `public_url` set, new-device emails link to the device on that site
 The **Sources** tab lists every data source: the accounts (Tuya, Blink, Home
 Assistant, Flume, WaterGuru, ...) and the ones that need none (the gateway,
 mDNS, SSDP, Bluetooth, the internet check, Home Assistant's phone trackers,
-Kasa). For each: what it does, whether it's set up, whether it's working.
+Kasa, traffic). For each: what it does, where it runs, whether it's set up
+there and whether it's working.
 
-- **Turn off / Turn on**: a source that's off isn't read on its schedule until
-  someone turns it back on. **Pause** turns it off for an hour, a day or a
-  week, after which it comes back by itself. **Add note** says why. An off or
-  paused source never alerts and doesn't count as failing. These are kept in
-  `sources.csv`, which syncs like the other edits, so any editor can change
-  them on any copy and the Mac picks them up at its next sync. **Check now**
-  still reads a source that is off.
-- **Set up / Edit account / Delete**: only on the Mac that scans, from its own
-  dashboard (`http://localhost:<port>/sources`). Credentials go into that Mac's
-  Keychain, exactly like `netinv set-cloud`; a blank field keeps what's stored,
-  and saving tests the source at once. Secrets are never shown again and never
-  sent to the Pi or net.aspl.net (a stored account email or URL shows only on
-  that Mac's own page). Elsewhere the page says which fields are stored, from
-  `source_setup.json`, which the Mac refreshes every 10 minutes, and how to set
-  up the rest. Delete removes the stored credentials and the source's status.
+**Turn off / Turn on, Pause** (an hour, a day, a week), **Add note**: an off
+or paused source isn't read on its schedule, never alerts and doesn't count as
+failing; **Check now** still reads it. Kept in `sources.csv`, which syncs, so
+any editor can change them on any copy.
+
+### Where a source runs
+
+There are up to three copies, each a *node*: the **scanner** (the Mac that
+scans the network), the **hub** (the Pi) and **web** (the copy behind
+net.aspl.net). **Runs on** picks the one that reads a source; the others
+leave it alone. The network scan, mDNS and SSDP stay on the scanner (they say
+who is online). Everything else can move to any node able to run it:
+
+- the gateway, Kasa, Bluetooth, the internet check, Home Assistant and traffic
+  only from the home network (the Mac or the Pi);
+- Tuya, Wyze, Blink and Home Assistant need their Python libraries
+  (`requirements-cloud.txt`), so the website, which has the standard library
+  only, runs SmartThings, Govee, Flume, the Govee app and WaterGuru.
+
+Each node says what it can do in `nodes.json` (libraries, home network,
+Bluetooth, traffic capture, which credential fields it holds, never their
+values), and the page offers only the nodes that can. What a source reads on
+another node goes into `source_results.json` and its status into
+`source_health.json`; both sync everywhere (per entry, the later one wins),
+and the scanner merges the names and feeds the monitors from them exactly as
+if it had read them itself. A result older than 6 hours is ignored.
+
+Which node a process is comes from `node` in its config (`NETINV_NODE`), else:
+a `sync_target` makes it the scanner, an `agent_url` the hub, and an agent
+token alone the hub when it has an address on the home network, else web.
+The Pi runs its sources with `netinv sources-run` (the netinventory-sources
+service); the website runs its own inside `serve`. On the Pi, traffic can be
+captured locally with `traffic_via = sudo`.
+
+### Accounts
+
+An account lives on the node that runs the source, in that node's Keychain
+(the Mac) or owner-only `credentials.json`, and never syncs:
+
+- **the Mac**: Set up here on its own dashboard (`http://localhost:<port>/sources`),
+  or `netinv set-cloud`;
+- **the Pi**: **Copy to the Pi** on the Mac's dashboard stores the Mac's
+  account on the Pi over the sync's ssh link (`creds-import`, piped);
+- **the website**: Set up here, signed in as an editor.
+
+A blank field keeps what's stored, and saving tests the source at once.
+Changing a URL or account needs the secrets typed again, so a stored token
+can't be sent to a new address by someone who never knew it. Stored account
+emails and URLs show only to someone at that machine; secrets never show.
+
+`netinv source list | on|off|resume SRC | pause SRC [1h|1d|1w] | note SRC "why" | runs-on SRC scanner|hub|web`
 
 ## Status / staleness
 

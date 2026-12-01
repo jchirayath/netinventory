@@ -452,7 +452,7 @@ class TestConnectorReadings(unittest.TestCase):
         def fake(req, timeout=None):
             seen["url"], seen["auth"] = req.full_url, req.get_header("Authorization")
             return io.BytesIO(json.dumps(self.POD).encode())
-        with mock.patch.object(connectors.urllib.request, "urlopen", fake):
+        with mock.patch.object(connectors, "_open_account_url", fake):
             got = connectors.battery_waterguru({"url": "https://ph.example/", "token": "t0k"})
         self.assertEqual(seen, {"url": "https://ph.example/api/agent/pod", "auth": "Bearer t0k"})
         self.assertEqual(len(got), 1)

@@ -428,7 +428,7 @@ class TestCredsCopy(unittest.TestCase):
 class _ServerCase(unittest.TestCase):
     """A real server on a spare port, with the data files in a temp dir."""
 
-    def start(self, allow_write=True, local=True, editors="", trusted=""):
+    def start(self, allow_write=True, local=True, editors="", trusted="", worker=False):
         self.tmp = tempfile.TemporaryDirectory()
         paths = {"BATTERY_LOG": "battery_log.csv", "BATTERY_HISTORY": "battery_history.csv",
                  "MONITORS_CSV": "monitors.csv", "MONITOR_STATE": "monitor_state.json",
@@ -441,7 +441,8 @@ class _ServerCase(unittest.TestCase):
             self.patches.append(mock.patch.object(netinv, "_local_client", return_value=local))
         for p in self.patches:
             p.start()
-        args = argparse.Namespace(host="127.0.0.1", port=0, allow_write=allow_write, lan=False)
+        args = argparse.Namespace(host="127.0.0.1", port=0, allow_write=allow_write, lan=False,
+                                  no_worker=not worker)
         with mock.patch("builtins.print"):
             self.srv = netinv.make_server(args)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()

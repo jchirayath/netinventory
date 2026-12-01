@@ -32,6 +32,102 @@ import subprocess
 import urllib.error
 import urllib.request
 
+# --------------------------------------------------------------------------- #
+# The website (PUBLIC_ONLY, set by netinv there) fetches a URL from a stored
+# account only over https to public addresses: an editor's account URL must
+# not point the server at its own network or the cloud's metadata service.
+# The address checked is the address connected to (no DNS switch between the
+# two), and every redirect goes through the same.
+# --------------------------------------------------------------------------- #
+PUBLIC_ONLY = False
+
+
+def _public_addresses(host, port):
+    """[(family, sockaddr)] for host, all public; ValueError otherwise."""
+    import ipaddress
+    import socket
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError) as e:
+        raise ValueError(f"{host} doesn't resolve: {e}") from e
+    out = []
+    for fam, _t, _p, _c, sa in infos:
+        if not ipaddress.ip_address(sa[0].split("%")[0]).is_global:
+            raise ValueError(f"{host} is a private or local address; the website only "
+                             "fetches public ones")
+        out.append((fam, sa))
+    if not out:
+        raise ValueError(f"{host} doesn't resolve")
+    return out
+
+
+def check_public_url(url):
+    """https, and the host resolves to public addresses only. Raises ValueError."""
+    from urllib.parse import urlparse
+    u = urlparse(str(url or ""))
+    if u.scheme not in ("https", "wss") or not u.hostname:
+        raise ValueError("the website only fetches https:// URLs")
+    _public_addresses(u.hostname, u.port or 443)
+    return url
+
+
+def _guard_account(c):
+    """On the website: the account's URL, if it has one, must be public."""
+    if PUBLIC_ONLY and isinstance(c, dict) and c.get("url"):
+        check_public_url(c["url"])
+
+
+def _pinned_https():
+    """An HTTPS handler whose connections go to the checked address, with
+    the certificate still verified against the URL's hostname."""
+    import http.client
+    import socket
+    import ssl
+
+    class Conn(http.client.HTTPSConnection):
+        def connect(self):
+            err = None
+            for fam, sa in _public_addresses(self.host, self.port or 443):
+                s = socket.socket(fam, socket.SOCK_STREAM)
+                s.settimeout(self.timeout if isinstance(self.timeout, (int, float)) else 20)
+                try:
+                    s.connect(sa)
+                except OSError as e:
+                    s.close()
+                    err = e
+                    continue
+                ctx = ssl.create_default_context()
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                self.sock = ctx.wrap_socket(s, server_hostname=self.host)
+                return
+            raise err or OSError(f"can't connect to {self.host}")
+
+    class Handler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(Conn, req)
+    return Handler()
+
+
+class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if PUBLIC_ONLY:
+            try:
+                check_public_url(newurl)
+            except ValueError as e:
+                raise urllib.error.HTTPError(req.full_url, code, f"refusing redirect: {e}",
+                                             headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_account_url(req, timeout=20):
+    """urlopen for a URL from a stored account (the host isn't ours)."""
+    if not PUBLIC_ONLY:
+        return urllib.request.urlopen(req, timeout=timeout)
+    check_public_url(req.full_url)
+    # an http:// redirect is refused by _GuardedRedirect (https only)
+    return urllib.request.build_opener(_pinned_https(), _GuardedRedirect).open(req, timeout=timeout)
+
+
 # provider -> ordered (field, is_secret, prompt) describing required credentials
 PROVIDERS = {
     "tuya": [
@@ -1165,6 +1261,9 @@ def ha_call(c, commands, timeout=15):
     """Run [{"type": ..., ...}] websocket commands in order; return their
     results. Raises RuntimeError on auth failure or a failed command."""
     import asyncio
+    _guard_account(c)
+    if PUBLIC_ONLY:
+        raise RuntimeError("Home Assistant is read from the home network, not the website")
     try:
         import aiohttp
     except ImportError:
@@ -1417,7 +1516,7 @@ def battery_waterguru(c):
     req = urllib.request.Request(c["url"].rstrip("/") + "/api/agent/pod",
                                  headers={"Authorization": f"Bearer {c['token']}",
                                           "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with _open_account_url(req, timeout=20) as r:
         return waterguru_readings(json.loads(r.read()))
 
 
@@ -1491,13 +1590,15 @@ def batteries(providers=None, log=print, ble=True, report=None):
     import sources
     report = report or (lambda *a: None)
     out = []
-    if providers is None:     # the schedule: not the ones turned off on the Sources page
-        providers = [p for p in BATTERY_READERS if sources.active(p) and creds(p) is not None]
+    remote = providers is None
+    if providers is None:     # the schedule: the ones on, and run here (Sources page)
+        providers = [p for p in BATTERY_READERS if sources.runs_here(p) and creds(p) is not None]
     for p in providers:
         c = creds(p)
         if c is None or p not in BATTERY_READERS:
             continue
         try:
+            _guard_account(c)
             got = BATTERY_READERS[p](c)
         except Exception as e:  # noqa: BLE001
             log(f"  ! {p} batteries: {e}")
@@ -1505,7 +1606,10 @@ def batteries(providers=None, log=print, ble=True, report=None):
             continue
         report(p, True, len(got), "")
         out += got
-    if ble and sources.active("ble"):
+    if remote:                # what the sources run on another copy last read
+        for p, got in sources.remote_results("readings").items():
+            out += [r for r in got if isinstance(r, dict)]
+    if ble and sources.runs_here("ble"):
         got = battery_ble()
         if got is None:
             log("  ! bluetooth: scan unavailable (pip install bleak; allow Bluetooth "
@@ -1535,16 +1639,20 @@ def discover(providers=None, report=None):
     One failing connector is reported (and to report(), if given) and skipped."""
     import sources
     report = report or (lambda *a: None)
+    remote = providers is None
     if providers is None:     # battery-only providers (govee-app) name nothing
-        providers = [p for p in configured_providers()
-                     if p in DISCOVERERS and sources.active(p)]
+        providers = [p for p in DISCOVERERS if sources.runs_here(p) and creds(p) is not None]
     items = []
+    if remote:                # names found by the sources run on another copy
+        for p, got in sources.remote_results("items").items():
+            items += [i for i in got if isinstance(i, dict)]
     for p in providers:
         c = creds(p)
         if c is None:
             print(f"  ! {p}: not configured (run ./netinv.py set-cloud {p})")
             continue
         try:
+            _guard_account(c)
             got = DISCOVERERS[p](c)
         except Exception as e:  # noqa: BLE001
             print(f"  ! {p}: {e}")
