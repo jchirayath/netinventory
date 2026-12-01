@@ -73,6 +73,13 @@ SIGNAL_KEEP_DAYS = 30
 PAIRS_DISMISSED = os.path.join(DATA_DIR, "pairs_dismissed.csv")
 # Who owns which devices, for who's home (people.py).
 PEOPLE_CSV = os.path.join(DATA_DIR, "people.csv")
+# The Status page (status.py): internet up/down and speed, sources a viewer
+# asked to check now, Home Assistant's phone trackers, the daily backups.
+INTERNET_JSON = os.path.join(DATA_DIR, "internet.json")
+REFRESH_REQUESTS = os.path.join(DATA_DIR, "refresh_requests.csv")
+REFRESH_FIELDS = ("Source", "Requested", "By")
+HA_PRESENCE = os.path.join(DATA_DIR, "ha_presence.json")
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 BATTERY_LOG = os.path.join(DATA_DIR, "battery_log.csv")         # see battery.py
 BATTERY_HISTORY = os.path.join(DATA_DIR, "battery_history.csv")
 DEFAULT_IMPORT = os.path.expanduser("~/Documents/DevicesMacs.csv")
@@ -131,6 +138,26 @@ SYNC_EVERY = _cfg("sync_every", "NETINV_SYNC_EVERY", "15m")
 GATEWAY_EVERY = _cfg("gateway_every", "NETINV_GATEWAY_EVERY", "30m")
 # A device that dropped off this many times in 7 days is listed as unreliable.
 FLAKY_DROPS = int(_cfg("flaky_drops", "NETINV_FLAKY_DROPS", "10"))
+_on = lambda v: str(v).strip().lower() in ("yes", "1", "true", "on")  # noqa: E731
+# watch checks the internet every poll, and measures a rough download speed
+# this often ("off": never; it fetches SPEED_URL, 25 MB by default). An
+# outage of INTERNET_ALERT_MIN minutes or more is emailed once it's over.
+INTERNET_CHECK = _on(_cfg("internet_check", "NETINV_INTERNET_CHECK", "yes"))
+SPEED_EVERY = _cfg("speed_every", "NETINV_SPEED_EVERY", "6h")
+SPEED_URL = _cfg("speed_url", "NETINV_SPEED_URL",
+                 "https://speed.cloudflare.com/__down?bytes=25000000")
+INTERNET_ALERT_MIN = int(_cfg("internet_alert_min", "NETINV_INTERNET_ALERT_MIN", "10"))
+# One backup a day of the household's files, kept this many days.
+BACKUP_KEEP_DAYS = int(_cfg("backup_keep_days", "NETINV_BACKUP_KEEP_DAYS", "30"))
+# Events older than this lose their flaps (gone and back within 15 minutes).
+EVENTS_DETAIL_DAYS = int(_cfg("events_detail_days", "NETINV_EVENTS_DETAIL_DAYS", "30"))
+# watch compares the code it runs with origin/main about hourly ("no": never).
+CODE_CHECK = _on(_cfg("code_check", "NETINV_CODE_CHECK", "yes"))
+# The address people open the dashboard at (e.g. https://net.aspl.net): new
+# device emails link straight to the device there.
+PUBLIC_URL = _cfg("public_url", "NETINV_PUBLIC_URL", "").rstrip("/")
+# Home Assistant's phone trackers (companion app) help say who's home.
+HA_PRESENCE_EVERY = _cfg("ha_presence_every", "NETINV_HA_PRESENCE_EVERY", "5m")
 # ssh identity for the sync target (e.g. ~/.ssh/homehub_ed25519), and whether
 # this copy is the scanner whose scan data and monitor state the target shows.
 SYNC_KEY = _cfg("sync_key", "NETINV_SYNC_KEY", "")
@@ -1230,8 +1257,12 @@ def enrich_vendors(master):
 # --------------------------------------------------------------------------- #
 # new-device detection / event log
 # --------------------------------------------------------------------------- #
+_COMPACTED = [None]           # the day prune_events last trimmed old flaps
+
+
 def prune_events():
-    """Drop events older than EVENTS_RETENTION_DAYS so the log stays bounded.
+    """Drop events older than EVENTS_RETENTION_DAYS so the log stays bounded,
+    and once a day the flaps older than EVENTS_DETAIL_DAYS (status.py).
     Rows with an unparseable timestamp are kept (fail-safe)."""
     if not os.path.exists(EVENTS_LOG) or EVENTS_RETENTION_DAYS <= 0:
         return
@@ -1252,6 +1283,11 @@ def prune_events():
             keep = True
         if keep:
             kept.append(r)
+    today = dt.date.today().isoformat()
+    if EVENTS_DETAIL_DAYS > 0 and _COMPACTED[0] != today:
+        import status
+        _COMPACTED[0] = today
+        kept = status.compact_flaps(kept, dt.datetime.now() - dt.timedelta(days=EVENTS_DETAIL_DAYS))
     if len(kept) != len(data):
         out = io.StringIO()
         w = csv.writer(out, delimiter=";")
@@ -1447,6 +1483,9 @@ def event_email(events, room_of=None, changes=None, away=None):
                   f"  Link:     {r['Link'] or '-'}   First seen: {r['FirstSeen'] or '-'}"]
         if r["MAC"] in away:
             lines.append(f"  Last seen before: {away[r['MAC']] or 'never'}")
+        if PUBLIC_URL:
+            lines.append(f"  Open:     {PUBLIC_URL}/?device={r['MAC']}"
+                         + ("   (name it, pick its room and owner)" if not r["Device"] else ""))
         lines += [f"  Changed:  {f} {o or '-'} -> {n}"
                   for f, (o, n) in changes.get(r["MAC"], {}).items()]
         lines.append("")
@@ -1870,6 +1909,7 @@ def api_people(master, days=7, now=None):
     evs = events_by_mac([m["MAC"] for p in rows if p["Presence"] == "yes" for m in macs_of[p["Device"]]])
     events = last_event_times()
     iso = lambda t: t.isoformat(timespec="seconds") if t else None   # noqa: E731
+    ha = ha_trackers()
     out = []
     for person in people.persons(rows):
         devs, spans = [], []
@@ -1886,10 +1926,72 @@ def api_people(master, days=7, now=None):
                     spans += [tuple(s) for s in online_spans(evs.get(m["MAC"], []), m["Status"], start)]
         merged = people.merge_spans(spans, now)
         home_now, since = people.state(merged, now)
+        # A phone asleep on Wi-Fi is still home if Home Assistant's tracker
+        # says so, unless Wi-Fi hasn't seen them for HA_TRUST_H (a tracker
+        # stuck on "home" for days).
+        trk = [ha[k] for d in devs if d["presence"]
+               and (k := home.same_name(d["device"]).lower()) in ha]
+        for d in devs:
+            t = ha.get(home.same_name(d["device"]).lower())
+            if t:
+                d["ha"] = t.get("state", "")
+        last_end = merged[-1][1] if merged else None
+        if (not home_now and last_end and any(t.get("state") == "home" for t in trk)
+                and (now - last_end).total_seconds() <= HA_TRUST_H * 3600):
+            home_now, since = True, merged[-1][0]
+            merged[-1] = (merged[-1][0], None)
         out.append({"person": person, "home": home_now, "since": iso(since),
                     "tracked": any(d["presence"] for d in devs), "devices": devs,
                     "spans": [[iso(a), iso(b)] for a, b in merged], "days": days, "now": iso(now)})
     return out
+
+
+HA_TRUST_H = 12
+
+
+def ha_trackers():
+    """{device name (same_name, lower): {state, changed}} from ha_presence.json."""
+    import home
+    import status
+    d = status.load_json(HA_PRESENCE).get("trackers") or {}
+    return {home.same_name(k).lower(): v for k, v in d.items() if isinstance(v, dict)}
+
+
+def ha_presence_pass():
+    """Home Assistant's companion-app trackers -> ha_presence.json."""
+    import connectors
+    c = connectors.creds("ha")
+    if c is None:
+        return None
+    try:
+        states, = connectors.ha_call(c, [{"type": "get_states"}], timeout=30)
+    except Exception as e:  # noqa: BLE001
+        source_ok("ha-presence", False, message=str(e))
+        return None
+
+    def local(s):
+        try:
+            return dt.datetime.fromisoformat(s).astimezone().replace(
+                tzinfo=None, microsecond=0).isoformat()
+        except (TypeError, ValueError):
+            return ""
+    trackers = {}
+    for s in states or []:
+        a = s.get("attributes") or {}
+        if s.get("entity_id", "").startswith("device_tracker.") and a.get("source_type") == "gps":
+            trackers[a.get("friendly_name") or s["entity_id"]] = {
+                "state": s.get("state", ""), "changed": local(s.get("last_changed")),
+                "updated": local(s.get("last_updated"))}
+    import status
+    status._save(HA_PRESENCE, {"at": now_stamp().replace(" ", "T"), "trackers": trackers})
+    cut = (dt.datetime.now() - dt.timedelta(days=3)).isoformat()
+    stuck = sorted(n for n, t in trackers.items() if t["updated"] and t["updated"] < cut)
+    source_ok("ha-presence", True, count=len(trackers), message=(
+        "no companion-app phone trackers in Home Assistant" if not trackers else
+        "; ".join(f"{n} hasn't reported since {trackers[n]['updated'][:10]}" for n in stuck)
+        + (": open the Home Assistant app on that phone and set its location access to "
+           "Always (and Background App Refresh on)" if stuck else "")))
+    return trackers
 
 
 def people_follow_rename(old, new):
@@ -2532,6 +2634,8 @@ def cmd_watch(args):
     n = 0
     partial_streak = 0
     present = None                       # who was home last poll (PEOPLE_NOTIFY)
+    clocks = {}                          # when each housekeeping check last ran
+    running_version()                    # the code this process started with
     while True:
         n += 1
         if listener:
@@ -2591,9 +2695,13 @@ def cmd_watch(args):
                 f"{len(changes)} changed, {len(left)} left, {len(back)} back")
             if args.email:
                 email_events(master, new, changes, long_absent(back, before_seen))
+        force = refresh_requests_pass(master)
         if not args.no_monitor:
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
-                         lan_checked=not (blind or merge.partial))
+                         lan_checked=not (blind or merge.partial),
+                         cloud="now" if force else "auto")
+        housekeeping(clocks, blind=blind, do_email=args.email, do_notify=args.notify,
+                     once=args.once)
         health_alerts(do_email=args.email, do_notify=args.notify)
         if n % 30 == 1:                      # about hourly: forecasts move slowly
             try:
@@ -2628,6 +2736,232 @@ def cmd_watch(args):
 # --------------------------------------------------------------------------- #
 MONITOR_WORD = {"offline": "OFFLINE", "online": "BACK ONLINE",
                 "battery-low": "BATTERY LOW", "battery-ok": "BATTERY OK"}
+
+
+_VERSION = [None]
+
+
+def running_version():
+    """The commit this process started with (status.code_version)."""
+    if _VERSION[0] is None:
+        import status
+        _VERSION[0] = status.code_version(HERE)
+    return _VERSION[0]
+
+
+# What a backup holds: every synced file, plus a few only this copy has.
+BACKUP_EXTRA = ("home_ssids.txt", "cloud_devices.csv", "audit.csv", "internet.json",
+                "ha_presence.json")
+
+
+def backup_files():
+    import sync
+    return [*sync.FILES, *BACKUP_EXTRA]
+
+
+def backup_pass(record=True):
+    """Today's backup (status.make_backup); returns its path or None."""
+    import status
+    try:
+        path, names = status.make_backup(DATA_DIR, BACKUP_DIR, backup_files(),
+                                         keep_days=BACKUP_KEEP_DAYS)
+    except OSError as e:
+        warn(f"backup: {e}")
+        if record:
+            source_ok("backup", False, message=str(e))
+        return None
+    kept = status.list_backups(BACKUP_DIR)
+    if path:
+        log(f"backup: {os.path.basename(path)} ({len(names)} files, "
+            f"{os.path.getsize(path) // 1024} KB); {len(kept)} kept")
+    if record:
+        source_ok("backup", bool(path), count=len(kept),
+                  message=(f"{len(names)} files, newest {kept[0]['date']}, "
+                           f"{len(kept)} kept (up to {BACKUP_KEEP_DAYS} days)") if path
+                  else "nothing to back up")
+    return path
+
+
+def internet_pass(do_email=False, do_notify=False):
+    """Is the internet up? Records it (internet.json) and tells about an
+    outage of INTERNET_ALERT_MIN minutes once it's over (an email can't
+    leave while it's down)."""
+    import status
+    up = status.check_internet()
+    change = status.record_internet(INTERNET_JSON, up)
+    source_ok("internet", up, message="" if up else
+              "no answer from 1.1.1.1, 8.8.8.8 or 9.9.9.9")
+    if change and change[0] == "down":
+        warn("the internet is down (the home network still answers)")
+    elif change:
+        a, b = (dt.datetime.fromisoformat(t) for t in change)
+        mins = round((b - a).total_seconds() / 60)
+        msg = f"The internet was down from {a:%H:%M} to {b:%H:%M} ({mins} min)."
+        log(msg)
+        if mins >= INTERNET_ALERT_MIN:
+            if do_notify:
+                notify("Internet outage", msg)
+            if do_email:
+                ok, why = send_email(f"netinventory: internet was down {mins} min", msg)
+                if not ok:
+                    warn(f"internet outage email: {why}")
+    return up
+
+
+def speed_pass():
+    import status
+    mbps = status.measure_speed(SPEED_URL)
+    if mbps is None:
+        warn("speed test: the download failed")
+        return None
+    status.record_speed(INTERNET_JSON, mbps)
+    log(f"speed test: {mbps} Mbit/s down")
+    return mbps
+
+
+def code_pass():
+    """Is this the latest code? (status.code_check, fetches origin)."""
+    import status
+    ok, msg = status.code_check(HERE, running_version())
+    source_ok("code", ok, message=msg)
+    return ok, msg
+
+
+def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=False):
+    """The Status page's checks, each on its own clock (clocks: name ->
+    when it last ran). Slow ones run in the background."""
+    import monitor
+    now = time.time()
+
+    def due(name, every):
+        if every and now - clocks.get(name, 0) >= every:
+            clocks[name] = now
+            return True
+        return False
+    if INTERNET_CHECK and not blind:
+        internet_pass(do_email, do_notify)
+    if not once and not blind and due("speed", monitor.parse_duration(SPEED_EVERY) or 0):
+        threading.Thread(target=speed_pass, daemon=True).start()
+    if CODE_CHECK and not once and due("code", 3600):
+        threading.Thread(target=code_pass, daemon=True).start()
+    today = dt.date.today().isoformat()
+    if clocks.get("backup") != today:
+        clocks["backup"] = today
+        backup_pass()
+    if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0):
+        ha_presence_pass()
+
+
+# Sources the Status page can check now. The LAN scan, mDNS and SSDP run
+# every poll anyway.
+def refreshable(src):
+    import connectors
+    return src in ("gateway", "sync", "code", "internet", "backup", "ha-presence", "ble") \
+        or src in connectors.BATTERY_READERS or src in connectors.DISCOVERERS
+
+
+def refresh_source(src, master=None):
+    """Check one source now and record how it went (source_health.json).
+    Returns its health entry ({} if it records nothing)."""
+    import connectors
+    import health
+    if not refreshable(src):
+        raise ValueError(f"{src} can't be checked on demand")
+    if src == "gateway":
+        creds = get_router_creds()
+        if not creds[1]:
+            source_ok("gateway", False, message="no gateway password stored on this copy")
+        else:
+            master = master if master is not None else load_master()
+            base = user_snapshot(master)
+            gateway_refresh(master, creds)
+            save_master(master, base)
+    elif src == "sync":
+        if SYNC_TARGET:
+            run_sync(SYNC_TARGET)
+        else:
+            source_ok("sync", False, message="no sync_target in this copy's config")
+    elif src == "code":
+        code_pass()
+    elif src == "internet":
+        internet_pass()
+    elif src == "backup":
+        backup_pass()
+    elif src == "ha-presence":
+        if ha_presence_pass() is None and connectors.creds("ha") is None:
+            source_ok("ha-presence", False, message="Home Assistant isn't set up on this copy")
+    elif src == "ble":
+        got = connectors.battery_ble()
+        source_ok("ble", got is not None, count=len(got) if got else None,
+                  message="" if got is not None else "Bluetooth scan unavailable")
+    elif connectors.creds(src) is None:
+        source_ok(src, False, message=f"not set up on this copy: netinv set-cloud {src}")
+    elif src in connectors.BATTERY_READERS:
+        connectors.batteries([src], ble=False, report=source_ok)
+    else:
+        connectors.discover([src], report=source_ok)
+    return health.load(SOURCE_HEALTH).get(src, {})
+
+
+def runs_checks_here():
+    """Whether this copy is the one that scans (and so can check sources
+    itself), rather than a copy the agent feeds (the Pi, net.aspl.net)."""
+    return bool(SYNC_TARGET) and not agent_token()
+
+
+def request_refresh(src, who=""):
+    """Leave a request for the scanning copy (refresh_requests.csv, which
+    syncs to it); '*' asks it to read every source now."""
+    import store
+    if src != "*" and not refreshable(src):
+        raise ValueError(f"{src} can't be checked on demand")
+    rows = [r for r in store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS) if r["Source"] != src]
+    rows.append({"Source": src, "Requested": now_stamp().replace(" ", "T"), "By": who[:80]})
+    store.write_rows(REFRESH_REQUESTS, REFRESH_FIELDS, rows)
+
+
+def refresh_requests_pass(master=None):
+    """Run what viewers asked for on the Status page, then clear it.
+    Returns True when every cloud should be read now ('*')."""
+    import store
+    rows = store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS)
+    if not rows:
+        return False
+    store.write_rows(REFRESH_REQUESTS, REFRESH_FIELDS, [])
+    everything = any(r["Source"] == "*" for r in rows)
+    todo = {r["Source"] for r in rows if r["Source"] != "*"}
+    if everything:
+        todo |= {"gateway", "internet", "ha-presence", "code"}
+    for src in sorted(todo):
+        log(f"checking {src} now (asked on the Status page)")
+        try:
+            refresh_source(src, master)
+        except Exception as e:  # noqa: BLE001
+            warn(f"check {src}: {e}")
+    return everything
+
+
+def api_status():
+    """GET /api/status: every source and how it's doing, the ones never
+    read, the internet, this copy's code and backups, pending requests."""
+    import connectors
+    import health
+    import status
+    import store
+    pending = {r["Source"]: r["Requested"]
+               for r in store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS)}
+    sources = health.summary(SOURCE_HEALTH)
+    for s in sources:
+        s["refreshable"] = refreshable(s["source"])
+        s["pending"] = pending.get(s["source"], "")
+    seen = {s["source"] for s in sources}
+    unused = [{"source": p, "label": health.LABELS.get(p, p)}
+              for p in connectors.PROVIDERS if p not in seen and p != "kasa"]
+    return {"sources": sources, "unused": unused, "pending_all": pending.get("*", ""),
+            "internet": status.internet_summary(INTERNET_JSON),
+            "version": running_version(), "runs_here": runs_checks_here(),
+            "backups": status.list_backups(BACKUP_DIR)[:BACKUP_KEEP_DAYS + 5],
+            "backup_dir": BACKUP_DIR, "now": now_stamp().replace(" ", "T")}
 
 
 def health_alerts(do_email=False, do_notify=False):
@@ -3079,7 +3413,12 @@ def run_sync(spec, dry_run=False, scanner=None):
                 return None
         except Exception as e:  # noqa: BLE001
             error(f"sync with {spec}: {e}")
+            if not dry_run:
+                source_ok("sync", False, message=f"{spec}: {e}")
             return None
+    if not dry_run:
+        source_ok("sync", True, count=len(changed or ()),
+                  message=f"{spec}: " + (f"{len(changed)} file(s) merged" if changed else "in step"))
     if dry_run:
         log(f"sync with {spec} (dry run, nothing written): "
             + (f"{len(changed)} file(s) would merge" if changed else "in step"))
@@ -3169,10 +3508,16 @@ def cmd_agent(args):
     if args.once:
         sys.exit(0 if run() else 1)
     last, backoff = 0.0, 5
+    backed_up = [None]
     while True:
         if time.time() - last >= every:
             run()
             last = time.time()
+            if backed_up[0] != dt.date.today():
+                backed_up[0] = dt.date.today()
+                # not recorded in source_health.json: the scanner's copy of
+                # that file replaces this one at the next sync
+                backup_pass(record=False)
         try:
             req = urllib.request.Request(url + "/api/agent/stream", headers={
                 "Authorization": "Bearer " + tgt.token, "Accept": "text/event-stream",
@@ -4498,7 +4843,8 @@ code{background:var(--surface-2);color:var(--accent-soft)}
 """
 
 _PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"), ("people", "people", "People"),
-              ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"))
+              ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"),
+              ("status", "status", "Status"))
 
 
 def render_page(page, active, writable=False, ro_note=None):
@@ -4770,7 +5116,7 @@ async function loadHealth(){let H;try{H=await (await fetch('api/health')).json()
  health.className='health'+(bad.some(h=>h.state=='failing')?'':' calm');
  health.innerHTML=`<details${open?' open':''}><summary>`+(bad.length
   ?bad.map(h=>`<span class=bad>${esc(h.label)}</span>: ${esc(line(h))}`).join(' · ')
-  :`All ${H.length} data sources working`)+` <span class=dim>(data sources)</span></summary><table>`+
+  :`All ${H.length} data sources working`)+` <span class=dim>(data sources · <a href="status">Status</a>)</span></summary><table>`+
   H.map(h=>`<tr><td>${esc(h.label)}</td><td class=st-${h.state}>${esc(line(h))}</td>`+
    `<td style=color:var(--muted)>${esc(h.state=='ok'?'':h.message)}</td></tr>`).join('')+`</table></details>`;
  health.hidden=false}
@@ -4820,7 +5166,9 @@ const onDeviceChange=()=>load();
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
  if(!ST.built){buildFilters();ST.built=true}render();renderFlaky()}
-load();setInterval(load,15000);loadPairs();loadHealth();setInterval(loadHealth,60000)</script>"""
+load().then(()=>{const m=(new URLSearchParams(location.search).get('device')||'').toUpperCase();
+ if(m&&D.some(x=>x.MAC==m))showDevice(m)});
+setInterval(load,15000);loadPairs();loadHealth();setInterval(loadHealth,60000)</script>"""
 
 
 # People: who's home, from their phones and watches (people.py).
@@ -4904,6 +5252,106 @@ hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 const onDeviceChange=()=>load();
 async function load(){[P,DEV]=await Promise.all([fetch('api/people').then(r=>r.json()),fetch('api/devices').then(r=>r.json())]);render()}
 load();setInterval(load,60000)</script>"""
+
+
+_STATUS_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory status</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+#sum{color:var(--muted);margin:.2rem 0 .8rem}#sum.bad{color:var(--weak);font-weight:600}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,30rem),1fr));gap:12px;align-items:start}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+.card h2{font-size:1rem;margin:2px 0 6px}
+.src{display:grid;grid-template-columns:auto 1fr auto;gap:2px 10px;align-items:start;padding:7px 0;border-top:1px solid var(--line)}
+.src:first-of-type{border-top:0}
+.src .lb{font-weight:600}.src .ln{grid-column:2;font-size:13px;color:var(--muted)}
+.src .ms{grid-column:2/4;font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.src.failing .ms{color:var(--weak)}.src.failing .ln{color:var(--weak)}.src.idle .ln{color:var(--fair)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-top:6px}
+.ok .dot{background:var(--good)}.failing .dot{background:var(--weak)}.idle .dot{background:var(--fair)}
+.btn{border:1px solid var(--line);border-radius:6px;padding:3px 10px;cursor:pointer;font-size:13px;white-space:nowrap}
+.btn[disabled]{opacity:.55;cursor:default}
+.wait{font-size:12px;color:var(--fair)}
+.big{font-size:1.4rem;font-weight:700}.up{color:var(--good)}.down{color:var(--weak)}
+.mut{color:var(--muted);font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{text-align:left;padding:3px 8px 3px 0;border-top:1px solid var(--line)}
+th{color:var(--muted);font-weight:600}
+.sp{display:flex;align-items:flex-end;gap:2px;height:48px;margin:6px 0}
+.sp i{flex:1;background:var(--accent,#38bdf8);border-radius:2px 2px 0 0;min-height:2px;opacity:.8}
+code{font-size:12.5px}
+details summary{cursor:pointer;color:var(--muted)}
+__THEME__</style>
+<h1>Status</h1><div id=sum>loading…</div>
+<div class=bar id=bar></div>
+<div class=grid id=grid></div>
+<script>
+const WRITABLE=__WRITABLE__;
+const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+__AUTHJS__
+let S=null,busy={};
+const GROUPS=[['network','Home network'],['cloud','Integrations'],['people','People'],['system','System']];
+const when=s=>s?seenAt(s):'never';
+function line(h){
+ if(h.state=='failing')return 'Failing since '+when(h.failing_since)+(h.last_ok?' · last worked '+when(h.last_ok):'');
+ if(h.state=='idle')return 'No news since '+when(h.last_try)+': what it shows is out of date';
+ return 'Working · checked '+when(h.last_try)+(h.count!=null&&h.kind!='system'?' · '+h.count+' found':'')}
+function row(h){
+ const b=!WRITABLE||!h.refreshable?'':busy[h.source]?'<span class=wait>checking…</span>'
+  :h.pending?'<span class=wait title="the Mac picks it up at its next sync">asked '+esc(when(h.pending))+'</span>'
+  :`<button class=btn data-src="${esc(h.source)}">Check now</button>`;
+ const msg=h.message&&(h.state!='ok'||h.kind!='cloud')?`<div class=ms>${esc(h.message)}</div>`:'';
+ return `<div class="src ${h.state}"><span class=dot></span><span class=lb>${esc(h.label)}</span>${b}`+
+  `<div class=ln>${esc(line(h))}</div>${msg}</div>`}
+function internet(I){
+ if(!I.known)return '<div class=mut>Not checked yet: the Mac checks it on every scan.</div>';
+ const sp=I.speed||[],mx=Math.max(1,...sp.map(s=>s[1]));
+ return `<div class="big ${I.up?'up':'down'}">${I.up?'Up':'Down'}</div>`+
+  `<div class=mut>since ${esc(when(I.since))} · checked ${esc(when(I.checked))}</div>`+
+  `<p>${I.uptime_pct}% up over ${I.days} days`+(I.down_minutes?` · down ${I.down_minutes} min in all`:'')+`</p>`+
+  (I.outages.length?'<table><tr><th>Outage</th><th>Lasted</th></tr>'+I.outages.slice(0,12).map(o=>
+   `<tr><td>${esc(o.start.replace('T',' ').slice(0,16))}</td><td>${o.end?o.minutes+' min':'still down'}</td></tr>`).join('')+'</table>'
+   :'<div class=mut>No outages in that time.</div>')+
+  (sp.length?`<p style="margin:10px 0 0">Download speed: <b>${I.speed_last[1]} Mbit/s</b> <span class=mut>(${esc(when(I.speed_last[0]))})</span></p>`+
+   `<div class=sp title="each bar is one test">${sp.slice(-60).map(s=>`<i style="height:${Math.round(s[1]*100/mx)}%" title="${esc(s[0].replace('T',' ').slice(0,16))}: ${s[1]} Mbit/s"></i>`).join('')}</div>`
+   :'<div class=mut>No speed test yet (every 6 hours).</div>')}
+function copies(){
+ const code=S.sources.find(s=>s.source=='code');
+ return `<p>This copy runs <code>${esc(S.version||'unknown')}</code>.</p>`+
+  (code?`<p class=mut>The Mac that scans: ${esc(code.message||'')}</p>`:'')+
+  (S.agent_last_sync?`<p class=mut>Last update from the Pi: ${esc(when(S.agent_last_sync))}</p>`:'')+
+  `<p class=mut>${S.runs_here?'Checks run on this machine.':'Check now and Refresh all are passed to the Mac that scans; it picks them up at its next sync (every 15 minutes or so).'}</p>`}
+function backups(){
+ const B=S.backups||[];
+ if(!B.length)return '<div class=mut>No backups on this copy. The Mac and the Pi each keep one a day.</div>';
+ return `<table><tr><th>Day</th><th>Size</th></tr>${B.slice(0,10).map(b=>`<tr><td>${esc(b.date)}</td><td>${Math.round(b.bytes/1024)} KB</td></tr>`).join('')}</table>`+
+  `<p class=mut>${B.length} kept. To put one back, on this machine: <code>netinv restore ${esc(B[0].date)}</code> (add file names to restore only those).</p>`}
+function render(){
+ const bad=S.sources.filter(s=>s.state!='ok');
+ sum.className=bad.length?'bad':'';
+ sum.textContent=bad.length?bad.length+' need attention: '+bad.map(s=>s.label).join(', '):`All ${S.sources.length} sources working`;
+ bar.innerHTML=WRITABLE?(S.pending_all?`<span class=wait>Refresh all asked ${esc(when(S.pending_all))}</span>`
+  :'<button class=btn id=all title="reads every integration now, batteries included">Refresh all</button>'):'';
+ let h='';
+ for(const [k,t] of GROUPS){const L=S.sources.filter(s=>s.kind==k);
+  if(k=='cloud'&&S.unused.length)L.push(null);
+  if(!L.length)continue;
+  h+=`<div class=card><h2>${t}</h2>${L.filter(Boolean).map(row).join('')}`+
+   (k=='cloud'&&S.unused.length?`<details><summary>Not set up (${S.unused.length})</summary><p class=mut>`+
+    S.unused.map(u=>`${esc(u.label)}: <code>netinv set-cloud ${esc(u.source)}</code>`).join('<br>')+'</p></details>':'')+'</div>'}
+ h+=`<div class=card><h2>Internet</h2>${internet(S.internet)}</div>`;
+ h+=`<div class=card><h2>Copies</h2>${copies()}</div>`;
+ h+=`<div class=card><h2>Backups</h2>${backups()}</div>`;
+ grid.innerHTML=h}
+async function check(src){busy[src]=1;render();
+ try{const r=await apiPost('/api/refresh',{source:src});
+  if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status))}}
+ catch(e){alert('Failed: '+e)}
+ delete busy[src];await load()}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-src]');if(b){check(b.dataset.src);return}
+ if(e.target.id=='all')check('*')});
+async function load(){S=await (await fetch('api/status')).json();render()}
+load();setInterval(load,30000)</script>"""
 
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
@@ -6150,7 +6598,7 @@ load();setInterval(load,60000)</script>"""
 
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
              "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
-             "/api/pairs", "/api/health", "/api/people")
+             "/api/pairs", "/api/health", "/api/people", "/api/status")
 
 
 def api_payload(path):
@@ -6168,6 +6616,8 @@ def api_payload(path):
         return health.summary(SOURCE_HEALTH)
     if path == "/api/people":
         return api_people(master)
+    if path == "/api/status":
+        return api_status()
     if path == "/api/alerts":
         return evaluate_alerts(master)
     if path == "/api/events":
@@ -6223,7 +6673,8 @@ def export_site(out):
     pages = {"index.html": (_DASHBOARD, "devices"), "rooms/index.html": (_ROOMS_PAGE, "rooms"),
              "batteries/index.html": (_BATTERY_PAGE, "batteries"),
              "traffic/index.html": (_TRAFFIC_PAGE, "traffic"),
-             "people/index.html": (_PEOPLE_PAGE, "people")}
+             "people/index.html": (_PEOPLE_PAGE, "people"),
+             "status/index.html": (_STATUS_PAGE, "status")}
     files = {}
     banner = (f'<div style="background:var(--warn-bg);color:var(--fair);padding:6px 12px;'
               f'border-bottom:1px solid var(--warn-line);margin:0 -16px">{note}</div>')
@@ -6284,6 +6735,7 @@ def make_server(args):
     WRITE_PATHS = ("/api/name", "/api/forget", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
                    "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person", "/api/pair-dismiss",
+                   "/api/refresh",
                    *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
@@ -6364,7 +6816,8 @@ def make_server(args):
             page = {"/": (_DASHBOARD, "devices"), "/index.html": (_DASHBOARD, "devices"),
                     "/rooms": (_ROOMS_PAGE, "rooms"), "/batteries": (_BATTERY_PAGE, "batteries"),
                     "/traffic": (_TRAFFIC_PAGE, "traffic"),
-                    "/people": (_PEOPLE_PAGE, "people")}.get(path)
+                    "/people": (_PEOPLE_PAGE, "people"),
+                    "/status": (_STATUS_PAGE, "status")}.get(path)
             if page:
                 # inject whether this visitor may edit, so the UI shows edit controls
                 if self._may_edit():
@@ -6405,7 +6858,7 @@ def make_server(args):
                 return
             if path == "/api/traffic":
                 data = dict(data, last_run=traffic_last)
-            if path == "/api/summary" and agent_seen[0]:
+            if path in ("/api/summary", "/api/status") and agent_seen[0]:
                 # A server copy has no data of its own: say how fresh it is.
                 # (The Pi holds the token too, but no agent syncs into it.)
                 data = dict(data, agent_last_sync=agent_seen[0])
@@ -6524,6 +6977,11 @@ def make_server(args):
             if path == "/api/traffic-run":
                 self._traffic_run(req)
                 return                   # nothing changed: no agent wake-up
+            if path == "/api/refresh":
+                self._refresh(req)
+                if self._status == 202:
+                    bump()               # the request syncs on toward the scanner
+                return
             with write_lock:   # one read-modify-write of the CSVs at a time
                 if path in BATTERY_PATHS:
                     self._battery(BATTERY_PATHS[path], req)
@@ -6547,6 +7005,28 @@ def make_server(args):
                 else:
                     self._room(path, req)
             bump()   # tell a connected agent to sync now
+
+        def _refresh(self, req):
+            """Check a source now (this copy scans), or leave the request
+            for the copy that does; '*' reads every source."""
+            src = str(req.get("source") or "")
+            if src != "*" and not refreshable(src):
+                _send(self, 400, b'{"error":"unknown source"}', "application/json")
+                return
+            if runs_checks_here() and src != "*":
+                try:
+                    h = refresh_source(src)
+                except Exception as e:  # noqa: BLE001
+                    _send(self, 500, _json.dumps({"error": str(e)[:300]}).encode(),
+                          "application/json")
+                    return
+                _send(self, 200, _json.dumps({"ran": True, "state": h.get("state", ""),
+                                              "message": h.get("message", "")}).encode(),
+                      "application/json")
+                return
+            with write_lock:
+                request_refresh(src, can_edit(self.client_address[0], self.headers)[1] or "")
+            _send(self, 202, _json.dumps({"queued": True}).encode(), "application/json")
 
         def _traffic_run(self, req):
             """Start a capture in the background; the page polls /api/traffic."""
@@ -6934,6 +7414,32 @@ def cmd_alerts(args):
             notify("Network alert", f"{a['desc']}: {a['device']} ({a['ip'] or a['mac']})")
 
 
+def cmd_backup(args):
+    import status
+    if not args.list:
+        if not backup_pass():
+            sys.exit("  ! nothing backed up")
+    kept = status.list_backups(BACKUP_DIR)
+    for b in kept:
+        print(f"  {b['date']}  {b['bytes'] // 1024:>6} KB  {os.path.join(BACKUP_DIR, b['file'])}")
+    if kept and args.list:
+        print("  newest holds: " + ", ".join(status.backup_contents(BACKUP_DIR, kept[0]["date"])))
+    if not kept:
+        print(f"  no backups in {BACKUP_DIR}")
+
+
+def cmd_restore(args):
+    import status
+    try:
+        done = status.restore(DATA_DIR, BACKUP_DIR, args.date, backup_files(),
+                              only=args.files or None)
+    except (ValueError, OSError) as e:
+        sys.exit(f"  ! {e}")
+    print(f"  restored from {args.date}: " + ", ".join(done))
+    print("  What was there before is in today's backup. Edits restored here reach the\n"
+          "  other copies at the next sync; restart the watch if it was running.")
+
+
 def cmd_history(args):
     hist = device_history(args.query)
     cur = [r for r in load_master().values()
@@ -7147,6 +7653,15 @@ def main():
     al.add_argument("--rule", help="show only this rule id")
     al.add_argument("--notify", action="store_true", help="macOS notification for high alerts")
     al.set_defaults(func=cmd_alerts)
+
+    bk = sub.add_parser("backup", help="back up the household's files now (watch does "
+                                       "this daily), or --list the backups")
+    bk.add_argument("--list", action="store_true", help="list backups and what's in the newest")
+    bk.set_defaults(func=cmd_backup)
+    rs = sub.add_parser("restore", help="put a day's backup back (stop the watch first)")
+    rs.add_argument("date", help="the backup's date, YYYY-MM-DD (see: netinv backup --list)")
+    rs.add_argument("files", nargs="*", help="only these files (default: all of them)")
+    rs.set_defaults(func=cmd_restore)
 
     h = sub.add_parser("history", help="join history + current record for a device")
     h.add_argument("query", help="MAC or name substring")

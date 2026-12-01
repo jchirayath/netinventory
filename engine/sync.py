@@ -48,6 +48,8 @@ FILES = {
     "apps.csv":            ("merge3", ("Key",), None, True),
     "people.csv":          ("merge3", ("Person", "Device"), None, True),
     "pairs_dismissed.csv": ("merge3", ("Key",), None, True),
+    # Check now / Refresh all asked on any copy, run and cleared by the scanner
+    "refresh_requests.csv": ("merge3", ("Source",), None, True),
     "devices.csv":         ("merge3", ("MAC",), ("Device", "Notes", "Forgotten"), False),
     # only in scanner mode, from the scanner to the other copy
     "monitor_state.json":  ("push", (), None, False),
@@ -56,6 +58,8 @@ FILES = {
     "traffic.json":        ("push", (), None, False),
     "source_health.json":  ("push", (), None, False),
     "signal_history.csv":  ("push", (), None, False),
+    "internet.json":       ("push", (), None, False),
+    "ha_presence.json":    ("push", (), None, False),
 }
 
 

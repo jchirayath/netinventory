@@ -34,3 +34,20 @@ monitor_cloud_every = 1h
 # listen = yes
 # Extra names `serve --lan` answers to, besides its LAN IP and hostname
 # serve_hosts = mac-studio.lan
+# Status page. watch checks the internet every poll ('no' = off) and measures a
+# rough download speed this often ('off' = never; 25 MB from speed_url each time).
+# An outage this many minutes or longer is emailed once the internet is back.
+# internet_check = yes
+# speed_every = 6h
+# speed_url = https://speed.cloudflare.com/__down?bytes=25000000
+# internet_alert_min = 10
+# One backup a day of the household's files (DATA_DIR/backups), kept this long
+# backup_keep_days = 30
+# Events older than this lose their flaps (gone and back within 15 minutes)
+# events_detail_days = 30
+# watch compares its code with origin/main about hourly ('no' = never)
+# code_check = yes
+# Where people open the dashboard: new-device emails link to the device there
+# public_url = https://net.example.org
+# How often watch reads Home Assistant's companion-app phone trackers
+# ha_presence_every = 5m
