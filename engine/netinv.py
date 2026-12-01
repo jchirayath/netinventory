@@ -63,6 +63,8 @@ TYPES_CSV = os.path.join(DATA_DIR, "types.csv")  # board edits; built-in list un
 APPS_CSV = os.path.join(DATA_DIR, "apps.csv")
 MONITORS_CSV = os.path.join(DATA_DIR, "monitors.csv")    # see monitor.py
 MONITOR_STATE = os.path.join(DATA_DIR, "monitor_state.json")
+# How each data source's last read went (health.py).
+SOURCE_HEALTH = os.path.join(DATA_DIR, "source_health.json")
 BATTERY_LOG = os.path.join(DATA_DIR, "battery_log.csv")         # see battery.py
 BATTERY_HISTORY = os.path.join(DATA_DIR, "battery_history.csv")
 DEFAULT_IMPORT = os.path.expanduser("~/Documents/DevicesMacs.csv")
@@ -759,7 +761,29 @@ def _router_cooldown_remaining():
     return max(0, int(left + 0.999))
 
 
+def source_ok(source, ok, count=None, message=""):
+    """Record one read of a data source in source_health.json (never raises)."""
+    import health
+    try:
+        health.record(SOURCE_HEALTH, source, ok, count=count, message=message)
+    except OSError as e:
+        warn(f"couldn't record {source} health in {SOURCE_HEALTH}: {e}")
+
+
+_ROUTER_WHY = [""]
+
+
 def router_scan(user, password):
+    """Read the gateway's device list (_router_read), and record in
+    source_health.json whether it worked and, if not, why."""
+    _ROUTER_WHY[0] = ""
+    rows = _router_read(user, password)
+    source_ok("gateway", bool(rows), count=len(rows) or None,
+              message="" if rows else (_ROUTER_WHY[0] or "no device data"))
+    return rows
+
+
+def _router_read(user, password):
     """Scrape the Xfinity/Technicolor gateway's connected-devices page.
 
     Session reuse: the authenticated cookie is cached to router_cookies.txt and
@@ -770,6 +794,7 @@ def router_scan(user, password):
     cd = _router_cooldown_remaining()
     if cd > 0:
         print(f"  ! router in lockout cooldown (~{cd} min left); skipping login")
+        _ROUTER_WHY[0] = f"login failed recently; waiting {cd} min before retrying"
         return []
 
     base = f"http://{ROUTER_HOST}"
@@ -796,6 +821,7 @@ def router_scan(user, password):
         # 2) Session missing/expired -> log in once.
         if not password:
             print("  ! router: no password available; skipping")
+            _ROUTER_WHY[0] = "no gateway password stored (netinv set-router-password)"
             return []
         try:
             opener.open(f"{base}/index.jst", timeout=10).read()
@@ -806,6 +832,7 @@ def router_scan(user, password):
                                timeout=15).read().decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             print(f"  ! router login/scrape failed: {e}")
+            _ROUTER_WHY[0] = f"couldn't reach the gateway: {e}"
             return []
         if not _router_valid(html):
             # The page can't tell us why: every gateway page carries "locked"
@@ -818,6 +845,8 @@ def router_scan(user, password):
                   f"gateway locked the account.\n    Not retrying for {ROUTER_COOLDOWN_MIN} "
                   f"min. Check the password at http://{ROUTER_HOST}, then run "
                   f"./netinv.py set-router-password (clears the wait).")
+            _ROUTER_WHY[0] = ("login refused: wrong password, or the gateway locked the "
+                              "account (check it at the gateway, then netinv set-router-password)")
             return []
         try:
             cj.save(ignore_discard=True, ignore_expires=True)
@@ -2227,7 +2256,7 @@ def cmd_update(args):
         print(f"  filled {filled} vendor(s) via OUI lookup")
     if args.cloud:
         import connectors
-        cloud_merge(master, connectors.discover())
+        cloud_merge(master, connectors.discover(report=source_ok))
     if args.auto_name:
         named = auto_name(master)
         print(f"  auto-named {named} device(s) from discovery")
@@ -2304,6 +2333,8 @@ def cmd_watch(args):
         # every status as it is instead of marking the house offline, logging
         # a 'leave' per device and alerting on each monitor half an hour on.
         blind = poll_is_blind(sightings)
+        source_ok("scan", not blind, count=len({s["mac"] for s in sightings}) or None,
+                  message=f"the scan heard nothing on {SUBNET}" if blind else "")
         if blind:
             warn(f"poll #{n}: the scan heard nothing on {SUBNET}; presence left unchanged")
             seen = set()
@@ -2333,6 +2364,7 @@ def cmd_watch(args):
         if not args.no_monitor:
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
                          lan_checked=not (blind or merge.partial))
+        health_alerts(do_email=args.email, do_notify=args.notify)
         if traffic_every and not args.once and time.time() - last_traffic >= traffic_every:
             last_traffic = time.time()
             threading.Thread(target=traffic_refresh, daemon=True).start()
@@ -2352,6 +2384,24 @@ def cmd_watch(args):
 # --------------------------------------------------------------------------- #
 MONITOR_WORD = {"offline": "OFFLINE", "online": "BACK ONLINE",
                 "battery-low": "BATTERY LOW", "battery-ok": "BATTERY OK"}
+
+
+def health_alerts(do_email=False, do_notify=False):
+    """Tell once when a data source has been failing for a day (health.py)."""
+    import health
+    for a in health.due_alerts(SOURCE_HEALTH):
+        title = f"netinventory: {a['label']} has stopped working"
+        body = (f"{a['label']} has been failing since {a['failing_since'].replace('T', ' ')}"
+                + (f" (last worked {a['last_ok'].replace('T', ' ')})" if a["last_ok"] else "")
+                + f".\n\n{a['message'] or 'No reason given.'}\n\nUntil it is fixed, what "
+                  "netinventory shows from it is out of date.")
+        log(f"alert {title}: {a['message']}")
+        if do_notify:
+            notify(title, a["message"] or "failing for a day")
+        if do_email:
+            ok, msg = send_email(title, body)
+            if not ok:
+                warn(f"health alert email: {msg}")
 
 
 def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
@@ -2377,7 +2427,7 @@ def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
     if wants_cloud and (cloud == "now" or (cloud == "auto" and (
             last is None or (now - last).total_seconds() >= every))):
         import connectors
-        readings = connectors.batteries()
+        readings = connectors.batteries(report=source_ok)
         meta["cloud_at"] = monitor._iso(now)
         print(f"  monitors: {len(readings)} battery reading(s) from the clouds")
     home_rows = home.load_home(HOME_CSV)
@@ -2973,7 +3023,7 @@ def cmd_monitor(args):
         return
     if act == "batteries":
         import connectors
-        readings = connectors.batteries()
+        readings = connectors.batteries(report=source_ok)
         for rd in sorted(readings, key=lambda r: (r["pct"] if r["pct"] is not None else 999)):
             pct = f"{rd['pct']}%" if rd["pct"] is not None else "?"
             print(f"  {pct:>5}  {rd['provider']:6} {rd['name'][:34]:34} {str(rd['level'])[:8]:8} "
@@ -2986,7 +3036,7 @@ def cmd_monitor(args):
         import home
         master = load_master()
         print("  asking the clouds for battery levels…")
-        rows = monitor.suggest(master, connectors.batteries(), mons,
+        rows = monitor.suggest(master, connectors.batteries(report=source_ok), mons,
                                home.load_home(HOME_CSV), local_macs())
         if not rows:
             print("  nothing new to suggest")
@@ -4175,6 +4225,12 @@ tr.dim td{color:var(--faint)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .sig-good{color:var(--good)}.sig-fair{color:var(--fair)}.sig-weak{color:var(--weak);font-weight:600}
 tbody tr[data-mac]{cursor:pointer}
+.health{border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.08);border-radius:8px;padding:8px 12px;margin:0 0 .6rem}
+.health.calm{border-color:var(--line);background:none;padding:4px 12px}
+.health summary{cursor:pointer}.health .bad{color:var(--weak);font-weight:600}
+.health table{border-collapse:collapse;margin-top:6px;width:100%}
+.health td{padding:3px 10px 3px 0;border:0;white-space:normal;vertical-align:top}
+.health .st-ok{color:var(--good)}.health .st-failing{color:var(--weak);font-weight:600}.health .st-idle{color:var(--fair)}
 .pairs{border:1px solid var(--warn-line);background:var(--warn-bg);border-radius:8px;padding:8px 12px;margin:0 0 .6rem}
 .pairs summary{cursor:pointer}
 .pairs .pg{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
@@ -4185,6 +4241,7 @@ tbody tr[data-mac]{cursor:pointer}
 __HISTCSS__
 __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
+<div id=health class=health hidden></div>
 <div id=pairs class=pairs hidden></div>
 <div class=bar>
  <input id=q placeholder="search all fields…">
@@ -4347,6 +4404,21 @@ q.addEventListener('input',()=>{ST.q=q.value;renderBody()});
 gb.addEventListener('change',()=>{ST.group=gb.value;renderBody()});
 cw.onclick=()=>tog('weak');co.onclick=()=>tog('off');cu.onclick=()=>tog('unnamed');cd.onclick=()=>tog('def');cg.onclick=()=>tog('guest');rst.onclick=reset;
 __HISTJS__
+// ---- data sources: is each one still answering? (/api/health) ----
+async function loadHealth(){let H;try{H=await (await fetch('api/health')).json()}catch(e){return}
+ if(!H.length){health.hidden=true;return}
+ const bad=H.filter(h=>h.state!='ok'),open=health.querySelector('details')?.open;
+ const when=s=>s?seenAt(s):'never';
+ const line=h=>h.state=='failing'?`failing since ${when(h.failing_since)}`+(h.last_ok?` (last worked ${when(h.last_ok)})`:'')
+  :h.state=='idle'?`not read since ${when(h.last_try)}: its data is old`
+  :`OK, ${when(h.last_ok)}`+(h.count!=null?` · ${h.count} found`:'');
+ health.className='health'+(bad.some(h=>h.state=='failing')?'':' calm');
+ health.innerHTML=`<details${open?' open':''}><summary>`+(bad.length
+  ?bad.map(h=>`<span class=bad>${esc(h.label)}</span>: ${esc(line(h))}`).join(' · ')
+  :`All ${H.length} data sources working`)+` <span class=dim>(data sources)</span></summary><table>`+
+  H.map(h=>`<tr><td>${esc(h.label)}</td><td class=st-${h.state}>${esc(line(h))}</td>`+
+   `<td style=color:var(--muted)>${esc(h.state=='ok'?'':h.message)}</td></tr>`).join('')+`</table></details>`;
+ health.hidden=false}
 // ---- MACs that look like one device (wired + Wi-Fi, or a new private address) ----
 const PKEY='netinv.pairs.dismissed';
 function dismissed(){try{return JSON.parse(localStorage.getItem(PKEY)||'[]')}catch(e){return []}}
@@ -4379,7 +4451,7 @@ function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
  if(!ST.built){buildFilters();ST.built=true}render()}
-load();setInterval(load,15000);loadPairs()</script>"""
+load();setInterval(load,15000);loadPairs();loadHealth();setInterval(loadHealth,60000)</script>"""
 
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
@@ -5548,7 +5620,7 @@ load();setInterval(load,60000)</script>"""
 
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
              "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
-             "/api/pairs")
+             "/api/pairs", "/api/health")
 
 
 def api_payload(path):
@@ -5561,6 +5633,9 @@ def api_payload(path):
         return api_summary(master)
     if path == "/api/pairs":
         return api_pairs(master)
+    if path == "/api/health":
+        import health
+        return health.summary(SOURCE_HEALTH)
     if path == "/api/alerts":
         return evaluate_alerts(master)
     if path == "/api/events":
@@ -5623,7 +5698,7 @@ def export_site(out):
         # Every page says it's a snapshot (the dashboard has no read-only
         # hint to replace), and none polls for news that can't come.
         html = html.replace("</style>", "</style>" + banner, 1)
-        html = re.sub(r"setInterval\(load,\d+\)", "0", html)
+        html = re.sub(r"setInterval\(load\w*,\d+\)", "0", html)
         if "/" in rel:
             html = html.replace("<meta charset=utf-8>", '<meta charset=utf-8><base href="../">', 1)
         files[rel] = html.encode()

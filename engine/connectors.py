@@ -1481,12 +1481,14 @@ BATTERY_READERS = {"ha": battery_ha, "tuya": battery_tuya, "blink": battery_blin
                    "waterguru": battery_waterguru}
 
 
-def batteries(providers=None, log=print, ble=True):
+def batteries(providers=None, log=print, ble=True, report=None):
     """Battery/online readings from every configured cloud that has them,
     plus this Mac's Bluetooth scan. One failing source is reported and
     skipped, never fatal. A scan that heard nothing adds no readings, so any
     'ble' reading means it ran: how a 'ble' monitor tells 'not heard' from
-    'not asked'."""
+    'not asked'. report(source, ok, count, message), if given, hears how
+    each source went (health.py)."""
+    report = report or (lambda *a: None)
     out = []
     for p in providers or [p for p in BATTERY_READERS if creds(p) is not None]:
         c = creds(p)
@@ -1496,14 +1498,18 @@ def batteries(providers=None, log=print, ble=True):
             got = BATTERY_READERS[p](c)
         except Exception as e:  # noqa: BLE001
             log(f"  ! {p} batteries: {e}")
+            report(p, False, None, str(e))
             continue
+        report(p, True, len(got), "")
         out += got
     if ble:
         got = battery_ble()
         if got is None:
             log("  ! bluetooth: scan unavailable (pip install bleak; allow Bluetooth "
                 "for this Python in System Settings > Privacy)")
+            report("ble", False, None, "Bluetooth scan unavailable")
         else:
+            report("ble", True, len(got), "")
             out += got
     return out
 
@@ -1521,8 +1527,10 @@ DISCOVERERS = {
 }
 
 
-def discover(providers=None):
-    """Run the given (or all configured) connectors; return normalized items."""
+def discover(providers=None, report=None):
+    """Run the given (or all configured) connectors; return normalized items.
+    One failing connector is reported (and to report(), if given) and skipped."""
+    report = report or (lambda *a: None)
     if providers is None:     # battery-only providers (govee-app) name nothing
         providers = [p for p in configured_providers() if p in DISCOVERERS]
     items = []
@@ -1531,7 +1539,13 @@ def discover(providers=None):
         if c is None:
             print(f"  ! {p}: not configured (run ./netinv.py set-cloud {p})")
             continue
-        got = DISCOVERERS[p](c)
+        try:
+            got = DISCOVERERS[p](c)
+        except Exception as e:  # noqa: BLE001
+            print(f"  ! {p}: {e}")
+            report(p, False, None, str(e))
+            continue
+        report(p, True, len(got), "")
         print(f"  {p}: {len(got)} devices")
         items += got
     return items
