@@ -3042,7 +3042,10 @@ def relay_take():
                 delete_source(src)
                 log(f"{src}: account deleted (asked on the website by {it.get('by') or '?'})")
             else:
-                saved = set_credentials(src, it.get("fields") or {})
+                fields = it.get("fields") or {}
+                if isinstance(fields, dict) and fields.get("url"):
+                    check_relayed_url(src, str(fields["url"]))
+                saved = set_credentials(src, fields)
                 log(f"{src}: stored {', '.join(saved)} from the website ({it.get('by') or '?'})")
                 if refreshable(src):
                     refresh_source(src)
@@ -3052,6 +3055,40 @@ def relay_take():
     if n:
         write_node_info()
     return n
+
+
+HA_PORT = 8123
+
+
+def check_relayed_url(src, url):
+    """An account URL that came through the website, checked on the Pi
+    before it's stored (and so before the Pi fetches it from inside the
+    home network). The URL already stored is always fine. Home Assistant:
+    on the home network, on its usual port (or the stored one). Anything
+    else: a public https address. Raises ValueError."""
+    import ipaddress
+    import connectors
+    from urllib.parse import urlparse
+    old = connectors.kc_get(src, "url") or ""
+    if old and url.rstrip("/") == old.rstrip("/"):
+        return url
+    if src != "ha":
+        return connectors.check_public_url(url)
+    u, o = urlparse(url), urlparse(old)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("Home Assistant's URL must be http:// or https://")
+    port = u.port or (443 if u.scheme == "https" else 80)
+    if port not in {HA_PORT, o.port or 0} - {0}:
+        raise ValueError(f"Home Assistant from the website: port {HA_PORT}"
+                         + (f" or {o.port}" if o.port and o.port != HA_PORT else ""))
+    try:
+        addrs = {i[4][0] for i in socket.getaddrinfo(u.hostname, port, proto=socket.IPPROTO_TCP)}
+    except (OSError, UnicodeError) as e:
+        raise ValueError(f"{u.hostname} doesn't resolve: {e}") from e
+    net = ipaddress.ip_network(SUBNET, strict=False)
+    if not addrs or any(ipaddress.ip_address(a.split("%")[0]) not in net for a in addrs):
+        raise ValueError("Home Assistant must be on the home network")
+    return url
 
 
 def relay_check(src, values, have):
