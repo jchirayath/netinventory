@@ -181,7 +181,11 @@ cd ios && fastlane beta
 
 (`flutter build ipa` archives fine and then fails its own export for want
 of an Xcode account; the `xcodebuild -exportArchive` step is the one that
-signs.) `Info.plist` declares `ITSAppUsesNonExemptEncryption = false`
+signs.) `fastlane beta` stops before uploading if App Store Connect already
+has that build number. altool sometimes prints "UPLOAD SUCCEEDED" and
+still ends with an error (a missing resume file); the lane then looks for
+the build in App Store Connect for up to ten minutes and passes only if it
+arrives. `Info.plist` declares `ITSAppUsesNonExemptEncryption = false`
 (HTTPS only), so builds don't wait on the export-compliance question.
 
 ## Tests
