@@ -209,6 +209,30 @@ class Api {
         'note': ?note,
       });
 
+  // Traffic: the last sample, who captures it, and Run now (202 = asked of
+  // the copy that captures, or started here).
+  Future<Map<String, dynamic>> traffic() async =>
+      (await _get('/api/traffic')) as Map<String, dynamic>;
+  Future<WriteResult> trafficRun() => _post('/api/traffic-run', {});
+
+  // Sync to apps: what can be pushed where, previews and pushes (202 = asked).
+  Future<Map<String, dynamic>> pushInfo() async =>
+      (await _get('/api/push')) as Map<String, dynamic>;
+  Future<WriteResult> push(String app, String mode,
+          {bool apply = false, String device = '', bool createAreas = false}) =>
+      _post('/api/push', {
+        'app': app,
+        'mode': mode,
+        'apply': apply,
+        'device': device,
+        'create_areas': createAreas,
+      });
+
+  // Help: the docs on this copy, and one doc's markdown.
+  Future<List<dynamic>> helpIndex() async => (await _get('/api/help')) as List<dynamic>;
+  Future<Map<String, dynamic>> helpDoc(String id) async =>
+      (await _get('/api/help/${Uri.encodeComponent(id)}')) as Map<String, dynamic>;
+
   /// Store an account on `node` (the website itself, or the Pi through it: 202).
   Future<WriteResult> sourceCredentials(String source, Map<String, String> fields, String node) =>
       _post('/api/source-credentials', {'source': source, 'fields': fields, 'node': node});

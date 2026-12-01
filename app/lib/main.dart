@@ -15,6 +15,8 @@ import 'edit.dart';
 import 'history.dart';
 import 'insights.dart';
 import 'people.dart';
+import 'addrmap.dart';
+import 'help.dart';
 import 'status.dart';
 import 'settings.dart';
 import 'theme.dart';
@@ -162,7 +164,7 @@ class NetInvApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: buildTheme(Brightness.light),
       darkTheme: buildTheme(Brightness.dark),
-      themeMode: ThemeMode.dark,
+      themeMode: ThemeMode.system, // light or dark, as the phone is set
       home: const HomePage(),
     );
   }
@@ -461,6 +463,9 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    // Light or dark as the phone is set. Reading the theme here also rebuilds
+    // this page (and so every tab) when the phone switches.
+    Brand.light = Theme.of(context).brightness == Brightness.light;
     return Scaffold(
       body: SafeArea(
         child: Column(children: [
@@ -538,7 +543,12 @@ class _HomePageState extends State<HomePage> {
         ),
         const Spacer(),
         _hostChip(),
-        const SizedBox(width: 6),
+        IconButton(
+          onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => HelpScreen(api: _api))),
+          tooltip: 'Help',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.help_outline_rounded, size: 19),
+        ),
         IconButton(
           onPressed: _loading ? null : _refresh,
           tooltip: 'Refresh',
@@ -891,6 +901,10 @@ class _HomePageState extends State<HomePage> {
         collapsed: _collapsed);
     return Column(children: [
       PairsBanner(api: _api, pairs: _pairs, canEdit: _canEdit, onChanged: _refresh),
+      AddressMap(
+          devices: _devices,
+          alertMacs: {for (final a in _alerts.cast<Map>()) '${a['mac']}'},
+          onOpen: _showDevice),
       _controlBar(),
       const Divider(),
       Expanded(

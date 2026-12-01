@@ -92,7 +92,7 @@ class StatusTab extends StatefulWidget {
 
 class _StatusTabState extends State<StatusTab> {
   int _view = 0; // 0 status, 1 sources
-  Map<String, dynamic>? _status, _sources;
+  Map<String, dynamic>? _status, _sources, _traffic;
   String? _error;
   final Set<String> _busy = {};
 
@@ -111,10 +111,13 @@ class _StatusTabState extends State<StatusTab> {
   Future<void> _load() async {
     try {
       final r = await Future.wait([widget.api.status(), widget.api.sources()]);
+      // traffic is optional: an agent without it shows the other views
+      final t = await widget.api.traffic().catchError((_) => <String, dynamic>{});
       if (!mounted) return;
       setState(() {
         _status = r[0];
         _sources = r[1];
+        _traffic = t;
         _error = null;
       });
     } on ApiError catch (e) {
@@ -151,12 +154,17 @@ class _StatusTabState extends State<StatusTab> {
           segments: const [
             ButtonSegment(value: 0, label: Text('Status'), icon: Icon(Icons.monitor_heart_outlined, size: 17)),
             ButtonSegment(value: 1, label: Text('Sources'), icon: Icon(Icons.tune_rounded, size: 17)),
+            ButtonSegment(value: 2, label: Text('Traffic'), icon: Icon(Icons.swap_vert_rounded, size: 17)),
           ],
           selected: {_view},
           onSelectionChanged: (v) => setState(() => _view = v.first),
         ),
         const SizedBox(height: 12),
-        ...(_view == 0 ? _statusView(context) : _sourcesView(context)),
+        ...(_view == 0
+            ? _statusView(context)
+            : _view == 1
+                ? _sourcesView(context)
+                : _trafficView(context)),
       ]),
     );
   }
@@ -269,6 +277,114 @@ class _StatusTabState extends State<StatusTab> {
         ],
       ]),
     );
+  }
+
+  // ── Traffic ─────────────────────────────────────────────────────────────────
+
+  List<Widget> _trafficView(BuildContext context) {
+    final t = _traffic ?? {};
+    if (t.isEmpty) return [Text('Traffic unavailable on this copy.', style: TextStyle(color: Brand.offline))];
+    final places = (t['places'] as List? ?? const []).cast<Map>();
+    final run = '${t['runs_on'] ?? ''}';
+    final w = places.firstWhere((p) => p['node'] == run, orElse: () => const {});
+    final by = t['by'] as Map? ?? const {};
+    final issues = (t['issues'] as List? ?? const []).cast<Map>();
+    final bad = (t['devices'] as List? ?? const []).cast<Map>().where((d) => d['worst'] != 'info').toList();
+    final now = DateTime.now();
+    final sevColor = {'high': Brand.weak, 'medium': Brand.fair, 'low': Brand.teal};
+    return [
+      Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+            color: Brand.surface, borderRadius: BorderRadius.circular(10), border: Border.all(color: Brand.line)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text.rich(TextSpan(style: const TextStyle(fontSize: 13.5), children: [
+            const TextSpan(text: 'Captured by '),
+            TextSpan(text: nodeName(run), style: const TextStyle(fontWeight: FontWeight.w700)),
+            if ('${w['host'] ?? ''}'.isNotEmpty) TextSpan(text: ' (${w['host']}${'${w['ip'] ?? ''}'.isEmpty ? '' : ' · ${w['ip']}'})'),
+          ])),
+          Text(
+              [
+                if ('${w['capture'] ?? ''}'.isNotEmpty) '${w['capture']}',
+                if ('${t['every'] ?? ''}'.isNotEmpty) 'a sample every ${t['every']}',
+                if (t['state'] == 'off') 'turned off on Sources',
+                if (t['state'] == 'paused') 'paused on Sources',
+                if ('${by['label'] ?? ''}'.isNotEmpty) 'last sample by ${by['label']}',
+              ].join(' · '),
+              style: TextStyle(fontSize: 12, color: Brand.offline)),
+          if (widget.canEdit) ...[
+            const SizedBox(height: 6),
+            Row(children: [
+              const Text('Captured by ', style: TextStyle(fontSize: 12.5)),
+              Flexible(
+                child: DropdownButton<String>(
+                  value: places.any((p) => p['node'] == run) ? run : null,
+                  isDense: true,
+                  isExpanded: true,
+                  items: [
+                    for (final p in places)
+                      DropdownMenuItem(
+                        value: '${p['node']}',
+                        enabled: p['can'] == true || p['node'] == run,
+                        child: Text('${nodeName('${p['node']}')}${p['can'] == true ? '' : ' · ${p['why']}'}',
+                            style: TextStyle(fontSize: 13, color: p['can'] == true ? null : Brand.offline)),
+                      ),
+                  ],
+                  onChanged: (v) {
+                    if (v == null || v == run) return;
+                    _write(widget.api.sourceSet('traffic', runsOn: v), '${nodeName(v)} takes the samples now');
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                  onPressed: t['can_run'] == true
+                      ? () => _write(widget.api.trafficRun(), 'Capture started')
+                      : null,
+                  child: const Text('Run now')),
+            ]),
+          ],
+        ]),
+      ),
+      const SizedBox(height: 10),
+      if ('${t['captured_at'] ?? ''}'.isEmpty)
+        Text('No sample yet.', style: TextStyle(color: Brand.offline))
+      else ...[
+        Text(
+            'Listened ${(t['seconds'] as num? ?? 0).round()} s on ${t['where'] ?? ''} · '
+            '${seenText('${t['captured_at']}', now)} · ${t['frames'] ?? 0} packets',
+            style: TextStyle(fontSize: 12.5, color: Brand.offline)),
+        const SizedBox(height: 8),
+        Text('Devices to look at (${bad.length})', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        if (bad.isEmpty)
+          Text('No device is misbehaving in this sample.', style: TextStyle(fontSize: 12.5, color: Brand.offline))
+        else
+          for (final d in bad)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 3),
+              child: Text(
+                  '${d['name'] ?? d['mac']} · ${(d['issues'] as List? ?? const []).map((i) => (i as Map)['title']).join(', ')}',
+                  style: const TextStyle(fontSize: 12.5)),
+            ),
+        const SizedBox(height: 8),
+        Text('Issues (${issues.length})', style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        for (final i in issues)
+          Container(
+            margin: const EdgeInsets.only(top: 6),
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+            decoration: BoxDecoration(
+              color: Brand.surface,
+              borderRadius: BorderRadius.circular(8),
+              border: Border(left: BorderSide(color: sevColor[i['severity']] ?? Brand.offline, width: 3)),
+            ),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('${i['title']}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              Text('${i['detail'] ?? ''}', style: TextStyle(fontSize: 12, color: Brand.offline)),
+              if ('${i['fix'] ?? ''}'.isNotEmpty) Text('Fix: ${i['fix']}', style: TextStyle(fontSize: 12, color: Brand.teal)),
+            ]),
+          ),
+      ],
+    ];
   }
 
   // ── Sources ─────────────────────────────────────────────────────────────────

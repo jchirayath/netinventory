@@ -6,17 +6,21 @@
 import 'package:flutter/material.dart';
 
 class Brand {
-  static const teal = Color(0xFF2DD4BF);
-  static const tealSoft = Color(0xFF5EEAD4);
-  static const ink = Color(0xFF0B1220); // app background
-  static const surface = Color(0xFF111A2B); // cards / rows
-  static const surfaceAlt = Color(0xFF16223A); // group headers, chips
-  static const line = Color(0xFF223148);
+  /// Light or dark, as the phone is set; HomePage sets it from the theme it
+  /// builds with (and rebuilds when that changes).
+  static bool light = false;
 
-  static const good = Color(0xFF34D399);
-  static const fair = Color(0xFFFBBF24);
-  static const weak = Color(0xFFF87171);
-  static const offline = Color(0xFF64748B);
+  static Color get teal => light ? const Color(0xFF0F766E) : const Color(0xFF2DD4BF);
+  static Color get tealSoft => light ? const Color(0xFF0D9488) : const Color(0xFF5EEAD4);
+  static Color get ink => light ? const Color(0xFFF5F7FB) : const Color(0xFF0B1220); // background
+  static Color get surface => light ? Colors.white : const Color(0xFF111A2B); // cards / rows
+  static Color get surfaceAlt => light ? const Color(0xFFEEF2F7) : const Color(0xFF16223A); // headers, chips
+  static Color get line => light ? const Color(0xFFD6DDE8) : const Color(0xFF223148);
+
+  static Color get good => light ? const Color(0xFF047857) : const Color(0xFF34D399);
+  static Color get fair => light ? const Color(0xFFB45309) : const Color(0xFFFBBF24);
+  static Color get weak => light ? const Color(0xFFB91C1C) : const Color(0xFFF87171);
+  static Color get offline => const Color(0xFF64748B);
 
   /// Row height for the device list. Small on purpose.
   static const rowH = 52.0;
