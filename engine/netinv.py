@@ -3526,6 +3526,13 @@ def copy_credentials_to_hub(src):
     return out.strip()[-200:]
 
 
+def _reported_by_runner(nodes):
+    """On the Pi, what it can run is what its sources service reports
+    (nodes.json): the dashboard process has neither its settings (traffic
+    via sudo) nor its sandbox, so its own view would be wrong."""
+    return NODE == "hub" and NODE in nodes
+
+
 def api_sources(local=False, editor=False, relay=None):
     """GET /api/sources: every source, whether it's on, where it runs,
     whether each copy can run it and holds its account, and how it's
@@ -3537,7 +3544,8 @@ def api_sources(local=False, editor=False, relay=None):
     import store
     nodes = sources.load_nodes(NODES_JSON)
     me = dict(node_info(), node=NODE, at=now_stamp().replace(" ", "T"))
-    nodes[NODE] = me
+    if not _reported_by_runner(nodes):
+        nodes[NODE] = me
     rows = sources.load(SOURCES_CSV)
     hl = {h["source"]: h for h in health.summary(SOURCE_HEALTH, off=sources_off())}
     pending = {r["Source"]: r["Requested"]
@@ -5468,7 +5476,8 @@ def api_traffic():
         out["by"] = stats.get("by") or {}
     run = check_node("traffic")
     nodes = sources.load_nodes(NODES_JSON)
-    nodes[NODE] = dict(node_info(), node=NODE, at=now_stamp().replace(" ", "T"))
+    if not _reported_by_runner(nodes):
+        nodes[NODE] = dict(node_info(), node=NODE, at=now_stamp().replace(" ", "T"))
     where = []
     for n in sources.NODE_NAMES:
         info = nodes.get(n)

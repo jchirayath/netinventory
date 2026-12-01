@@ -643,6 +643,20 @@ class TestTrafficPlace(_Files):
             self.assertEqual(netinv._capture_how(), "captures on this machine (sudo)")
 
 
+class TestHubPages(_Files):
+    node = "hub"
+
+    def test_the_pis_pages_show_what_its_sources_service_reports(self):
+        sources.put_node(dict(CAN_ALL, capture="captures on this machine (sudo)"), node="hub")
+        with mock.patch.object(netinv, "TRAFFIC_VIA", ""), \
+                mock.patch.object(netinv, "TRAFFIC_JSON", self.p("traffic.json")):
+            t = netinv.api_traffic()          # this process can't capture; the service can
+            s = netinv.api_sources()
+        hub = next(p for p in t["places"] if p["node"] == "hub")
+        self.assertEqual((hub["can"], hub["capture"]), (True, "captures on this machine (sudo)"))
+        self.assertTrue(next(n for n in s["nodes"] if n["node"] == "hub")["traffic"])
+
+
 class TestPage(unittest.TestCase):
     def test_sources_tab_badge_and_page_script(self):
         import shutil
