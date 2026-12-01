@@ -1516,6 +1516,13 @@ def send_email(subject, body, c=None):
     """Send one plain-text email: SMTP when a full login is stored, otherwise
     (or when SMTP fails) through Mail.app. Returns (ok, message); never
     raises, so a mail outage cannot stop a watch."""
+    if c is None:                       # Email alerts' Runs on (the Sources page)
+        mode, node = mail_route()
+        if mode == "off":
+            return False, "email alerts are turned off on the Sources page"
+        if mode == "queue":
+            queue_mail(subject, body)
+            return True, f"queued for {node_label(node) if node else 'later'}"
     s = c or email_settings()
     if not s.get("to"):
         return False, "email not configured; run: netinv set-email"
@@ -1527,6 +1534,139 @@ def send_email(subject, body, c=None):
         return ok, (f"{mail_msg} (SMTP failed: {msg})" if ok
                     else f"SMTP: {msg}; {mail_msg}")
     return send_via_mail_app(subject, body, s["to"], s.get("from") or s.get("username"))
+
+
+# --------------------------------------------------------------------------- #
+# Email alerts as a source: one copy sends them all, or each its own
+# --------------------------------------------------------------------------- #
+OUTBOX = os.path.join(DATA_DIR, "outbox.csv")
+OUTBOX_FIELDS = ("Id", "Created", "Node", "Subject", "Body", "Tries", "Error")
+OUTBOX_KEEP_H = 72                       # undelivered mail older than this is dropped
+_MAIL_QUEUED = [False]                   # this process queued mail: sync soon
+
+
+def mail_route():
+    """(mode, node) for mail written on this copy: ('direct', '') each copy
+    sends its own (no Email alerts row); ('off', '') nothing is sent;
+    ('send', NODE) this copy sends everyone's; ('queue', node) hand it to
+    node, or hold it while Email alerts is paused."""
+    import sources
+    row = sources.load(SOURCES_CSV).get("email")
+    if not row:
+        return "direct", ""
+    st = sources.state(row)
+    if st == "off":
+        return "off", ""
+    node = (row.get("RunsOn") or "").strip()
+    if not node:
+        return ("direct", "") if st == "on" else ("queue", "")
+    if st == "on" and node == NODE:
+        return "send", NODE
+    return "queue", node
+
+
+def can_send_email():
+    """Whether mail written here reaches someone: queued for the mailer, or
+    sent from here with a full SMTP login."""
+    mode, _node = mail_route()
+    return mode == "queue" or (mode in ("direct", "send") and email_ready())
+
+
+def queue_mail(subject, body):
+    """Leave one message in outbox.csv (synced) for the copy that sends."""
+    import secrets
+    rows = store.read_rows(OUTBOX, OUTBOX_FIELDS)
+    rows.append({"Id": secrets.token_hex(8), "Created": now_stamp().replace(" ", "T"),
+                 "Node": NODE, "Subject": str(subject)[:300], "Body": str(body)[:20000],
+                 "Tries": "0", "Error": ""})
+    store.write_rows(OUTBOX, OUTBOX_FIELDS, rows[-500:])
+    _MAIL_QUEUED[0] = True
+
+
+def _smtp_host_ok(s):
+    """The website and the Pi send a stored SMTP login only to a public
+    server (an account set up from the website must not aim it inward)."""
+    import connectors
+    if connectors.PUBLIC_ONLY and s.get("smtp_host"):
+        connectors._public_addresses(s["smtp_host"], int(s.get("smtp_port") or 587))
+
+
+def outbox_pass():
+    """On the copy that sends (or, when each sends its own, for mail this
+    copy queued earlier): send what's waiting in outbox.csv, drop what's
+    been undeliverable for OUTBOX_KEEP_H hours. Returns how many went."""
+    rows = store.read_rows(OUTBOX, OUTBOX_FIELDS)
+    if not rows:
+        return 0
+    mode, _node = mail_route()
+    if mode == "send":
+        mine = {r["Id"] for r in rows}
+    elif mode == "direct":
+        mine = {r["Id"] for r in rows if r["Node"] == NODE}
+    else:
+        return 0
+    if not mine:
+        return 0
+    if not email_ready():
+        source_ok("email", False, message=f"{len(mine)} waiting; no SMTP login on "
+                                          f"{node_label(NODE)}")
+        return 0
+    s = email_settings()
+    try:
+        _smtp_host_ok(s)
+    except ValueError as e:
+        source_ok("email", False, message=str(e))
+        return 0
+    cut = (dt.datetime.now() - dt.timedelta(hours=OUTBOX_KEEP_H)).isoformat(timespec="seconds")
+    gone, changed, last_err = set(), {}, ""
+    for r in rows:
+        if r["Id"] not in mine:
+            continue
+        if r["Created"] < cut:
+            warn(f"email: dropped undeliverable \"{r['Subject']}\" from {r['Created']}")
+            gone.add(r["Id"])
+            continue
+        ok, msg = send_smtp(r["Subject"], r["Body"], s)
+        if ok:
+            gone.add(r["Id"])
+        else:
+            last_err = msg
+            changed[r["Id"]] = dict(r, Tries=str(int(r["Tries"] or 0) + 1), Error=msg[:200])
+    # re-read: mail queued meanwhile stays
+    now_rows = store.read_rows(OUTBOX, OUTBOX_FIELDS)
+    store.write_rows(OUTBOX, OUTBOX_FIELDS, [changed.get(r["Id"], r) for r in now_rows
+                                             if r["Id"] not in gone])
+    sent = len(gone) - sum(1 for i in gone if i in changed)
+    source_ok("email", not last_err, count=sent,
+              message=last_err[:200] if last_err else f"{sent} sent from the outbox")
+    return sent
+
+
+def email_check():
+    """Check now for Email alerts: sign in to the SMTP server and leave,
+    sending nothing."""
+    import smtplib
+    import ssl
+    s = email_settings()
+    if not email_ready():
+        mode, node = mail_route()
+        source_ok("email", mode == "queue", message=(
+            f"mail here goes to {node_label(node)}" if mode == "queue" and node else
+            f"no SMTP login on {node_label(NODE)}"))
+        return
+    try:
+        _smtp_host_ok(s)
+        port = int(s["smtp_port"])
+        ctx = ssl.create_default_context()
+        server = (smtplib.SMTP_SSL(s["smtp_host"], port, context=ctx, timeout=20) if port == 465
+                  else smtplib.SMTP(s["smtp_host"], port, timeout=20))
+        with server:
+            if port != 465:
+                server.starttls(context=ctx)
+            server.login(s["username"], s["password"])
+        source_ok("email", True, message=f"signed in to {s['smtp_host']}; nothing sent")
+    except Exception as e:  # noqa: BLE001
+        source_ok("email", False, message=str(e)[:200])
 
 
 def send_smtp(subject, body, c):
@@ -2760,7 +2900,10 @@ def cmd_watch(args):
             last_traffic = time.time()
             threading.Thread(target=traffic_refresh, daemon=True).start()
         sync_target = args.sync or SYNC_TARGET
-        if sync_target and time.time() - last_sync >= sync_every:
+        # mail queued for the website goes on its way within the minute
+        if sync_target and (time.time() - last_sync >= sync_every
+                            or (_MAIL_QUEUED[0] and time.time() - last_sync >= 60)):
+            _MAIL_QUEUED[0] = False
             last_sync = time.time()
             run_sync(sync_target)
         if not blind:                    # a blind watch shouldn't look healthy outside
@@ -2936,6 +3079,7 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
         backup_pass()
     if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0) and src_here("ha-presence"):
         ha_presence_pass()
+    outbox_pass()                        # mail waiting for this copy to send
     if not once and due("node", 600):
         write_node_info()
 
@@ -2967,19 +3111,21 @@ def node_pass(clocks, on_change=None):
         wrote = True
     if refresh_requests_pass() is not None:
         wrote = True
-    if email_ready() and due("alerts", 300):
+    if outbox_pass():
+        wrote = True
+    if can_send_email() and due("alerts", 300):
         health_alerts(do_email=True)    # for the sources this copy runs
     cloud_every = monitor.parse_duration(MONITOR_CLOUD_EVERY) or 3600
     for src in source_catalog():
-        if src in sources.FIXED or not src_here(src):
-            continue
+        if src in sources.FIXED or src == "email" or not src_here(src):
+            continue                     # email: outbox_pass above
         try:
             if web_refuses(src):
                 if due("refused:" + src, 3600):
                     wrote = True
             elif src == "internet":
                 if INTERNET_CHECK:
-                    internet_pass(do_email=email_ready())
+                    internet_pass(do_email=can_send_email())
                     wrote = True
                 if due("speed", monitor.parse_duration(SPEED_EVERY) or 0):
                     threading.Thread(target=speed_pass, daemon=True).start()
@@ -3109,6 +3255,10 @@ def relay_take():
                 fields = it.get("fields") or {}
                 if isinstance(fields, dict) and fields.get("url"):
                     check_relayed_url(src, str(fields["url"]))
+                if isinstance(fields, dict) and fields.get("smtp_host"):
+                    import connectors
+                    connectors._public_addresses(str(fields["smtp_host"]),
+                                                 int(fields.get("smtp_port") or 587))
                 saved = set_credentials(src, fields)
                 log(f"{src}: stored {', '.join(saved)} from the website ({it.get('by') or '?'})")
                 if refreshable(src):
@@ -3208,7 +3358,7 @@ def remote_gateway_pass(master, applied):
 def refreshable(src):
     import connectors
     return src in ("gateway", "sync", "code", "internet", "backup", "ha-presence", "ble",
-                   "traffic", "kasa") \
+                   "traffic", "kasa", "email") \
         or src in connectors.BATTERY_READERS or src in connectors.DISCOVERERS
 
 
@@ -3219,6 +3369,9 @@ SCANNER_CHECKS = ("sync", "code", "backup")
 def check_node(src):
     """The copy that answers Check now for src."""
     import sources
+    if src == "email":
+        node = mail_route()[1]
+        return node or NODE              # each sends its own: the copy asked
     return "scanner" if src in SCANNER_CHECKS else sources.runner(src, path=SOURCES_CSV)
 
 
@@ -3229,7 +3382,9 @@ def refresh_source(src, master=None):
     import health
     if not refreshable(src):
         raise ValueError(f"{src} can't be checked on demand")
-    if web_refuses(src):
+    if src == "email":
+        email_check()
+    elif web_refuses(src):
         pass
     elif src == "traffic":
         if not traffic_can_run():
@@ -3343,7 +3498,7 @@ def sources_off():
 def source_catalog():
     """Every source the Sources page lists, built-in ones first."""
     import connectors
-    return list(dict.fromkeys([*BUILTIN_ORDER, *connectors.PROVIDERS]))
+    return list(dict.fromkeys([*BUILTIN_ORDER, "email", *connectors.PROVIDERS]))
 
 
 def credential_fields(src):
@@ -3351,7 +3506,13 @@ def credential_fields(src):
     import connectors
     if src == "gateway":
         return GATEWAY_FIELDS
+    if src == "email":
+        return EMAIL_FIELDS + EMAIL_OPTIONAL
     return list(connectors.PROVIDERS.get(src) or [])
+
+
+# Account fields a source can do without ("send as" defaults to the login).
+OPTIONAL_FIELDS = {"from"}
 
 
 def _gateway_in_keychain():
@@ -3439,6 +3600,7 @@ def node_info():
             libs[m] = False
     provs = {p: f for p, f in connectors.PROVIDERS.items() if f}
     provs["gateway"] = GATEWAY_FIELDS
+    provs["email"] = EMAIL_FIELDS + EMAIL_OPTIONAL
     setup = {}
     for p, fl in provs.items():
         try:
@@ -3454,7 +3616,7 @@ def node_info():
             "host": socket.gethostname().split(".")[0][:40],
             "ip": _lan_ip() if lan else "",
             "capture": _capture_how(), "traffic_every": TRAFFIC_EVERY if traffic_can_run() else "",
-            "email": email_ready()}
+            "email": can_send_email()}
 
 
 def _capture_how():
@@ -3517,7 +3679,11 @@ def set_credentials(src, values):
                 check_public_url(vals[k])
     if src == "gateway" and "user" not in vals and not credential_stored(src, "user"):
         vals["user"] = "admin"          # the gateway's usual login
-    missing = [f for f in names if f not in vals and not credential_stored(src, f)]
+    missing = [f for f in names if f not in vals and f not in OPTIONAL_FIELDS
+               and not credential_stored(src, f)]
+    if src == "email" and NODE == "web" and vals.get("smtp_host"):
+        import connectors           # see _smtp_host_ok
+        connectors._public_addresses(vals["smtp_host"], int(vals.get("smtp_port") or 587))
     if missing:
         raise ValueError("still needed: " + ", ".join(missing))
     moved = [f for f, s, _p in fields
@@ -3620,13 +3786,17 @@ def api_sources(local=False, editor=False, relay=None):
     def ready(fields, stored):
         if not fields:
             return "builtin"
-        return "ready" if len(stored) == len(fields) else "partial" if stored else "none"
+        need = [f for f, _s, _p in fields if f not in OPTIONAL_FIELDS]
+        have = [f for f in need if f in stored]
+        return "ready" if len(have) == len(need) else "partial" if stored else "none"
     out = []
     for src in source_catalog():
         fields = credential_fields(src)
         names = [f for f, _s, _p in fields]
         row = rows.get(src) or {}
         run = sources.runner(src, row)
+        if src == "email" and not (row.get("RunsOn") or "").strip():
+            run = ""                     # each copy sends its own
         where = []
         for n in sources.NODE_NAMES:
             info = nodes.get(n)
@@ -3643,9 +3813,11 @@ def api_sources(local=False, editor=False, relay=None):
             "fields_by_node": by_node, "relay": rl,
             "source": src, "label": health.LABELS.get(src, src),
             "about": sources.ABOUT.get(src, ""), "account": bool(fields),
-            "fixed": src in sources.FIXED, "runs_on": run, "runs_on_label": node_label(run),
+            "fixed": src in sources.FIXED, "runs_on": run,
+            "runs_on_label": node_label(run) if run else "each copy",
             "where": where,
-            "setup": next(w["setup"] for w in where if w["node"] == run),
+            "setup": next((w["setup"] for w in where if w["node"] == run),
+                          ready(fields, mine)),
             "setup_here": ready(fields, mine),
             "fields": [dict({"name": f, "secret": s, "prompt": p, "set": f in mine},
                             **({"value": _credential_value(src, f)}
@@ -6330,8 +6502,9 @@ function healthLine(s){
 function runsOn(s){
  const w=s.where.find(x=>x.node==s.runs_on)||{};
  const warn=!w.can?`<span class=why>${esc(w.why||'')}</span>`:s.account&&w.setup!='ready'?`<span class=why>its account isn't set up there</span>`:'';
- if(s.fixed||!WRITABLE)return `<div class=ro>Runs on <b>${esc(s.runs_on_label)}</b>${s.fixed?' <span class=ab>(part of the network scan)</span>':''} ${warn}</div>`;
- return `<div class=ro><label for="ro-${esc(s.source)}">Runs on</label><select class=btn id="ro-${esc(s.source)}" data-act=runs data-src="${esc(s.source)}">`+
+ if(s.fixed||!WRITABLE)return `<div class=ro>${s.source=='email'?'Sent by':'Runs on'} <b>${esc(s.runs_on_label)}</b>${s.fixed?' <span class=ab>(part of the network scan)</span>':''} ${warn}</div>`;
+ return `<div class=ro><label for="ro-${esc(s.source)}">${s.source=='email'?'Sent by':'Runs on'}</label><select class=btn id="ro-${esc(s.source)}" data-act=runs data-src="${esc(s.source)}">`+
+  (s.source=='email'?`<option value=""${s.runs_on==''?' selected':''}>each copy sends its own</option>`:'')+
   s.where.map(x=>`<option value="${x.node}"${x.node==s.runs_on?' selected':''}${!x.can&&x.node!=s.runs_on?' disabled':''}>`+
    esc(x.label.replace(/^the /,''))+(x.can?(s.account?' · '+(SETUP[x.setup]||x.setup).toLowerCase():''):' · '+x.why)+'</option>').join('')+
   `</select> ${warn}</div>`}
@@ -7068,7 +7241,7 @@ AUDIT_KEYS = ("device", "mac", "id", "old", "room", "name", "type", "app", "key"
 SCAN_FILES = {"devices.csv", "monitor_state.json", "events.csv", "app_rooms.csv",
               "battery_history.csv", "traffic.json", "source_health.json",
               "source_results.json", "nodes.json", "internet.json", "ha_presence.json",
-              "signal_history.csv"}
+              "signal_history.csv", "outbox.csv"}
 _audit_lock = threading.Lock()
 
 

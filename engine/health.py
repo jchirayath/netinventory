@@ -30,11 +30,12 @@ LABELS = {"gateway": "Xfinity gateway", "scan": "Network scan", "mdns": "mDNS",
           "ble": "Bluetooth", "poolhound": "WaterGuru (poolhound)",
           "waterguru": "WaterGuru", "wyze": "Wyze", "apple": "Apple (iCloud)",
           "sync": "Sync to the Pi", "code": "Code version", "backup": "Backups",
-          "internet": "Internet", "ha-presence": "Home Assistant phones"}
+          "internet": "Internet", "ha-presence": "Home Assistant phones",
+          "email": "Email alerts"}
 # What each source is for, on the Status page.
 KINDS = {"gateway": "network", "scan": "network", "mdns": "network", "ssdp": "network",
          "sync": "system", "code": "system", "backup": "system", "internet": "system",
-         "ha-presence": "people"}
+         "ha-presence": "people", "email": "system"}
 
 
 def _now(now=None):

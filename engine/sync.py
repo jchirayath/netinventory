@@ -52,6 +52,8 @@ FILES = {
     "refresh_requests.csv": ("merge3", ("Source",), None, True),
     # sources turned off or paused on the Sources page, on any copy
     "sources.csv":         ("merge3", ("Source",), None, True),
+    # email waiting for the copy that sends it (Email alerts' Runs on)
+    "outbox.csv":          ("merge3", ("Id",), None, True),
     "devices.csv":         ("merge3", ("MAC",), ("Device", "Notes", "Forgotten"), False),
     # only in scanner mode, from the scanner to the other copy
     "monitor_state.json":  ("push", (), None, False),

@@ -887,6 +887,74 @@ class TestLoginTokens(unittest.TestCase):
                     self.assertEqual(connectors.token_path("blink"), legacy)
 
 
+class TestMailer(_Files):
+    """Email alerts as a source: one copy sends them all, or each its own."""
+
+    def setUp(self):
+        super().setUp()
+        for k, v in (("OUTBOX", self.p("outbox.csv")),):
+            m = mock.patch.object(netinv, k, v)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def test_routing(self):
+        self.assertEqual(netinv.mail_route(), ("direct", ""))          # no row: as before
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        self.assertEqual(netinv.mail_route(), ("queue", "web"))         # the Mac hands it over
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="scanner")
+        self.assertEqual(netinv.mail_route(), ("send", "scanner"))      # kept as said
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="")
+        self.assertEqual(netinv.mail_route(), ("direct", ""))
+        sources.update(netinv.SOURCES_CSV, "email", enabled=False)
+        self.assertEqual(netinv.mail_route(), ("off", ""))
+        self.assertFalse(netinv.send_email("s", "b")[0])
+
+    def test_queued_on_one_copy_sent_by_the_mailer_once(self):
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        ok, msg = netinv.send_email("netinventory: x", "body\nline 2")
+        self.assertEqual((ok, msg), (True, "queued for the website"))
+        self.assertTrue(netinv._MAIL_QUEUED[0])
+        self.assertEqual(netinv.outbox_pass(), 0)                      # not the mailer
+        sent = []
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch.object(netinv, "email_ready", return_value=True), \
+                mock.patch.object(netinv, "email_settings", return_value={"smtp_host": "m"}), \
+                mock.patch.object(netinv, "send_smtp",
+                                  side_effect=lambda s, b, c: sent.append((s, b)) or (True, "sent")):
+            self.assertEqual(netinv.outbox_pass(), 1)
+            self.assertEqual(netinv.outbox_pass(), 0)                  # gone: sent once
+        self.assertEqual(sent, [("netinventory: x", "body\nline 2")])
+        self.assertEqual(health.load(netinv.SOURCE_HEALTH)["email"]["state"], "ok")
+
+    def test_a_failed_send_stays_queued_with_why(self):
+        sources.update(netinv.SOURCES_CSV, "email", runs_on="web")
+        netinv.send_email("s", "b")
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch.object(netinv, "email_ready", return_value=True), \
+                mock.patch.object(netinv, "email_settings", return_value={}), \
+                mock.patch.object(netinv, "send_smtp", return_value=(False, "535 auth failed")):
+            netinv.outbox_pass()
+        rows = store.read_rows(netinv.OUTBOX, netinv.OUTBOX_FIELDS)
+        self.assertEqual((len(rows), rows[0]["Tries"], rows[0]["Error"]), (1, "1", "535 auth failed"))
+        self.assertEqual(health.load(netinv.SOURCE_HEALTH)["email"]["state"], "failing")
+
+    def test_the_page_lists_email_with_each_copy_by_default(self):
+        s = {x["source"]: x for x in netinv.api_sources(local=True)["sources"]}["email"]
+        self.assertEqual((s["runs_on"], s["runs_on_label"], s["account"]), ("", "each copy", True))
+        self.assertEqual([f["name"] for f in s["fields"]][-1], "from")
+        self.assertTrue(netinv.refreshable("email"))
+        self.assertEqual(netinv.check_node("email"), "scanner")       # the copy asked
+        self.assertEqual(sync.FILES["outbox.csv"][:2], ("merge3", ("Id",)))
+
+    def test_the_website_sends_a_login_only_to_a_public_server(self):
+        with mock.patch.object(netinv, "NODE", "web"), \
+                mock.patch("socket.getaddrinfo",
+                           return_value=[(2, 1, 6, "", ("172.30.0.3", 587))]):
+            with self.assertRaises(ValueError):
+                netinv.set_credentials("email", {"smtp_host": "inside", "smtp_port": "587",
+                                                 "username": "u", "password": "p", "to": "t"})
+
+
 class TestHubPages(_Files):
     node = "hub"
 
