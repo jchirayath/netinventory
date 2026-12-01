@@ -24,7 +24,8 @@ internet.json
 ha_presence.json
 refresh_requests.csv
 sources.csv
-source_setup.json
+source_results.json
+nodes.json
 backups/
 audit.csv
 audit.csv.1

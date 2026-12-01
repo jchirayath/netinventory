@@ -1,9 +1,9 @@
 """sources.py and the Sources page: turning sources off, pausing them,
-setting up and deleting their accounts, and what the schedule then skips."""
+running each on the copy that can (the Mac, the Pi, the website), their
+accounts on that copy, and how what they find reaches the scanner."""
 import datetime as dt
 import json
 import os
-import re
 import sys
 import tempfile
 import unittest
@@ -16,36 +16,52 @@ import connectors  # noqa: E402
 import health  # noqa: E402
 import netinv  # noqa: E402
 import sources  # noqa: E402
+import store  # noqa: E402
 import sync  # noqa: E402
 from test_battery import _ServerCase  # noqa: E402
 
 T = lambda d, h, m=0: dt.datetime(2026, 12, d, h, m)  # noqa: E731
+CAN_ALL = {"lan": True, "ble": True, "traffic": True,
+           "libs": {m: True for m in sources.LIBS}, "setup": {}}
+
+
+def files_in(tc, tmp, node="scanner"):
+    """The Sources files, a plain-file credential store, and the node, in tmp."""
+    p = lambda n: os.path.join(tmp, n)  # noqa: E731
+    for target, k, v in ((netinv, "SOURCES_CSV", p("sources.csv")),
+                         (netinv, "SOURCE_RESULTS", p("source_results.json")),
+                         (netinv, "NODES_JSON", p("nodes.json")),
+                         (netinv, "SOURCE_HEALTH", p("h.json")),
+                         (netinv, "REFRESH_REQUESTS", p("refresh_requests.csv")),
+                         (netinv, "NODE", node),
+                         (sources, "PATH", p("sources.csv")),
+                         (sources, "RESULTS", p("source_results.json")),
+                         (sources, "NODES", p("nodes.json")),
+                         (sources, "NODE", node),
+                         (connectors, "_keychain", lambda: False),
+                         (netinv, "keychain_creds", lambda: (None, None)),
+                         (netinv, "_on_home_network", lambda: True),
+                         (netinv, "running_version", lambda: "abc1234")):
+        m = mock.patch.object(target, k, v)
+        m.start()
+        tc.addCleanup(m.stop)
+    m = mock.patch.dict(os.environ, {"NETINV_CREDENTIALS": p("credentials.json")})
+    m.start()
+    tc.addCleanup(m.stop)
+    return p
 
 
 class _Files(unittest.TestCase):
-    """The Sources files and a plain-file credential store in a temp dir."""
+    node = "scanner"
+
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.addCleanup(self._td.cleanup)
-        p = lambda n: os.path.join(self._td.name, n)  # noqa: E731
-        self.p = p
-        for target, k, v in ((netinv, "SOURCES_CSV", p("sources.csv")),
-                             (netinv, "SOURCE_SETUP", p("source_setup.json")),
-                             (netinv, "SOURCE_HEALTH", p("h.json")),
-                             (netinv, "REFRESH_REQUESTS", p("refresh_requests.csv")),
-                             (sources, "PATH", p("sources.csv")),
-                             (connectors, "_keychain", lambda: False),
-                             (netinv, "keychain_creds", lambda: (None, None))):
-            m = mock.patch.object(target, k, v)
-            m.start()
-            self.addCleanup(m.stop)
-        m = mock.patch.dict(os.environ, {"NETINV_CREDENTIALS": p("credentials.json")})
-        m.start()
-        self.addCleanup(m.stop)
+        self.p = files_in(self, self._td.name, self.node)
 
 
 class TestState(_Files):
-    def test_off_pause_resume_and_note(self):
+    def test_off_pause_resume_note_and_runs_on(self):
         f = netinv.SOURCES_CSV
         self.assertTrue(sources.active("tuya", f))
         sources.update(f, "tuya", enabled=False, who="alex@example.com")
@@ -56,19 +72,45 @@ class TestState(_Files):
         self.assertEqual(sources.load(f)["ble"]["PausedUntil"], "2026-12-02T09:00:00")
         self.assertEqual(sources.state(sources.load(f)["ble"], T(1, 20)), "paused")
         self.assertEqual(sources.state(sources.load(f)["ble"], T(2, 9, 1)), "on")  # by itself
-        sources.update(f, "ble", note="  new\\nbattery   week ")
-        sources.update(f, "ble", pause="")
-        row = sources.load(f)["ble"]
-        self.assertEqual((row["PausedUntil"], sources.state(row)), ("", "on"))
-        self.assertEqual(row["Note"], "new\\nbattery week")
+        sources.update(f, "ble", note="  new   battery ", pause="")
+        self.assertEqual(sources.load(f)["ble"]["Note"], "new battery")
+        for bad in ({"pause": "tomorrow-ish"}, {"pause": "2020-01-01T00:00"},
+                    {"runs_on": "laptop"}):
+            with self.assertRaises(ValueError):
+                sources.update(f, "ble", now=T(1, 9), **bad)
         with self.assertRaises(ValueError):
-            sources.update(f, "ble", pause="tomorrow-ish")
-        with self.assertRaises(ValueError):
-            sources.update(f, "ble", pause="2020-01-01T00:00", now=T(1, 9))
-        sources.forget(f, "ble")
-        self.assertEqual(sources.load(f), {})
+            sources.update(f, "mdns", runs_on="hub")         # part of the scan
+        sources.update(f, "tuya", runs_on="hub")
+        self.assertEqual(sources.runner("tuya", path=f), "hub")
+        self.assertFalse(sources.runs_here("tuya", f, "scanner"))
+        self.assertTrue(sources.runs_here("tuya", f, "hub"))
+        sources.update(f, "tuya", runs_on="scanner")
+        self.assertNotIn("tuya", sources.load(f))            # the default says nothing
 
-    def test_health_shows_off_sources_and_never_alerts_on_them(self):
+    def test_each_copy_knows_what_it_is(self):
+        with mock.patch.object(netinv, "SYNC_TARGET", ""), \
+                mock.patch.object(netinv, "AGENT_URL", ""), \
+                mock.patch.object(netinv, "agent_token", return_value="t"):
+            self.assertEqual(netinv._infer_node(), "hub")       # on the home network
+            with mock.patch.object(netinv, "_on_home_network", return_value=False):
+                self.assertEqual(netinv._infer_node(), "web")
+            with mock.patch.dict(os.environ, {"NETINV_NODE": "web"}):
+                self.assertEqual(netinv._infer_node(), "web")
+        with mock.patch.object(netinv, "SYNC_TARGET", "pi@192.0.2.4:/x"):
+            self.assertEqual(netinv._infer_node(), "scanner")
+
+    def test_can_run(self):
+        self.assertEqual(sources.can_run("tuya", None), (False, "not heard from yet"))
+        web = {"node": "web", "lan": False, "libs": {}, "ble": False, "traffic": False}
+        self.assertEqual(sources.can_run("smartthings", web), (True, ""))   # stdlib only
+        self.assertEqual(sources.can_run("tuya", web), (False, "needs tinytuya"))
+        self.assertEqual(sources.can_run("gateway", web)[1], "not on the home network")
+        pi = dict(CAN_ALL, node="hub", ble=False)
+        self.assertEqual(sources.can_run("ble", pi), (False, "no Bluetooth"))
+        self.assertTrue(sources.can_run("traffic", pi)[0])
+        self.assertFalse(sources.can_run("mdns", pi)[0])
+
+    def test_health_off_sources_and_tombstones(self):
         h = netinv.SOURCE_HEALTH
         health.record(h, "tuya", False, message="token expired", now=T(1, 0))
         health.record(h, "blink", False, message="bad password", now=T(1, 0))
@@ -77,39 +119,151 @@ class TestState(_Files):
         self.assertEqual(st, {"tuya": "paused", "blink": "failing"})
         self.assertEqual([a["source"] for a in health.due_alerts(h, now=T(2, 1), off=off)],
                          ["blink"])
-        health.forget(h, "blink")
-        self.assertNotIn("blink", health.load(h))
+        health.forget(h, "blink", now=T(2, 2))
+        self.assertNotIn("blink", [s["source"] for s in health.summary(h, now=T(2, 3))])
+        # the tombstone beats the other copy's older entry when they sync
+        other = json.dumps({"blink": {"state": "failing", "last_try": "2026-12-01T00:00:00"}})
+        merged = json.loads(sync.merge_keyed(open(h).read(), other, "last_try"))
+        self.assertTrue(merged["blink"]["deleted"])
+        health.record(h, "blink", True, now=T(3, 0))         # set up again: back
+        self.assertEqual(health.load(h)["blink"]["state"], "ok")
+        self.assertNotIn("deleted", health.load(h)["blink"])
 
-    def test_the_schedule_skips_what_is_off_but_check_now_does_not(self):
-        sources.update(netinv.SOURCES_CSV, "tuya", enabled=False)
-        sources.update(netinv.SOURCES_CSV, "ble", pause="1h")
+
+class TestSyncRules(unittest.TestCase):
+    def test_keyed_and_newest(self):
+        self.assertEqual(sync.FILES["source_health.json"][:2], ("keyed", ("last_try",)))
+        self.assertEqual(sync.FILES["source_results.json"][0], "keyed")
+        self.assertEqual(sync.FILES["nodes.json"][0], "keyed")
+        self.assertEqual(sync.FILES["sources.csv"][:2], ("merge3", ("Source",)))
+        for f in ("traffic.json", "internet.json", "ha_presence.json"):
+            self.assertEqual(sync.FILES[f][0], "newest")
+        mine = json.dumps({"scan": {"last_try": "2026-12-01T10:00:00"},
+                           "tuya": {"last_try": "2026-12-01T08:00:00", "state": "failing"}})
+        theirs = json.dumps({"tuya": {"last_try": "2026-12-01T09:00:00", "state": "ok"},
+                             "ha": {"last_try": "2026-12-01T07:00:00"}})
+        m, t, _b = sync.merge_file("source_health.json", "", mine, theirs)
+        self.assertEqual(m, t)
+        d = json.loads(m)
+        self.assertEqual(sorted(d), ["ha", "scan", "tuya"])
+        self.assertEqual(d["tuya"]["state"], "ok")           # the Pi's later read wins
+        self.assertEqual(sync.merge_file("source_health.json", "", "{bad", theirs)[:2],
+                         ("{bad", theirs))                    # a broken file: left alone
+        self.assertEqual(sync.merge_file("internet.json", "", "A", "B", mine_newer=False)[:2],
+                         ("B", "B"))
+        self.assertEqual(sync.merge_file("internet.json", "", "A", "", mine_newer=False)[:2],
+                         ("A", "A"))
+
+    def test_whole_sync_carries_the_pis_results_to_the_mac(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            with open(os.path.join(b, "source_results.json"), "w") as f:
+                json.dump({"tuya": {"node": "hub", "at": "2026-12-01T09:00:00",
+                                    "readings": [{"name": "x"}]}}, f)
+            with open(os.path.join(a, "source_health.json"), "w") as f:
+                json.dump({"scan": {"last_try": "2026-12-01T09:00:00"}}, f)
+            sync.sync(a, sync.LocalTarget(b), log=lambda m: None, scanner=True)
+            got = json.load(open(os.path.join(a, "source_results.json")))
+            self.assertEqual(got["tuya"]["node"], "hub")
+            self.assertIn("scan", json.load(open(os.path.join(b, "source_health.json"))))
+
+
+class TestScheduleAndResults(_Files):
+    def test_the_scanner_skips_sources_run_elsewhere_and_uses_their_results(self):
+        sources.update(netinv.SOURCES_CSV, "tuya", runs_on="hub")
+        sources.update(netinv.SOURCES_CSV, "blink", enabled=False)
+        sources.update(netinv.SOURCES_CSV, "ble", runs_on="hub")
+        now = dt.datetime.now()
+        sources.put_result("tuya", {"readings": [{"name": "Door", "level": 80}],
+                                    "items": [{"provider": "tuya", "name": "Door"}]},
+                           node="hub", now=now)
+        sources.put_result("ble", {"readings": [{"name": "Fridge", "level": 50}]},
+                           node="hub", now=now - dt.timedelta(hours=10))      # too old
+        sources.put_result("flume", {"readings": [{"name": "Meter"}]}, node="hub", now=now)
         ran = []
         readers = {"tuya": lambda c: ran.append("tuya") or [],
-                   "blink": lambda c: ran.append("blink") or []}
+                   "blink": lambda c: ran.append("blink") or [],
+                   "flume": lambda c: ran.append("flume") or []}
         with mock.patch.object(connectors, "BATTERY_READERS", readers), \
                 mock.patch.object(connectors, "creds", return_value={"x": "y"}), \
-                mock.patch.object(connectors, "battery_ble", side_effect=AssertionError("paused")):
-            connectors.batteries()
-            self.assertEqual(ran, ["blink"])
-            connectors.batteries(["tuya"], ble=False)       # asked for by name
-            self.assertEqual(ran, ["blink", "tuya"])
-            self.assertEqual(connectors.batteries([], ble=False), [])   # none means none
-        with mock.patch.object(connectors, "configured_providers", return_value=["tuya", "kasa"]), \
-                mock.patch.dict(connectors.DISCOVERERS, {"tuya": lambda c: 1 / 0,
-                                                         "kasa": lambda c: []}), \
+                mock.patch.object(connectors, "battery_ble",
+                                  side_effect=AssertionError("runs on the Pi")):
+            got = connectors.batteries()
+            # flume runs here: read here, and its old result from the Pi
+            # (it ran there once) is not used
+            self.assertEqual(ran, ["flume"])
+            self.assertEqual([r["name"] for r in got], ["Door"])
+            connectors.batteries(["tuya"], ble=False)          # asked for by name
+            self.assertEqual(ran, ["flume", "tuya"])
+            self.assertEqual(connectors.batteries([], ble=False), [])
+        with mock.patch.dict(connectors.DISCOVERERS, {"tuya": lambda c: 1 / 0},
+                             clear=True), \
                 mock.patch.object(connectors, "creds", return_value={}), \
                 mock.patch("builtins.print"):
-            connectors.discover()                            # tuya off: never called
-        self.assertFalse(netinv.src_on("tuya"))
-        self.assertTrue(netinv.src_on("gateway"))
+            items = connectors.discover()                    # tuya on the Pi: not called
+        self.assertEqual(items, [{"provider": "tuya", "name": "Door"}])
 
-    def test_refresh_all_leaves_off_sources_alone(self):
-        sources.update(netinv.SOURCES_CSV, "internet", enabled=False)
+    def test_gateway_rows_from_the_pi_are_applied_once(self):
+        sources.update(netinv.SOURCES_CSV, "gateway", runs_on="hub")
+        mac = "6A:00:00:00:00:01"
+        master = {mac: {k: "" for k in netinv.FIELDS}}
+        master[mac].update(MAC=mac)
+        sources.put_result("gateway", {"rows": [{"mac": mac, "online": True, "rssi": -50,
+                                                 "link": "5G", "hostname": "lamp"}]},
+                           node="hub")
+        applied = [""]
+        with mock.patch.object(netinv, "append_signal") as sig:
+            self.assertEqual(netinv.remote_gateway_pass(master, applied), 1)
+            self.assertEqual(netinv.remote_gateway_pass(master, applied), 0)   # same list
+        self.assertEqual(master[mac]["RSSI"], "-50")
+        sig.assert_called_once()
+
+
+class TestHub(_Files):
+    node = "hub"
+
+    def test_collect_keeps_results_for_the_scanner(self):
+        with mock.patch.object(connectors, "creds", return_value={"k": "v"}), \
+                mock.patch.object(connectors, "batteries",
+                                  return_value=[{"name": "Door", "level": 80}]), \
+                mock.patch.object(connectors, "discover",
+                                  return_value=[{"provider": "tuya", "name": "Door"}]):
+            netinv.collect_source("tuya")
+        e = json.load(open(netinv.SOURCE_RESULTS))["tuya"]
+        self.assertEqual((e["node"], e["readings"][0]["name"], e["items"][0]["name"]),
+                         ("hub", "Door", "Door"))
+        with mock.patch.object(connectors, "creds", return_value=None):
+            netinv.collect_source("blink")
+        self.assertIn("the Pi", health.load(netinv.SOURCE_HEALTH)["blink"]["message"])
+
+    def test_node_pass_runs_what_is_assigned_and_asked_here(self):
+        sources.update(netinv.SOURCES_CSV, "tuya", runs_on="hub")
+        sources.update(netinv.SOURCES_CSV, "flume", runs_on="web")
+        netinv.request_refresh("tuya")
+        netinv.request_refresh("code")                       # the scanner's
+        with mock.patch.object(netinv, "collect_source") as cs, \
+                mock.patch.object(netinv, "refresh_source") as rs, \
+                mock.patch.object(netinv, "internet_pass"), \
+                mock.patch.object(netinv, "INTERNET_CHECK", False), \
+                mock.patch.object(netinv, "traffic_can_run", return_value=False), \
+                mock.patch("builtins.print"):
+            netinv.node_pass({})
+        self.assertEqual([c.args[0] for c in rs.call_args_list], ["tuya"])
+        self.assertEqual([c.args[0] for c in cs.call_args_list], ["tuya"])
+        left = [r["Source"] for r in store.read_rows(netinv.REFRESH_REQUESTS,
+                                                     netinv.REFRESH_FIELDS)]
+        self.assertEqual(left, ["code"])
+        self.assertIn("hub", json.load(open(netinv.NODES_JSON)))
+
+    def test_refresh_all_asks_every_copy(self):
         netinv.request_refresh("*")
-        with mock.patch.object(netinv, "refresh_source") as rs, mock.patch("builtins.print"):
-            netinv.refresh_requests_pass({})
-        self.assertEqual(sorted(c.args[0] for c in rs.call_args_list),
-                         ["code", "gateway", "ha-presence"])
+        rows = [r["Source"] for r in store.read_rows(netinv.REFRESH_REQUESTS,
+                                                     netinv.REFRESH_FIELDS)]
+        self.assertEqual(rows, ["*", "*hub", "*web"])
+        with mock.patch.object(netinv, "refresh_source"), mock.patch("builtins.print"):
+            self.assertTrue(netinv.refresh_requests_pass())
+        rows = [r["Source"] for r in store.read_rows(netinv.REFRESH_REQUESTS,
+                                                     netinv.REFRESH_FIELDS)]
+        self.assertEqual(rows, ["*", "*web"])
 
 
 class TestAccounts(_Files):
@@ -120,103 +274,120 @@ class TestAccounts(_Files):
         self.assertEqual(netinv.set_credentials(
             "ha", {"url": "http://ha.local:8123", "token": "s3cret"}), ["url", "token"])
         self.assertEqual(connectors.creds("ha"), {"url": "http://ha.local:8123", "token": "s3cret"})
-        # blank keeps what's stored; the setup file names fields, never values
-        self.assertEqual(netinv.set_credentials("ha", {"url": "http://h2:8123", "token": ""}),
-                         ["url"])
-        self.assertEqual(connectors.creds("ha")["token"], "s3cret")
-        raw = open(netinv.SOURCE_SETUP).read()
-        self.assertNotIn("s3cret", raw)
+        # a new address needs the secret typed again: no sending the stored
+        # token somewhere new without knowing it
+        with self.assertRaises(ValueError) as e:
+            netinv.set_credentials("ha", {"url": "http://elsewhere:8123"})
+        self.assertIn("token typed again", str(e.exception))
+        self.assertEqual(netinv.set_credentials("ha", {"url": "http://h2:8123", "token": "n3w"}),
+                         ["url", "token"])
+        self.assertEqual(netinv.set_credentials("ha", {"token": "n4w"}), ["token"])
+        raw = open(netinv.NODES_JSON).read()
+        self.assertNotIn("n4w", raw)
         self.assertNotIn("h2", raw)
-        self.assertEqual(json.loads(raw)["sources"]["ha"]["set"], ["url", "token"])
-        for bad in ({"nope": "x"}, {"url": "a\nb"}, {"url": "x" * 5000}):
+        self.assertEqual(json.loads(raw)["scanner"]["setup"]["ha"], ["url", "token"])
+        for bad in ({"nope": "x"}, {"url": "a\nb", "token": "t"}, {"token": "x" * 5000}):
             with self.assertRaises(ValueError):
                 netinv.set_credentials("ha", bad)
         with self.assertRaises(ValueError):
             netinv.set_credentials("mdns", {})               # no account
         health.record(netinv.SOURCE_HEALTH, "ha", True)
-        sources.update(netinv.SOURCES_CSV, "ha", note="moving it")
         netinv.delete_source("ha")
         self.assertIsNone(connectors.creds("ha"))
-        self.assertNotIn("ha", health.load(netinv.SOURCE_HEALTH))
-        self.assertEqual(sources.load(netinv.SOURCES_CSV), {})
+        self.assertTrue(health.load(netinv.SOURCE_HEALTH)["ha"]["deleted"])
         with self.assertRaises(ValueError):
             netinv.delete_source("internet")
 
-    def test_api_lists_every_source_and_values_only_locally(self):
+    def test_the_gateway_off_the_mac_lives_in_the_credential_store(self):
+        netinv.set_credentials("gateway", {"password": "pw1"})
+        self.assertEqual(netinv.gateway_creds(), ("admin", "pw1"))
+        self.assertEqual(netinv.credentials_bundle("gateway")["creds"],
+                         {"gateway": {"user": "admin", "password": "pw1"}})
+
+    def test_copy_to_the_pi_pipes_the_account_over_ssh(self):
+        netinv.set_credentials("flume", {"client_id": "c", "client_secret": "s",
+                                         "username": "u@example.com", "password": "p"})
+        with mock.patch.object(netinv, "SYNC_TARGET", "pi@192.0.2.4:/opt/x"), \
+                mock.patch.object(sync.SshTarget, "_run", return_value="stored 4") as run:
+            netinv.copy_credentials_to_hub("flume")
+        sub, = run.call_args.args
+        self.assertEqual(sub, "creds-import")
+        self.assertEqual(json.loads(run.call_args.kwargs["stdin"])["creds"]["flume"]["password"], "p")
+        with mock.patch.object(netinv, "NODE", "web"), self.assertRaises(ValueError):
+            netinv.copy_credentials_to_hub("flume")
+
+    def test_api_lists_where_each_source_can_run(self):
         netinv.set_credentials("ha", {"url": "http://ha.local:8123", "token": "s3cret"})
         sources.update(netinv.SOURCES_CSV, "blink", enabled=False, note="away")
-        with mock.patch.object(netinv, "runs_checks_here", return_value=True):
-            a = netinv.api_sources(local=True)
-            b = netinv.api_sources(local=False)
+        sources.update(netinv.SOURCES_CSV, "smartthings", runs_on="web")
+        sources.put_node({"lan": False, "ble": False, "traffic": False, "libs": {},
+                          "setup": {"smartthings": ["token"]}}, node="web")
+        a = netinv.api_sources(local=True)
+        b = netinv.api_sources(local=False)
         s = {x["source"]: x for x in a["sources"]}
         self.assertEqual(s["ha"]["setup"], "ready")
-        self.assertEqual(s["tuya"]["setup"], "none")
         self.assertEqual(s["mdns"]["setup"], "builtin")
+        self.assertTrue(s["mdns"]["fixed"])
         self.assertEqual((s["blink"]["state"], s["blink"]["note"]), ("off", "away"))
+        self.assertEqual((s["smartthings"]["runs_on"], s["smartthings"]["setup"]),
+                         ("web", "ready"))                   # set up where it runs
+        self.assertEqual(s["smartthings"]["setup_here"], "none")
+        w = {x["node"]: x for x in s["tuya"]["where"]}
+        self.assertEqual((w["web"]["can"], w["web"]["why"]), (False, "needs tinytuya"))
+        self.assertEqual(w["hub"]["setup"], "unknown")        # the Pi hasn't reported
         self.assertEqual({f["name"]: f.get("value") for f in s["ha"]["fields"]},
                          {"url": "http://ha.local:8123", "token": None})
         self.assertTrue(a["can_credential"])
         self.assertNotIn("s3cret", json.dumps(a))
         self.assertNotIn("ha.local", json.dumps(b))
         self.assertFalse(b["can_credential"])
-        # a copy the scanner feeds goes by source_setup.json
-        with mock.patch.object(netinv, "runs_checks_here", return_value=False), \
-                mock.patch.object(netinv, "credential_stored", side_effect=AssertionError):
-            c = {x["source"]: x for x in netinv.api_sources(local=True)["sources"]}
-        self.assertEqual((c["ha"]["setup"], c["govee"]["setup"]), ("ready", "none"))
-        os.remove(netinv.SOURCE_SETUP)
-        with mock.patch.object(netinv, "runs_checks_here", return_value=False):
-            c = {x["source"]: x for x in netinv.api_sources()["sources"]}
-        self.assertEqual(c["ha"]["setup"], "unknown")
-
-    def test_files_sync_and_back_up(self):
-        self.assertEqual(sync.FILES["sources.csv"][:2], ("merge3", ("Source",)))
-        self.assertEqual(sync.FILES["source_setup.json"][0], "push")
-        self.assertIn("sources.csv", netinv.backup_files())
-        self.assertIn("source_setup.json", netinv.SCAN_FILES)
+        self.assertEqual([n["node"] for n in a["nodes"]], ["scanner", "web"])
 
 
 class TestEndpoints(_ServerCase):
+    node = "scanner"
+
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self.addCleanup(self._td.cleanup)
-        p = lambda n: os.path.join(self._td.name, n)  # noqa: E731
-        for target, k, v in ((netinv, "SOURCES_CSV", p("sources.csv")),
-                             (netinv, "SOURCE_SETUP", p("source_setup.json")),
-                             (netinv, "SOURCE_HEALTH", p("h.json")),
-                             (netinv, "REFRESH_REQUESTS", p("refresh_requests.csv")),
-                             (connectors, "_keychain", lambda: False),
-                             (netinv, "keychain_creds", lambda: (None, None))):
-            m = mock.patch.object(target, k, v)
-            m.start()
-            self.addCleanup(m.stop)
-        m = mock.patch.dict(os.environ, {"NETINV_CREDENTIALS": p("credentials.json")})
-        m.start()
-        self.addCleanup(m.stop)
+        files_in(self, self._td.name, self.node)
 
-    def test_turn_off_and_pause_from_any_editor(self):
+    def test_turn_off_pause_and_move_from_any_editor(self):
         self.start()
         self.assertEqual(self.post("/api/source-set", {"source": "tuya", "enabled": False})[1],
-                         {"state": "off", "paused_until": ""})
+                         {"state": "off", "runs_on": "scanner", "paused_until": ""})
         code, body = self.post("/api/source-set", {"source": "ble", "pause": "1w"})
         self.assertEqual((code, body["state"]), (200, "paused"))
-        self.assertEqual(self.post("/api/source-set", {"source": "nope", "enabled": False})[0], 400)
-        self.assertEqual(self.post("/api/source-set", {"source": "ble", "enabled": "no"})[0], 400)
-        self.assertEqual(self.post("/api/source-set", {"source": "ble", "pause": "soon"})[0], 400)
+        for bad in ({"source": "nope", "enabled": False}, {"source": "ble", "enabled": "no"},
+                    {"source": "ble", "pause": "soon"}, {"source": "mdns", "runs_on": "hub"}):
+            self.assertEqual(self.post("/api/source-set", bad)[0], 400)
+        # the website has said it lacks tinytuya: refused; the Pi not heard: allowed
+        sources.put_node({"lan": False, "libs": {}}, node="web")
+        code, body = self.post("/api/source-set", {"source": "tuya", "runs_on": "web"})
+        self.assertEqual(code, 400)
+        self.assertIn("tinytuya", body["error"])
+        self.assertEqual(self.post("/api/source-set", {"source": "tuya", "runs_on": "hub"})[1]
+                         ["runs_on"], "hub")
         self.assertEqual(sources.inactive(netinv.SOURCES_CSV), {"tuya": "off", "ble": "paused"})
-        self.assertIn("Sources", self.get("/sources"))
-        self.assertIn('"tuya"', self.get("/api/sources"))
+        self.assertIn("Runs on", self.get("/sources"))
+        self.assertIn('"where"', self.get("/api/sources"))
 
-    def test_accounts_only_on_the_scanner_from_itself(self):
+    def test_check_now_runs_here_or_is_passed_on(self):
+        self.start()
+        sources.update(netinv.SOURCES_CSV, "tuya", runs_on="hub")
+        with mock.patch.object(netinv, "refresh_source", return_value={"state": "ok"}) as rs:
+            self.assertEqual(self.post("/api/refresh", {"source": "flume"})[0], 200)
+            self.assertEqual(self.post("/api/refresh", {"source": "tuya"}), (202, {"queued": True}))
+        self.assertEqual([c.args[0] for c in rs.call_args_list], ["flume"])
+        sources.update(netinv.SOURCES_CSV, "traffic", runs_on="hub")
+        code, body = self.post("/api/traffic-run", {})
+        self.assertEqual((code, body["on"]), (202, "the Pi"))
+
+    def test_accounts_on_the_mac_from_itself_only(self):
         self.start()
         body = {"source": "waterguru", "fields": {"url": "https://ph.example", "token": "t0k"}}
-        with mock.patch.object(netinv, "runs_checks_here", return_value=False):
-            code, j = self.post("/api/source-credentials", body)
-        self.assertEqual(code, 403)
-        self.assertIn("Mac that scans", j["error"])
-        with mock.patch.object(netinv, "runs_checks_here", return_value=True), \
-                mock.patch.object(netinv, "refresh_source",
-                                  return_value={"state": "ok", "message": ""}) as rs:
+        with mock.patch.object(netinv, "refresh_source",
+                               return_value={"state": "ok", "message": ""}) as rs:
             code, j = self.post("/api/source-credentials", body)
             self.assertEqual((code, j), (200, {"saved": ["url", "token"], "state": "ok",
                                                "message": ""}))
@@ -230,28 +401,50 @@ class TestEndpoints(_ServerCase):
         self.assertIn("waterguru", audit)
         self.assertNotIn("t0k", audit)                       # names, never values
 
-    def test_a_lan_visitor_cannot_set_accounts(self):
+    def test_a_lan_visitor_cannot_set_or_copy_accounts(self):
         self.start(local=False, editors="editors", trusted="127.0.0.1")
-        with mock.patch.object(netinv, "runs_checks_here", return_value=True):
+        self.assertEqual(self.post("/api/source-credentials",
+                                   {"source": "ha", "fields": {"url": "x", "token": "y"}})[0], 403)
+        self.assertEqual(self.post("/api/source-copy", {"source": "ha"})[0], 403)
+
+
+class TestWebEndpoints(_ServerCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        files_in(self, self._td.name, "web")
+
+    def test_a_signed_in_editor_sets_up_the_websites_accounts(self):
+        hdr = {"X-Auth-Request-Email": "alex@example.com", "X-Auth-Request-Groups": "editors",
+               "X-Forwarded-For": "10.0.0.5"}
+        self.start(local=False, editors="editors", trusted="127.0.0.1", worker=False)
+        with mock.patch.object(netinv, "refresh_source", return_value={"state": "ok"}):
             code, _ = self.post("/api/source-credentials",
-                                {"source": "ha", "fields": {"url": "x", "token": "y"}})
-        self.assertEqual(code, 403)
+                                {"source": "smartthings", "fields": {"token": "t0k"}}, hdr)
+        self.assertEqual(code, 200)
+        self.assertEqual(connectors.creds("smartthings"), {"token": "t0k"})
+        self.assertEqual(self.post("/api/source-copy", {"source": "smartthings"}, hdr)[0], 403)
+        self.assertEqual(self.post("/api/source-credentials",
+                                   {"source": "smartthings", "fields": {"token": "x"}})[0], 403)
 
 
 class TestPage(unittest.TestCase):
-    def test_sources_tab_and_page_script(self):
+    def test_sources_tab_badge_and_page_script(self):
         import shutil
         import subprocess
         html = netinv.render_page(netinv._SOURCES_PAGE, "sources", writable=True)
         self.assertIn('href="sources"', html)
-        script = html.split("<script>")[1].split("</script>")[0]
-        self.assertNotIn("__WRITABLE__", script)
+        self.assertIn("id=navbad", html)                     # the Status tab's count
+        self.assertNotIn("loadHealth", netinv._DASHBOARD)    # off the Devices page now
+        self.assertNotIn("__WRITABLE__", html)
         if shutil.which("node"):                 # a Python escape can break a JS string
-            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-                f.write(script)
-            self.addCleanup(os.remove, f.name)
-            r = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stderr)
+            for sc in html.split("<script>")[1:]:
+                with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+                    f.write(sc.split("</script>")[0])
+                self.addCleanup(os.remove, f.name)
+                r = subprocess.run(["node", "--check", f.name], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

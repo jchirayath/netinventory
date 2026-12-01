@@ -61,10 +61,13 @@ def load(path):
         return {}
 
 
-def forget(path, source):
-    """Drop source's entry (the source was deleted)."""
+def forget(path, source, now=None):
+    """Forget source's status (its account was deleted). The entry becomes a
+    stamped tombstone, so the sync (newest entry wins) carries the deletion
+    to the other copies instead of bringing the old entry back."""
     d = load(path)
-    if d.pop(source, None) is not None:
+    if source in d:
+        d[source] = {"deleted": True, "last_try": _iso(_now(now))}
         store.write_text(path, json.dumps(d, indent=1, sort_keys=True))
 
 
@@ -73,6 +76,8 @@ def record(path, source, ok, *, count=None, message="", now=None):
     t = _iso(_now(now))
     d = load(path)
     s = d.setdefault(source, {})
+    if s.get("deleted"):
+        s.clear()
     s.update(last_try=t, message=str(message or "")[:300])
     if count is not None:
         s["count"] = count
@@ -97,7 +102,7 @@ def summary(path, now=None, off=None):
     off = off or {}
     out = []
     for src, s in load(path).items():
-        if not isinstance(s, dict):
+        if not isinstance(s, dict) or s.get("deleted"):
             continue
         state = s.get("state", "ok")
         tried = _parse(s.get("last_try"))
@@ -123,7 +128,7 @@ def due_alerts(path, now=None, after_h=None, off=()):
     d = load(path)
     due = []
     for src, s in d.items():
-        if src in off:
+        if src in off or not isinstance(s, dict) or s.get("deleted"):
             continue
         since = _parse(s.get("failing_since")) if isinstance(s, dict) else None
         wait = after_h if after_h is not None else ALERT_AFTER.get(src, ALERT_AFTER_H)

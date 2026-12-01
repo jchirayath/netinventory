@@ -81,9 +81,12 @@ REFRESH_FIELDS = ("Source", "Requested", "By")
 HA_PRESENCE = os.path.join(DATA_DIR, "ha_presence.json")
 # Which sources run (the Sources page, synced) and which are set up (from the scanner)
 SOURCES_CSV = os.path.join(DATA_DIR, "sources.csv")
-SOURCE_SETUP = os.path.join(DATA_DIR, "source_setup.json")
+SOURCE_RESULTS = os.path.join(DATA_DIR, "source_results.json")   # found on another copy
+NODES_JSON = os.path.join(DATA_DIR, "nodes.json")                  # what each copy can run
 sources_mod = __import__("sources")
-sources_mod.PATH = SOURCES_CSV          # connectors skips the sources turned off here
+sources_mod.PATH = SOURCES_CSV          # connectors runs only the sources assigned here
+sources_mod.RESULTS = SOURCE_RESULTS
+sources_mod.NODES = NODES_JSON
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 BATTERY_LOG = os.path.join(DATA_DIR, "battery_log.csv")         # see battery.py
 BATTERY_HISTORY = os.path.join(DATA_DIR, "battery_history.csv")
@@ -1714,7 +1717,12 @@ def gateway_refresh(master, creds):
     link and name. Presence is left to the scan (the gateway lists pod
     clients as offline). Appends signal_history.csv. Returns how many
     known devices it refreshed."""
-    rows = router_scan(*creds)
+    return apply_gateway_rows(master, router_scan(*creds))
+
+
+def apply_gateway_rows(master, rows):
+    """The gateway's client list (router_scan, here or on the Pi) into the
+    inventory: signal, link and better names. Returns how many it refreshed."""
     stamp, n, hist = now_stamp(), 0, []
     for s in rows:
         row = master.get(s["mac"])
@@ -2478,10 +2486,10 @@ def get_router_creds():
     pw = os.environ.get("NETINV_ROUTER_PASS")
     if user and pw:
         return user, pw
-    # 2) macOS Keychain
-    ku, kpw = keychain_creds()
+    # 2) macOS Keychain, or this copy's credential store (the Sources page)
+    ku, kpw = gateway_creds()
     if kpw:
-        print(f"  using router credentials from Keychain (account '{ku}')")
+        print(f"  using stored router credentials (account '{ku}')")
         return ku, kpw
     # 3) interactive fallback
     import getpass
@@ -2564,7 +2572,7 @@ def cmd_update(args):
     do_local = args.scan or not (args.router or args.import_csv is not None)
     if args.import_csv is not None:
         sightings += import_csv(args.import_csv or DEFAULT_IMPORT)
-    if args.router and src_on("gateway"):
+    if args.router and src_here("gateway"):
         u, p = get_router_creds()
         sightings += router_scan(u, p)
     if do_local:
@@ -2640,6 +2648,7 @@ def cmd_watch(args):
     partial_streak = 0
     present = None                       # who was home last poll (PEOPLE_NOTIFY)
     clocks = {}                          # when each housekeeping check last ran
+    gateway_applied = [""]               # the last client list from the Pi applied
     running_version()                    # the code this process started with
     while True:
         n += 1
@@ -2648,15 +2657,20 @@ def cmd_watch(args):
         master = load_master()
         base = user_snapshot(master)
         if gateway_every and creds[1] and time.time() - last_gateway >= gateway_every \
-                and src_on("gateway"):
+                and src_here("gateway"):
             last_gateway = time.time()
             log(f"gateway: refreshed signal for {gateway_refresh(master, creds)} device(s)")
+        elif not src_here("gateway"):     # read on the Pi: apply each new client list
+            got = remote_gateway_pass(master, gateway_applied)
+            if got:
+                log(f"gateway (from {node_label(sources_mod.runner('gateway'))}): "
+                    f"refreshed signal for {got} device(s)")
         before = set(master)
         before_status = {m: r["Status"] for m, r in master.items()}
         before_detail = detail_snapshot(master)
         before_seen = {m: r["LastSeen"] for m, r in master.items()}
         sightings = []
-        if use_router and creds[1] and src_on("gateway"):
+        if use_router and creds[1] and src_here("gateway"):
             sightings += router_scan(*creds)
         # Only hosts answering now count, so leave/back times are this poll's,
         # not whenever the ARP cache lets go (~20 min later).
@@ -2723,7 +2737,8 @@ def cmd_watch(args):
                 if args.email:
                     send_email(f"netinventory: {who} {what}", f"{who} {what} at {since}.")
             present = now_present
-        if traffic_every and not args.once and time.time() - last_traffic >= traffic_every:
+        if traffic_every and not args.once and time.time() - last_traffic >= traffic_every \
+                and src_here("traffic"):
             last_traffic = time.time()
             threading.Thread(target=traffic_refresh, daemon=True).start()
         sync_target = args.sync or SYNC_TARGET
@@ -2834,8 +2849,9 @@ def code_pass():
 
 
 def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=False):
-    """The Status page's checks, each on its own clock (clocks: name ->
-    when it last ran). Slow ones run in the background."""
+    """The scanner's own checks, each on its own clock (clocks: name ->
+    when it last ran). Slow ones run in the background. A source assigned
+    to another copy (the Sources page's Runs on) runs there instead."""
     import monitor
     now = time.time()
 
@@ -2844,7 +2860,7 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
             clocks[name] = now
             return True
         return False
-    internet = src_on("internet")
+    internet = src_here("internet")
     if INTERNET_CHECK and not blind and internet:
         internet_pass(do_email, do_notify)
     if not once and not blind and internet \
@@ -2856,39 +2872,166 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
     if clocks.get("backup") != today:
         clocks["backup"] = today
         backup_pass()
-    if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0) and src_on("ha-presence"):
+    if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0) and src_here("ha-presence"):
         ha_presence_pass()
-    if not once and runs_checks_here() and due("setup", 600):
+    if not once and due("node", 600):
+        write_node_info()
+
+
+def node_pass(clocks, on_change=None):
+    """One round on a copy that doesn't scan (the Pi's `netinv sources-run`,
+    the website's serve): run what was asked for it, and the sources assigned
+    to it when due. What they find goes to source_results.json, their health
+    to source_health.json; both sync to the scanner, which merges the names
+    and feeds the monitors. on_change() after anything was written."""
+    import monitor
+    import sources
+    now = time.time()
+
+    def due(name, every):
+        if every and now - clocks.get(name, 0) >= every:
+            clocks[name] = now
+            return True
+        return False
+    wrote = False
+    if due("node", 600):
+        write_node_info()
+        wrote = True
+    if refresh_requests_pass() is not None:
+        wrote = True
+    cloud_every = monitor.parse_duration(MONITOR_CLOUD_EVERY) or 3600
+    for src in source_catalog():
+        if src in sources.FIXED or not src_here(src):
+            continue
         try:
-            write_source_setup()        # which sources are set up, for the other copies
+            if src == "internet":
+                if INTERNET_CHECK:
+                    internet_pass()
+                    wrote = True
+                if due("speed", monitor.parse_duration(SPEED_EVERY) or 0):
+                    threading.Thread(target=speed_pass, daemon=True).start()
+            elif src == "ha-presence":
+                if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0):
+                    ha_presence_pass()
+                    wrote = True
+            elif src == "traffic":
+                if due("traffic", monitor.parse_duration(TRAFFIC_EVERY) or 0) \
+                        and traffic_can_run() and not traffic_running():
+                    threading.Thread(target=traffic_refresh, daemon=True).start()
+            elif src == "gateway":
+                if due("gateway", monitor.parse_duration(GATEWAY_EVERY) or 1800):
+                    collect_source(src)
+                    wrote = True
+            elif due("src:" + src, cloud_every):
+                collect_source(src)
+                wrote = True
+        except Exception as e:  # noqa: BLE001  (one source never stops the others)
+            warn(f"{src}: {e}")
+            source_ok(src, False, message=str(e)[:300])
+            wrote = True
+    if wrote and on_change:
+        on_change()
+
+
+def cmd_sources_run(args):
+    """Run the sources assigned to this copy (the Pi: netinventory-sources
+    service). The scanner runs its own from watch; the website from serve."""
+    if NODE == "scanner" and not args.force:
+        sys.exit("  this copy is the scanner: watch runs its sources (--force to run anyway)")
+    clocks = {}
+    log(f"running the sources assigned to {node_label(NODE)} ({NODE})")
+    while True:
+        try:
+            node_pass(clocks)
         except Exception as e:  # noqa: BLE001
-            warn(f"source setup: {e}")
+            warn(f"sources: {e}")
+        if args.once:
+            return
+        time.sleep(60)
 
 
-# Sources the Status page can check now. The LAN scan, mDNS and SSDP run
-# every poll anyway.
+def collect_source(src):
+    """Read src on this copy and record how it went. On a copy that doesn't
+    scan, what it found (battery readings, device names, the gateway's
+    client list) is kept for the scanner in source_results.json."""
+    import connectors
+    import sources
+    data = {}
+    if src == "gateway":
+        user, pw = gateway_creds()
+        if not pw:
+            source_ok("gateway", False, message=f"no gateway password on {node_label(NODE)}")
+            return {}
+        data["rows"] = router_scan(user, pw)
+    elif src == "ble":
+        got = connectors.battery_ble()
+        source_ok("ble", got is not None, count=len(got) if got else None,
+                  message="" if got is not None else "Bluetooth scan unavailable here")
+        data["readings"] = got or []
+    elif src == "kasa":
+        data["items"] = connectors.discover(["kasa"], report=source_ok)
+    elif connectors.creds(src) is None:
+        source_ok(src, False, message=f"not set up on {node_label(NODE)}: "
+                                      "set up its account on the Sources page")
+        return {}
+    else:
+        if src in connectors.BATTERY_READERS:
+            data["readings"] = connectors.batteries([src], ble=False, report=source_ok)
+        if src in connectors.DISCOVERERS:
+            data["items"] = connectors.discover([src], report=source_ok)
+    if NODE != "scanner" and data:
+        try:
+            sources.put_result(src, json.loads(json.dumps(data, default=str)))
+        except (TypeError, ValueError) as e:
+            warn(f"{src}: results not kept: {e}")
+    return data
+
+
+def remote_gateway_pass(master, applied):
+    """On the scanner, when the gateway runs on another copy: apply each new
+    client list it read (signal, link, names). applied: [the last one's time]."""
+    import sources
+    d = sources._load_json(SOURCE_RESULTS)
+    e = d.get("gateway") if isinstance(d.get("gateway"), dict) else None
+    if not e or e.get("at") == applied[0] or "gateway" not in sources.remote_results("rows"):
+        return 0
+    applied[0] = e.get("at")
+    rows = [r for r in e.get("rows") or [] if isinstance(r, dict) and r.get("mac")]
+    return apply_gateway_rows(master, rows)
+
+
+# Sources Check now can read on demand. The LAN scan, mDNS and SSDP run every
+# poll anyway.
 def refreshable(src):
     import connectors
-    return src in ("gateway", "sync", "code", "internet", "backup", "ha-presence", "ble") \
+    return src in ("gateway", "sync", "code", "internet", "backup", "ha-presence", "ble",
+                   "traffic", "kasa") \
         or src in connectors.BATTERY_READERS or src in connectors.DISCOVERERS
 
 
+# Checks that only the scanner makes, wherever the Sources page says.
+SCANNER_CHECKS = ("sync", "code", "backup")
+
+
+def check_node(src):
+    """The copy that answers Check now for src."""
+    import sources
+    return "scanner" if src in SCANNER_CHECKS else sources.runner(src, path=SOURCES_CSV)
+
+
 def refresh_source(src, master=None):
-    """Check one source now and record how it went (source_health.json).
-    Returns its health entry ({} if it records nothing)."""
+    """Check one source now, on this copy, and record how it went
+    (source_health.json). Returns its health entry ({} if it records nothing)."""
     import connectors
     import health
     if not refreshable(src):
         raise ValueError(f"{src} can't be checked on demand")
-    if src == "gateway":
-        creds = get_router_creds()
-        if not creds[1]:
-            source_ok("gateway", False, message="no gateway password stored on this copy")
-        else:
-            master = master if master is not None else load_master()
-            base = user_snapshot(master)
-            gateway_refresh(master, creds)
-            save_master(master, base)
+    if src == "traffic":
+        if not traffic_can_run():
+            source_ok("traffic", False, message=f"{node_label(NODE)} can't capture: "
+                                                "set traffic_via in its config")
+        elif not traffic_running():
+            threading.Thread(target=traffic_refresh, daemon=True).start()
     elif src == "sync":
         if SYNC_TARGET:
             run_sync(SYNC_TARGET)
@@ -2902,11 +3045,25 @@ def refresh_source(src, master=None):
         backup_pass()
     elif src == "ha-presence":
         if ha_presence_pass() is None and connectors.creds("ha") is None:
-            source_ok("ha-presence", False, message="Home Assistant isn't set up on this copy")
+            source_ok("ha-presence", False,
+                      message=f"Home Assistant isn't set up on {node_label(NODE)}")
+    elif NODE != "scanner":
+        collect_source(src)
+    elif src == "gateway":
+        creds = gateway_creds()
+        if not creds[1]:
+            source_ok("gateway", False, message="no gateway password stored on this copy")
+        else:
+            master = master if master is not None else load_master()
+            base = user_snapshot(master)
+            gateway_refresh(master, creds)
+            save_master(master, base)
     elif src == "ble":
         got = connectors.battery_ble()
         source_ok("ble", got is not None, count=len(got) if got else None,
                   message="" if got is not None else "Bluetooth scan unavailable")
+    elif src == "kasa":
+        connectors.discover(["kasa"], report=source_ok)
     elif connectors.creds(src) is None:
         source_ok(src, False, message=f"not set up on this copy: netinv set-cloud {src}")
     elif src in connectors.BATTERY_READERS:
@@ -2917,18 +3074,53 @@ def refresh_source(src, master=None):
 
 
 # --------------------------------------------------------------------------- #
-# The Sources page: turn sources off or pause them (sources.csv, synced), and
-# set up or delete their credentials (the scanning Mac's Keychain only)
+# The Sources page: turn sources off, pause them, pick the copy that runs
+# each (sources.csv, synced), and set up or delete their accounts on the copy
+# that runs them (never synced)
 # --------------------------------------------------------------------------- #
 GATEWAY_FIELDS = [("user", False, "Gateway admin user (usually admin)"),
                   ("password", True, "Gateway admin password")]
 # The sources that need no account, in the page's order.
-BUILTIN_ORDER = ("gateway", "mdns", "ssdp", "ble", "internet", "ha-presence", "kasa")
+BUILTIN_ORDER = ("gateway", "mdns", "ssdp", "ble", "internet", "ha-presence", "kasa", "traffic")
+# Login tokens a provider caches next to its credentials (copied with them).
+PROVIDER_TOKENS = {"blink": "~/.netinv_blink.json", "govee-app": "~/.netinv_govee.json"}
+
+
+def _infer_node():
+    """scanner, hub or web: `node` in the config (NETINV_NODE), else what this
+    copy does: a sync target, it scans; an agent URL, the Pi's agent. An
+    agent token alone is held by the Pi (its dashboard) and by the server
+    the agent feeds; only the Pi has an address on the home network."""
+    n = (_cfg("node", "NETINV_NODE", "") or "").strip().lower()
+    if n in ("scanner", "hub", "web"):
+        return n
+    if SYNC_TARGET:
+        return "scanner"
+    if AGENT_URL:
+        return "hub"
+    try:
+        if not agent_token():
+            return "scanner"
+    except Exception:  # noqa: BLE001
+        return "scanner"
+    return "hub" if _on_home_network() else "web"
+
+
+def node_label(node):
+    import sources
+    return sources.NODE_LABELS.get(node, node)
+
+
+def src_here(src):
+    """Whether src runs on its own schedule on this copy: on (not turned off
+    or paused on the Sources page) and assigned here. Check now runs a
+    source that is off all the same."""
+    import sources
+    return sources.runs_here(src, SOURCES_CSV, NODE)
 
 
 def src_on(src):
-    """Whether src runs on its own schedule (not turned off or paused on the
-    Sources page). Check now still runs a source that is off."""
+    """Whether src is on, on whichever copy runs it."""
     import sources
     return sources.active(src, SOURCES_CSV)
 
@@ -2953,39 +3145,116 @@ def credential_fields(src):
     return list(connectors.PROVIDERS.get(src) or [])
 
 
+def _gateway_in_keychain():
+    import connectors
+    return connectors._keychain()
+
+
+def gateway_creds():
+    """(user, password) for the gateway without asking: the environment,
+    this Mac's Keychain, or this copy's credential store."""
+    import connectors
+    user, pw = os.environ.get("NETINV_ROUTER_USER"), os.environ.get("NETINV_ROUTER_PASS")
+    if user and pw:
+        return user, pw
+    if _gateway_in_keychain():
+        return keychain_creds()
+    return (connectors.kc_get("gateway", "user") or "admin",
+            connectors.kc_get("gateway", "password"))
+
+
 def credential_stored(src, field):
     import connectors
     if src == "gateway":
-        user, pw = keychain_creds()
-        return bool(user if field == "user" else pw)
+        if _gateway_in_keychain():
+            user, pw = keychain_creds()
+            return bool(user if field == "user" else pw)
+        return bool(connectors.kc_get("gateway", field))
     return bool(connectors.kc_get(src, field))
 
 
 def _credential_value(src, field):
-    """A stored non-secret field (an account email, a URL), for this Mac's page."""
+    """A stored non-secret field (an account email, a URL)."""
     import connectors
     if any(f == field and secret for f, secret, _p in credential_fields(src)):
         return ""
     if src == "gateway":
-        return keychain_creds()[0] or ""
+        return gateway_creds()[0] or ""
     return connectors.kc_get(src, field) or ""
 
 
-def write_source_setup():
-    """source_setup.json: which credential fields each source has stored on
-    this (the scanning) copy, never their values. It syncs to the others."""
+def _bluetooth_here():
+    if sys.platform == "darwin":
+        return True
+    try:
+        return bool(os.listdir("/sys/class/bluetooth"))
+    except OSError:
+        return False
+
+
+def _on_home_network():
+    """Whether this machine has an address on SUBNET (a UDP 'connect' sends
+    nothing; it only picks the outgoing address)."""
+    import ipaddress
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((ROUTER_HOST, 9))
+            return ipaddress.ip_address(s.getsockname()[0]) in ipaddress.ip_network(SUBNET,
+                                                                                    strict=False)
+    except (OSError, ValueError):
+        return False
+
+
+def node_info():
+    """What this copy can run, for nodes.json: libraries, home network,
+    Bluetooth, traffic capture, and which credential fields it holds
+    (names, never values)."""
+    import importlib.util
     import connectors
     import sources
+    libs = {}
+    for m in sources.LIBS:
+        try:
+            libs[m] = importlib.util.find_spec(m) is not None
+        except (ImportError, ValueError):
+            libs[m] = False
     provs = {p: f for p, f in connectors.PROVIDERS.items() if f}
     provs["gateway"] = GATEWAY_FIELDS
-    snap = sources.setup_snapshot(provs, credential_stored)
-    sources.save_setup(SOURCE_SETUP, snap)
-    return snap
+    setup = {}
+    for p, fl in provs.items():
+        try:
+            setup[p] = [f for f, _s, _x in fl if credential_stored(p, f)]
+        except Exception:  # noqa: BLE001  (a locked Keychain says nothing is stored)
+            setup[p] = []
+    return {"label": node_label(NODE), "version": running_version() or "", "libs": libs,
+            "lan": _on_home_network(), "ble": bool(libs.get("bleak")) and _bluetooth_here(),
+            "traffic": traffic_can_run(), "setup": setup}
+
+
+def write_node_info():
+    import sources
+    try:
+        sources.put_node(node_info(), NODES_JSON, NODE)
+    except Exception as e:  # noqa: BLE001
+        warn(f"nodes.json: {e}")
+
+
+def may_set_credentials(addr, headers):
+    """Who may store or delete accounts on this copy: whoever sits at it
+    (this machine), and on the website the signed-in editors, since the
+    sources it runs can only get their accounts there. The Pi gets its
+    accounts from the Mac (Copy to the Pi) or its own command line."""
+    if _local_client(addr, headers):
+        return True
+    return NODE == "web" and can_edit(addr, headers)[0]
 
 
 def set_credentials(src, values):
-    """Store src's credentials from {field: value}; a blank value keeps the
-    stored one. Returns the fields written. Raises ValueError."""
+    """Store src's credentials on this copy from {field: value}; a blank
+    value keeps the stored one. Changing where they go (a URL, an account)
+    needs the secrets typed again, so a stored token can't be sent to a
+    new address by someone who never knew it. Returns the fields written.
+    Raises ValueError."""
     import connectors
     fields = credential_fields(src)
     if not fields:
@@ -3004,10 +3273,18 @@ def set_credentials(src, values):
         if len(v) > 4096 or any(ord(c) < 32 for c in v):
             raise ValueError(f"{k}: one line of at most 4096 characters")
         vals[k] = v
+    if src == "gateway" and "user" not in vals and not credential_stored(src, "user"):
+        vals["user"] = "admin"          # the gateway's usual login
     missing = [f for f in names if f not in vals and not credential_stored(src, f)]
     if missing:
         raise ValueError("still needed: " + ", ".join(missing))
-    if src == "gateway":
+    moved = [f for f, s, _p in fields
+             if not s and f in vals and credential_stored(src, f)
+             and vals[f] != _credential_value(src, f)]
+    retype = [f for f, s, _p in fields if s and f not in vals]
+    if moved and retype:
+        raise ValueError(f"changing {', '.join(moved)} needs {', '.join(retype)} typed again")
+    if src == "gateway" and _gateway_in_keychain():
         user, pw = keychain_creds()
         try:
             store_router_creds(vals.get("user") or user or "admin", vals.get("password") or pw)
@@ -3017,66 +3294,110 @@ def set_credentials(src, values):
         for k in names:                 # in field order
             if k in vals:
                 connectors.kc_set(src, k, vals[k])
-    write_source_setup()
+    write_node_info()
     return [k for k in names if k in vals]
 
 
 def delete_source(src):
-    """Forget src on this copy: its stored credentials, its health entry and
-    its sources.csv row. It shows as not set up afterwards."""
+    """Forget src's account on this copy: its stored credentials and its
+    status. Other copies keep theirs."""
     import connectors
     import health
-    import sources
     fields = credential_fields(src)
     if not fields:
         raise ValueError(f"{src} has no account to delete; turn it off instead")
-    if src == "gateway":
+    if src == "gateway" and _gateway_in_keychain():
         subprocess.run(["security", "delete-internet-password", "-s", ROUTER_HOST],
                        capture_output=True, text=True)
     else:
         for f, _s, _p in fields:
             connectors.kc_delete(src, f)
+    tok = PROVIDER_TOKENS.get(src)
+    if tok and os.path.exists(os.path.expanduser(tok)):
+        os.remove(os.path.expanduser(tok))
     health.forget(SOURCE_HEALTH, src)
-    sources.forget(SOURCES_CSV, src)
-    write_source_setup()
+    write_node_info()
 
 
-def api_sources(local=False):
-    """GET /api/sources: every source, whether it's on, set up and working.
-    Stored non-secret values (an account email, a URL) only for a request
-    from the scanning Mac itself (local); secrets never."""
+def credentials_bundle(src):
+    """{creds, tokens} for src, the shape creds-import reads."""
+    import connectors
+    if src == "gateway":
+        user, pw = gateway_creds()
+        got = {"user": user or "admin", "password": pw} if pw else {}
+    else:
+        got = {f: v for f, _s, _p in credential_fields(src) if (v := connectors.kc_get(src, f))}
+    if not got:
+        raise ValueError(f"{src} isn't set up on this copy")
+    out = {"creds": {src: got}, "tokens": {}}
+    tok = PROVIDER_TOKENS.get(src)
+    if tok and os.path.exists(os.path.expanduser(tok)):
+        with open(os.path.expanduser(tok)) as f:
+            out["tokens"][os.path.basename(os.path.expanduser(tok))] = f.read()
+    return out
+
+
+def copy_credentials_to_hub(src):
+    """Store src's account on the Pi too, over the sync's ssh link (piped,
+    never in a file in transit). Only from the scanner."""
+    import sync
+    if NODE != "scanner" or not SYNC_TARGET:
+        raise ValueError("only the Mac that syncs to the Pi can copy an account to it")
+    tgt = sync.target(SYNC_TARGET, SYNC_KEY)
+    if not isinstance(tgt, sync.SshTarget):
+        raise ValueError("the sync target isn't reached over ssh")
+    out = tgt._run("creds-import", stdin=json.dumps(credentials_bundle(src)))
+    # the Pi's sources service writes nodes.json within 10 minutes; say so now
+    return out.strip()[-200:]
+
+
+def api_sources(local=False, editor=False):
+    """GET /api/sources: every source, whether it's on, where it runs,
+    whether each copy can run it and holds its account, and how it's
+    working. Stored non-secret values (an account email, a URL) only to
+    someone at this machine (local); secrets never."""
     import connectors
     import health
     import sources
     import store
-    here = runs_checks_here()
-    setup_file = sources.load_setup(SOURCE_SETUP)
-    setup = setup_file.get("sources") or {}
+    nodes = sources.load_nodes(NODES_JSON)
+    me = dict(node_info(), node=NODE, at=now_stamp().replace(" ", "T"))
+    nodes[NODE] = me
     rows = sources.load(SOURCES_CSV)
     hl = {h["source"]: h for h in health.summary(SOURCE_HEALTH, off=sources_off())}
     pending = {r["Source"]: r["Requested"]
                for r in store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS)}
+    may_set = bool(local or (editor and NODE == "web"))
+
+    def ready(fields, stored):
+        if not fields:
+            return "builtin"
+        return "ready" if len(stored) == len(fields) else "partial" if stored else "none"
     out = []
     for src in source_catalog():
         fields = credential_fields(src)
-        if here:
-            stored = {f for f, _s, _p in fields if credential_stored(src, f)}
-        else:
-            stored = set((setup.get(src) or {}).get("set") or [])
-        if not fields:
-            ready = "builtin"
-        elif not here and src not in setup:
-            ready = "unknown"           # the scanner hasn't said yet
-        else:
-            ready = ("ready" if len(stored) == len(fields) else "partial" if stored else "none")
+        names = [f for f, _s, _p in fields]
         row = rows.get(src) or {}
+        run = sources.runner(src, row)
+        where = []
+        for n in sources.NODE_NAMES:
+            info = nodes.get(n)
+            ok, why = sources.can_run(src, dict(info or {}, node=n) if info else None)
+            stored = set((info or {}).get("setup", {}).get(src) or []) & set(names)
+            where.append({"node": n, "label": node_label(n), "can": ok, "why": why,
+                          "setup": ready(fields, stored) if info else "unknown",
+                          "heard": (info or {}).get("at", "")})
+        mine = set(me["setup"].get(src) or []) & set(names)
         out.append({
             "source": src, "label": health.LABELS.get(src, src),
-            "about": sources.ABOUT.get(src, ""),
-            "account": bool(fields), "setup": ready,
-            "fields": [dict({"name": f, "secret": s, "prompt": p, "set": f in stored},
+            "about": sources.ABOUT.get(src, ""), "account": bool(fields),
+            "fixed": src in sources.FIXED, "runs_on": run, "runs_on_label": node_label(run),
+            "where": where,
+            "setup": next(w["setup"] for w in where if w["node"] == run),
+            "setup_here": ready(fields, mine),
+            "fields": [dict({"name": f, "secret": s, "prompt": p, "set": f in mine},
                             **({"value": _credential_value(src, f)}
-                               if local and here and not s and f in stored else {}))
+                               if local and not s and f in mine else {}))
                        for f, s, p in fields],
             "state": sources.state(row), "paused_until": row.get("PausedUntil", ""),
             "note": row.get("Note", ""), "updated": row.get("Updated", ""),
@@ -3084,40 +3405,56 @@ def api_sources(local=False):
             "health": hl.get(src), "refreshable": refreshable(src),
             "pending": pending.get(src, ""),
             "battery": src in connectors.BATTERY_READERS or src == "ble"})
-    return {"sources": out, "runs_here": here, "can_credential": bool(here and local),
-            "setup_at": "" if here else setup_file.get("at", ""),
+    return {"sources": out, "node": NODE, "node_label": node_label(NODE),
+            "can_credential": may_set,
+            "can_copy": bool(local and NODE == "scanner" and SYNC_TARGET and "@" in SYNC_TARGET),
+            "nodes": [dict(nodes[n], node=n, label=node_label(n)) for n in sources.NODE_NAMES
+                      if n in nodes],
             "pauses": list(sources.PAUSES), "now": now_stamp().replace(" ", "T")}
 
 
 def runs_checks_here():
-    """Whether this copy is the one that scans (and so can check sources
-    itself), rather than a copy the agent feeds (the Pi, net.aspl.net)."""
-    return bool(SYNC_TARGET) and not agent_token()
+    """Whether this copy is the one that scans."""
+    return NODE == "scanner"
 
 
 def request_refresh(src, who=""):
-    """Leave a request for the scanning copy (refresh_requests.csv, which
-    syncs to it); '*' asks it to read every source now."""
+    """Leave a request for the copy that runs src (refresh_requests.csv,
+    which syncs everywhere); '*' asks every copy to read all its sources."""
     import store
     if src != "*" and not refreshable(src):
         raise ValueError(f"{src} can't be checked on demand")
-    rows = [r for r in store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS) if r["Source"] != src]
-    rows.append({"Source": src, "Requested": now_stamp().replace(" ", "T"), "By": who[:80]})
+    keys = ["*", "*hub", "*web"] if src == "*" else [src]
+    rows = [r for r in store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS) if r["Source"] not in keys]
+    for k in keys:
+        rows.append({"Source": k, "Requested": now_stamp().replace(" ", "T"), "By": who[:80]})
     store.write_rows(REFRESH_REQUESTS, REFRESH_FIELDS, rows)
 
 
+def _request_mine(key):
+    """Whether this copy answers the request row `key`."""
+    if key.startswith("*"):
+        return key == "*" + ("" if NODE == "scanner" else NODE)
+    return refreshable(key) and check_node(key) == NODE
+
+
 def refresh_requests_pass(master=None):
-    """Run what viewers asked for on the Status page, then clear it.
-    Returns True when every cloud should be read now ('*')."""
+    """Run what was asked for this copy on the Status and Sources pages, then
+    clear those rows (the others wait for their copy). Returns None when
+    nothing was asked here, else whether every source should be read now."""
     import store
     rows = store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS)
-    if not rows:
-        return False
-    store.write_rows(REFRESH_REQUESTS, REFRESH_FIELDS, [])
-    everything = any(r["Source"] == "*" for r in rows)
-    todo = {r["Source"] for r in rows if r["Source"] != "*"}
+    mine = [r for r in rows if _request_mine(r["Source"])]
+    if not mine:
+        return None
+    store.write_rows(REFRESH_REQUESTS, REFRESH_FIELDS, [r for r in rows if r not in mine])
+    everything = any(r["Source"].startswith("*") for r in mine)
+    todo = {r["Source"] for r in mine if not r["Source"].startswith("*")}
     if everything:
-        todo |= {s for s in ("gateway", "internet", "ha-presence") if src_on(s)} | {"code"}
+        todo |= {s for s in source_catalog() if refreshable(s) and src_here(s)
+                 and s not in ("traffic",)}
+        if NODE == "scanner":
+            todo.add("code")
     for src in sorted(todo):
         log(f"checking {src} now (asked on the Status page)")
         try:
@@ -3140,12 +3477,14 @@ def api_status():
     for s in sources:
         s["refreshable"] = refreshable(s["source"])
         s["pending"] = pending.get(s["source"], "")
+        s["runs_on"] = node_label(check_node(s["source"])) if s["source"] != "scan" else ""
     seen = {s["source"] for s in sources}
     unused = [{"source": p, "label": health.LABELS.get(p, p)}
               for p in connectors.PROVIDERS if p not in seen and p != "kasa"]
     return {"sources": sources, "unused": unused, "pending_all": pending.get("*", ""),
             "internet": status.internet_summary(INTERNET_JSON),
             "version": running_version(), "runs_here": runs_checks_here(),
+            "node": NODE, "node_label": node_label(NODE),
             "backups": status.list_backups(BACKUP_DIR)[:BACKUP_KEEP_DAYS + 5],
             "now": now_stamp().replace(" ", "T")}
 
@@ -3741,7 +4080,8 @@ def cmd_creds(args):
     JSON on stdout, for `deploy.sh --copy-credentials` to pipe over ssh;
     creds-import: store that JSON here. Never written to a file in transit."""
     import connectors
-    providers = dict(connectors.PROVIDERS, email=EMAIL_FIELDS, agent=[("token", True, "")])
+    providers = dict(connectors.PROVIDERS, email=EMAIL_FIELDS, agent=[("token", True, "")],
+                     gateway=GATEWAY_FIELDS)
     if args.action == "export":
         if sys.stdout.isatty():
             sys.exit("  refusing to print secrets to a terminal; pipe it (deploy.sh does)")
@@ -3767,9 +4107,15 @@ def cmd_creds(args):
     for p, fields in (data.get("creds") or {}).items():
         if p not in providers:
             continue
+        if p == "gateway" and _gateway_in_keychain():
+            store_router_creds(fields.get("user") or "admin", fields.get("password") or "")
+            n += len(fields)
+            continue
+        names = {f for f, *_ in providers[p]}
         for f, v in fields.items():
-            connectors.kc_set(p, f, v)
-            n += 1
+            if f in names:
+                connectors.kc_set(p, f, v)
+                n += 1
     for name, text in (data.get("tokens") or {}).items():
         if name not in {os.path.basename(t) for t in TOKEN_FILES}:
             continue
@@ -4768,6 +5114,9 @@ def run_traffic(seconds=TRAFFIC_SECONDS, via=None, iface=None, key=None, pcap=No
     via = TRAFFIC_VIA if via is None else via
     if via in ("", "local", "-"):
         via = ""
+    # "sudo": capture on this machine through passwordless sudo (the Pi's
+    # sources service; the same command the Mac runs on it over ssh)
+    local_sudo = via == "sudo"
     seconds = max(10, min(int(seconds), 1800))
     if not pcap:
         if traffic_running():
@@ -4789,10 +5138,14 @@ def run_traffic(seconds=TRAFFIC_SECONDS, via=None, iface=None, key=None, pcap=No
         elif via:
             key = key or SYNC_KEY
             iface = iface or "auto"
-            say(f"  capturing {seconds}s on {via} ({iface}) …")
-            cmd = (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-                   + (["-i", os.path.expanduser(key)] if key else [])
-                   + [via, f"sudo -n python3 - --capture {iface} {seconds} --subnet {SUBNET}"])
+            say(f"  capturing {seconds}s on {'this machine' if local_sudo else via} ({iface}) …")
+            if local_sudo:
+                cmd = ["sudo", "-n", "python3", "-", "--capture", iface, str(seconds),
+                       "--subnet", SUBNET]
+            else:
+                cmd = (["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+                       + (["-i", os.path.expanduser(key)] if key else [])
+                       + [via, f"sudo -n python3 - --capture {iface} {seconds} --subnet {SUBNET}"])
             with open(traffic.__file__, "rb") as src:     # sent as the remote script
                 r = subprocess.run(cmd, stdin=src, capture_output=True, timeout=seconds + 60)
             if r.returncode != 0:
@@ -5018,6 +5371,7 @@ nav.tabs{display:flex;gap:2px;flex-wrap:wrap}
 nav.tabs a{color:var(--muted);text-decoration:none;padding:6px 11px;border-radius:7px}
 nav.tabs a:hover{color:var(--text);background:var(--surface)}
 nav.tabs a.on{color:var(--accent);background:rgba(45,212,191,.12)}
+nav.tabs .nb{display:inline-block;min-width:16px;margin-left:5px;padding:0 5px;border-radius:8px;background:var(--weak);color:#fff;font-size:11px;line-height:16px;text-align:center;font-weight:600}
 h1{font-size:1.15rem;font-weight:600;color:var(--text)}
 h2,h3{color:var(--text)}
 a{color:var(--accent-soft)}
@@ -5065,9 +5419,15 @@ def render_page(page, active, writable=False, ro_note=None):
     icon = ('<link rel=icon href="data:image/svg+xml,'
             + quote(_logo(32), safe=" =:/") + '">')
     tabs = "".join(f'<a href="{href}"' + (' class=on aria-current=page' if key == active else '')
-                   + f'>{label}</a>' for key, href, label in _PAGE_TABS)
+                   + f'>{label}' + ('<span class=nb id=navbad hidden></span>' if key == "status" else '')
+                   + '</a>' for key, href, label in _PAGE_TABS)
+    # The Status tab counts the sources failing or out of date, on every page.
+    badge = ("<script>(async()=>{try{const H=await (await fetch('api/health')).json();"
+             "const n=H.filter(h=>h.state=='failing'||h.state=='idle').length,b=document.getElementById('navbad');"
+             "if(n&&b){b.textContent=n;b.title=n+' data source'+(n>1?'s':'')+' failing or out of date';"
+             "b.hidden=false}}catch(e){}})()</script>")
     header = (f'<header class=top><a class=brand href="./">{_logo(30)}'
-              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav></header>')
+              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav></header>{badge}')
     html = (page.replace("__THEME__", _THEME_CSS)
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)
@@ -5118,12 +5478,6 @@ tr.dim td{color:var(--faint)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
 .sig-good{color:var(--good)}.sig-fair{color:var(--fair)}.sig-weak{color:var(--weak);font-weight:600}
 tbody tr[data-mac]{cursor:pointer}
-.health{border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.08);border-radius:8px;padding:8px 12px;margin:0 0 .6rem}
-.health.calm{border-color:var(--line);background:none;padding:4px 12px}
-.health summary{cursor:pointer}.health .bad{color:var(--weak);font-weight:600}
-.health table{border-collapse:collapse;margin-top:6px;width:100%}
-.health td{padding:3px 10px 3px 0;border:0;white-space:normal;vertical-align:top}
-.health .st-ok{color:var(--good)}.health .st-failing{color:var(--weak);font-weight:600}.health .st-idle{color:var(--fair)}
 .pairs{border:1px solid var(--warn-line);background:var(--warn-bg);border-radius:8px;padding:8px 12px;margin:0 0 .6rem}
 .pairs summary{cursor:pointer}
 .pairs .pg{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;padding:8px 0;border-top:1px solid var(--line)}
@@ -5134,7 +5488,6 @@ tbody tr[data-mac]{cursor:pointer}
 __HISTCSS__
 __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
-<div id=health class=health hidden></div>
 <div id=pairs class=pairs hidden></div>
 <div id=flaky class=pairs hidden></div>
 <div class=bar>
@@ -5315,23 +5668,6 @@ function renderFlaky(){
   `<div class=why style="padding-top:6px">A device that drops off a lot usually has weak Wi-Fi where it sits, or a power-saving setting; click one for its timeline.</div></details>`;
  flaky.hidden=false;
  flaky.querySelectorAll('[data-mac]').forEach(el=>el.onclick=()=>showDevice(el.dataset.mac))}
-// ---- data sources: is each one still answering? (/api/health) ----
-async function loadHealth(){let H;try{H=await (await fetch('api/health')).json()}catch(e){return}
- if(!H.length){health.hidden=true;return}
- const bad=H.filter(h=>h.state=='failing'||h.state=='idle'),open=health.querySelector('details')?.open;
- const on=H.filter(h=>h.state!='off'&&h.state!='paused').length;
- const when=s=>s?seenAt(s):'never';
- const line=h=>h.state=='failing'?`failing since ${when(h.failing_since)}`+(h.last_ok?` (last worked ${when(h.last_ok)})`:'')
-  :h.state=='idle'?`not read since ${when(h.last_try)}: its data is old`
-  :h.state=='off'||h.state=='paused'?`${h.state=='off'?'turned off':'paused'} on the Sources page`
-  :`OK, ${when(h.last_ok)}`+(h.count!=null?` · ${h.count} found`:'');
- health.className='health'+(bad.some(h=>h.state=='failing')?'':' calm');
- health.innerHTML=`<details${open?' open':''}><summary>`+(bad.length
-  ?bad.map(h=>`<span class=bad>${esc(h.label)}</span>: ${esc(line(h))}`).join(' · ')
-  :`All ${on} data sources working`+(on<H.length?` (${H.length-on} off)`:''))+` <span class=dim>(data sources · <a href="status">Status</a> · <a href="sources">Sources</a>)</span></summary><table>`+
-  H.map(h=>`<tr><td>${esc(h.label)}</td><td class=st-${h.state}>${esc(line(h))}</td>`+
-   `<td style=color:var(--muted)>${esc(h.state=='ok'?'':h.message)}</td></tr>`).join('')+`</table></details>`;
- health.hidden=false}
 // ---- MACs that look like one device (wired + Wi-Fi, or a new private address) ----
 const PKEY='netinv.pairs.dismissed';
 function dismissed(){try{return JSON.parse(localStorage.getItem(PKEY)||'[]')}catch(e){return []}}
@@ -5380,7 +5716,7 @@ async function load(){D=await (await fetch('api/devices')).json();
  if(!ST.built){buildFilters();ST.built=true}render();renderFlaky()}
 load().then(()=>{const m=(new URLSearchParams(location.search).get('device')||'').toUpperCase();
  if(m&&D.some(x=>x.MAC==m))showDevice(m)});
-setInterval(load,15000);loadPairs();loadHealth();setInterval(loadHealth,60000)</script>"""
+setInterval(load,15000);loadPairs()</script>"""
 
 
 # People: who's home, from their phones and watches (people.py).
@@ -5581,21 +5917,26 @@ _SOURCES_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory source
 #sum{color:var(--muted);margin:.2rem 0 .8rem}
 .bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 12px}
 .bar input{padding:5px 8px;font:13px system-ui;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);width:16rem;max-width:100%}
-.seg{display:inline-flex}.seg .btn{border-radius:0}.seg .btn:first-child{border-radius:6px 0 0 6px}
+.seg{display:inline-flex;flex-wrap:wrap}.seg .btn{border-radius:0}.seg .btn:first-child{border-radius:6px 0 0 6px}
 .seg .btn:last-child{border-radius:0 6px 6px 0}.seg .btn+.btn{border-left:none}.seg .btn.on{background:var(--surface-2);color:var(--accent)}
 .note{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:0 0 12px;color:var(--muted);font-size:13px}
 h2{font-size:1rem;margin:16px 0 8px}
+.nodes{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,15rem),1fr));gap:8px;margin:0 0 6px}
+.node{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:12.5px;color:var(--muted)}
+.node b{color:var(--text);font-size:13.5px}.node.me{border-color:var(--accent)}
+.node .ok{color:var(--good)}.node .no{color:var(--fair)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,24rem),1fr));gap:10px;align-items:start}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 14px;display:flex;flex-direction:column;gap:6px}
 .card.off,.card.paused{opacity:.78}
-.hd{display:flex;align-items:center;gap:8px}
+.hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .hd .lb{font-weight:600;flex:1}
 .dot{display:inline-block;width:9px;height:9px;border-radius:50%;flex:none;background:var(--faint,#888)}
-.ok .dot{background:var(--good)}.failing .dot{background:var(--weak)}.idle .dot{background:var(--fair)}
+.ok>.hd .dot{background:var(--good)}.failing>.hd .dot{background:var(--weak)}.idle>.hd .dot{background:var(--fair)}
 .pill{font-size:11.5px;border-radius:9px;padding:1px 8px;background:var(--surface-2);color:var(--muted);white-space:nowrap}
-.pill.on{color:var(--good)}.pill.paused{color:var(--fair)}.pill.off{color:var(--weak)}
-.pill.need{color:var(--fair)}
+.pill.on{color:var(--good)}.pill.paused{color:var(--fair)}.pill.off{color:var(--weak)}.pill.need{color:var(--fair)}
 .ab{font-size:12.5px;color:var(--muted)}
+.ro{font-size:12.5px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.ro .why{color:var(--fair)}
 .hl{font-size:12.5px}.hl.failing{color:var(--weak)}.hl.idle{color:var(--fair)}
 .ms{font-size:12px;color:var(--weak);overflow-wrap:anywhere}
 .nt{font-size:12.5px;font-style:italic;color:var(--muted)}
@@ -5604,7 +5945,7 @@ h2{font-size:1rem;margin:16px 0 8px}
 .btn:hover{border-color:var(--accent)}.btn.pri{background:var(--accent);color:var(--surface);border-color:var(--accent)}
 .btn.del{color:var(--weak)}.btn[disabled]{opacity:.55;cursor:default}
 .wait{font-size:12px;color:var(--fair)}
-select.btn{padding:3px 6px}
+select.btn{padding:3px 6px;max-width:100%}
 dialog{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:16px 18px;width:min(32rem,calc(100vw - 32px))}
 dialog::backdrop{background:rgba(2,6,14,.6)}
 dialog h3{margin:0 0 4px;font-size:1.05rem}
@@ -5616,7 +5957,8 @@ code{font-size:12.5px}
 __THEME__</style>
 <h1>Sources</h1><div id=sum>loading…</div>
 <div id=hint></div>
-<div class=bar><input id=q type=search placeholder="Filter sources" aria-label="Filter sources">
+<h2>Where sources run</h2><div class=nodes id=nodes></div>
+<div class=bar style="margin-top:12px"><input id=q type=search placeholder="Filter sources" aria-label="Filter sources">
 <span class=seg id=show><button class="btn on" data-show=all>All</button><button class=btn data-show=on>On</button>
 <button class=btn data-show=off>Off or paused</button><button class=btn data-show=new>Not set up</button></span></div>
 <div id=list></div>
@@ -5631,12 +5973,11 @@ let S=null,show='all',busy={},cur=null;
 const when=s=>s?seenAt(s):'never';
 const $=id=>document.getElementById(id);
 const PAUSE={'1h':'1 hour','1d':'1 day','1w':'1 week'};
+const SETUP={ready:'Set up',partial:'Partly set up',none:'Not set up',unknown:'Not heard from'};
 function stateText(s){
  if(s.state=='off')return 'Off';
  if(s.state=='paused')return 'Paused until '+s.paused_until.replace('T',' ').slice(0,16);
  return 'On'}
-function setupText(s){
- return {ready:'Set up',partial:'Partly set up',none:'Not set up',unknown:'Set up on the Mac?'}[s.setup]||''}
 function healthLine(s){
  const h=s.health;
  if(!h)return s.account&&s.setup!='ready'?'':'<div class=hl>Not read yet</div>';
@@ -5645,6 +5986,14 @@ function healthLine(s){
    +(h.count!=null?' · '+h.count+' found':'');
  return `<div class="hl ${h.state=='failing'||h.state=='idle'?h.state:''}">${esc(t)}</div>`+
   (h.state=='failing'&&h.message?`<div class=ms>${esc(h.message)}</div>`:'')}
+function runsOn(s){
+ const w=s.where.find(x=>x.node==s.runs_on)||{};
+ const warn=!w.can?`<span class=why>${esc(w.why||'')}</span>`:s.account&&w.setup!='ready'?`<span class=why>its account isn't set up there</span>`:'';
+ if(s.fixed||!WRITABLE)return `<div class=ro>Runs on <b>${esc(s.runs_on_label)}</b>${s.fixed?' <span class=ab>(part of the network scan)</span>':''} ${warn}</div>`;
+ return `<div class=ro><label for="ro-${esc(s.source)}">Runs on</label><select class=btn id="ro-${esc(s.source)}" data-act=runs data-src="${esc(s.source)}">`+
+  s.where.map(x=>`<option value="${x.node}"${x.node==s.runs_on?' selected':''}${!x.can&&x.node!=s.runs_on?' disabled':''}>`+
+   esc(x.label.replace(/^the /,''))+(x.can?(s.account?' · '+(SETUP[x.setup]||x.setup).toLowerCase():''):' · '+x.why)+'</option>').join('')+
+  `</select> ${warn}</div>`}
 function card(s){
  const hs=s.health?s.health.state:'';
  const dotc=s.state!='on'?'':hs=='failing'?'failing':hs=='idle'?'idle':hs?'ok':'';
@@ -5660,14 +6009,29 @@ function card(s){
    a+=busy[s.source]?'<span class=wait>checking…</span>':s.pending?`<span class=wait>asked ${esc(when(s.pending))}</span>`
     :`<button class=btn data-act=check data-src="${esc(s.source)}">Check now</button>`;
   if(s.account){
-   a+=`<button class=btn data-act=edit data-src="${esc(s.source)}">${s.setup=='ready'?'Edit account':'Set up'}</button>`;
-   if(S.can_credential&&s.setup!='none')a+=`<button class="btn del" data-act=delete data-src="${esc(s.source)}">Delete</button>`}}
+   a+=`<button class=btn data-act=edit data-src="${esc(s.source)}">${S.can_credential?(s.setup_here=='ready'?'Edit account here':'Set up here'):'How to set up'}</button>`;
+   if(S.can_copy&&s.setup_here=='ready')a+=`<button class=btn data-act=copy data-src="${esc(s.source)}" title="store this account on the Pi too, over the sync's ssh link">Copy to the Pi</button>`;
+   if(S.can_credential&&s.setup_here!='none')a+=`<button class="btn del" data-act=delete data-src="${esc(s.source)}">Delete here</button>`}}
  return `<div class="card ${s.state} ${dotc}"><div class=hd><span class=dot></span><span class=lb>${esc(s.label)}</span>`+
-  (s.account?`<span class="pill ${s.setup=='ready'?'':'need'}">${esc(setupText(s))}</span>`:'')+
+  (s.account?`<span class="pill ${s.setup=='ready'?'':'need'}" title="on ${esc(s.runs_on_label)}">${esc(SETUP[s.setup]||'')}</span>`:'')+
   `<span class="pill ${s.state}">${esc(stateText(s))}</span></div>`+
-  `<div class=ab>${esc(s.about)}</div>`+(s.state=='on'?healthLine(s):'')+
+  `<div class=ab>${esc(s.about)}</div>`+runsOn(s)+(s.state=='on'?healthLine(s):'')+
   (s.note?`<div class=nt>“${esc(s.note)}”${s.by?' · '+esc(s.by):''}</div>`:'')+
   (a?`<div class=acts>${a}</div>`:'')+'</div>'}
+function nodes(){
+ const N=S.nodes||[];
+ return ['scanner','hub','web'].map(n=>{const x=N.find(y=>y.node==n);
+  const lbl={scanner:'The Mac',hub:'The Pi',web:'The website'}[n];
+  if(!x)return `<div class=node><b>${lbl}</b><br>not heard from yet: it says what it can run once it runs this version</div>`;
+  const miss=Object.entries(x.libs||{}).filter(([k,v])=>!v).map(([k])=>k);
+  const runs=S.sources.filter(s=>s.runs_on==n&&s.state=='on').length;
+  return `<div class="node${n==S.node?' me':''}"><b>${lbl}</b>${n==S.node?' · this copy':''}<br>`+
+   `${runs} source${runs==1?'':'s'} run here · heard ${esc(when(x.at))}<br>`+
+   `<span class=${x.lan?'ok':'no'}>${x.lan?'on the home network':'not on the home network'}</span>`+
+   ` · <span class=${x.traffic?'ok':'no'}>${x.traffic?'can capture traffic':'no traffic capture'}</span>`+
+   ` · <span class=${x.ble?'ok':'no'}>${x.ble?'Bluetooth':'no Bluetooth'}</span><br>`+
+   (miss.length?`<span class=no>without ${esc(miss.join(', '))}</span>`:'<span class=ok>every library</span>')+
+   (x.version?` · <code>${esc(x.version)}</code>`:'')+'</div>'}).join('')}
 function render(){
  const q=$('q').value.trim().toLowerCase();
  const L=S.sources.filter(s=>(!q||(s.label+' '+s.source+' '+s.about).toLowerCase().includes(q))&&
@@ -5676,12 +6040,14 @@ function render(){
  const ready=S.sources.filter(s=>!s.account||s.setup=='ready').length;
  $('sum').textContent=`${S.sources.length} sources · ${ready} ready · ${off.length} off or paused`+(bad.length?` · ${bad.length} failing`:'');
  $('hint').innerHTML=`<div class=note>`+(WRITABLE?'':'View only. ')+
-  (S.can_credential?'Accounts are kept in this Mac’s Keychain. Secrets are never shown again and never leave this Mac.'
-   :S.runs_here?'Accounts are set up from this Mac’s own dashboard (<code>http://localhost</code>), so secrets never cross the network.'
-   :'Turning a source off or pausing it reaches the Mac that scans at its next sync. Accounts are set up on that Mac’s own dashboard, or with <code>netinv set-cloud &lt;source&gt;</code>, so secrets never reach this site.'+
-    (S.setup_at?' Set-up status as of '+esc(when(S.setup_at))+'.':''))+'</div>';
+  'Each source runs on one copy: pick it under Runs on. An account lives on the copy that runs the source and never syncs. '+
+  (S.can_credential?`Accounts you set up here are stored on ${esc(S.node_label)}; secrets are never shown again.`
+   :S.node=='hub'?'The Pi gets its accounts from the Mac (Copy to the Pi, on the Mac’s own dashboard).'
+   :'Accounts are set up on the Mac’s own dashboard, or here by a signed-in editor for sources the website runs.')+
+  (S.can_copy?' Copy to the Pi stores an account on the Pi too, over the sync’s ssh link.':'')+'</div>';
+ $('nodes').innerHTML=nodes();
  const grp=(t,F)=>{const G=L.filter(F);return G.length?`<h2>${t}</h2><div class=grid>${G.map(card).join('')}</div>`:''};
- $('list').innerHTML=grp('Accounts',s=>s.account&&s.source!='gateway')+grp('Home network and this Mac',s=>!s.account||s.source=='gateway')||
+ $('list').innerHTML=grp('Accounts',s=>s.account&&s.source!='gateway')+grp('Home network and devices',s=>!s.account||s.source=='gateway')||
   '<p class=ab>No source matches.</p>'}
 async function post(path,body){
  const r=await apiPost(path,body);const j=await r.json().catch(()=>({}));
@@ -5693,26 +6059,37 @@ async function act(src,what,val){
   else if(what=='off')await post('/api/source-set',{source:src,enabled:false});
   else if(what=='resume')await post('/api/source-set',{source:src,pause:''});
   else if(what=='pause'){if(!val)return;await post('/api/source-set',{source:src,pause:val})}
+  else if(what=='runs'){if(val==s.runs_on)return;
+   const w=s.where.find(x=>x.node==val);
+   if(s.account&&w&&w.setup!='ready'&&!confirm(`${s.label} has no account on ${w.label} yet. Move it there anyway? It fails until its account is set up there`+(val=='hub'?' (Copy to the Pi, on the Mac’s own dashboard).':val=='web'?' (Set up here, on the website).':'.')))return render();
+   await post('/api/source-set',{source:src,runs_on:val})}
   else if(what=='note'){const n=prompt('Note for '+s.label+' (why it is off, what to fix). Empty clears it.',s.note||'');
    if(n===null)return;await post('/api/source-set',{source:src,note:n})}
   else if(what=='check'){busy[src]=1;render();try{await post('/api/refresh',{source:src})}finally{delete busy[src]}}
   else if(what=='edit')return openDlg(s);
+  else if(what=='copy'){
+   if(!confirm(`Store ${s.label}'s account on the Pi too? It goes over the sync's ssh link into the Pi's owner-only credential file.`))return;
+   await post('/api/source-copy',{source:src});
+   alert(`Copied. The Pi shows it as set up within about 10 minutes, once its sources service reports in.`)}
   else if(what=='delete'){
-   if(!confirm(`Delete ${s.label}'s account from this Mac's Keychain? Its stored credentials are removed and cannot be recovered; to use it again you set it up from scratch.`))return;
+   if(!confirm(`Delete ${s.label}'s account from ${S.node_label}? The stored credentials are removed and cannot be recovered here; other copies keep theirs.`))return;
    await post('/api/source-delete',{source:src})}
  }catch(e){alert(s.label+': '+e.message)}
  await load()}
 function openDlg(s){
- cur=s;$('dt').textContent=(s.setup=='ready'?'Edit ':'Set up ')+s.label;$('dab').textContent=s.about;
+ cur=s;$('dt').textContent=(s.setup_here=='ready'?'Edit ':'Set up ')+s.label+' on '+S.node_label;$('dab').textContent=s.about;
  $('dmsg').textContent='';$('dmsg').className='';
  if(!S.can_credential){
-  $('dfields').innerHTML=`<p class=ab>Accounts are set up on the Mac that scans, so passwords and tokens never cross the network or reach this site. On that Mac, open its dashboard's Sources page, or run:</p><p><code>netinv ${s.source=='gateway'?'set-router-password':'set-cloud '+esc(s.source)}</code></p>`+
-   (s.fields.length?'<p class=ab>It asks for: '+s.fields.map(f=>esc(f.prompt)+(f.set?' (stored)':'')).join('; ')+'.</p>':'');
+  $('dfields').innerHTML=`<p class=ab>An account is stored on the copy that runs the source, and never syncs. ${esc(s.label)} runs on <b>${esc(s.runs_on_label)}</b>.</p><ul class=ab>`+
+   `<li>The Mac: its own dashboard’s Sources page, or <code>netinv ${s.source=='gateway'?'set-router-password':'set-cloud '+esc(s.source)}</code></li>`+
+   `<li>The Pi: set it up on the Mac, then Copy to the Pi there</li><li>The website: Set up here, signed in as an editor</li></ul>`+
+   (s.fields.length?'<p class=ab>It asks for: '+s.fields.map(f=>esc(f.prompt)).join('; ')+'.</p>':'');
   $('dsave').hidden=true}
  else{
   $('dfields').innerHTML=s.fields.map((f,i)=>`<label for=f${i}>${esc(f.prompt)}</label>`+
    `<input id=f${i} name="${esc(f.name)}" type="${f.secret?'password':'text'}" autocomplete="off" spellcheck=false `+
-   `value="${f.secret?'':esc(f.value||'')}" placeholder="${f.set?(f.secret?'stored: leave blank to keep':'stored'):'required'}">`).join('');
+   `value="${f.secret?'':esc(f.value||'')}" placeholder="${f.set?(f.secret?'stored: leave blank to keep':'stored'):'required'}">`).join('')+
+   (s.fields.some(f=>f.secret&&f.set)?'<p class=ab>Changing a URL or account needs the secrets typed again.</p>':'');
   $('dsave').hidden=false}
  $('dlg').showModal()}
 $('frm').addEventListener('submit',async e=>{
@@ -5730,7 +6107,7 @@ $('frm').addEventListener('submit',async e=>{
 document.addEventListener('click',e=>{const b=e.target.closest('button[data-act]');if(b){act(b.dataset.src,b.dataset.act);return}
  const g=e.target.closest('[data-show]');if(g){show=g.dataset.show;
   for(const x of document.querySelectorAll('[data-show]'))x.classList.toggle('on',x==g);render()}});
-document.addEventListener('change',e=>{const s=e.target.closest('select[data-act=pause]');if(s)act(s.dataset.src,'pause',s.value)});
+document.addEventListener('change',e=>{const s=e.target.closest('select[data-act]');if(s)act(s.dataset.src,s.dataset.act=='pause'?'pause':'runs',s.value)});
 $('q').addEventListener('input',render);
 async function load(){S=await (await fetch('api/sources')).json();if(!$('dlg').open)render()}
 load();setInterval(load,30000)</script>"""
@@ -6342,7 +6719,9 @@ AUDIT_MAX = 1_000_000
 AUDIT_KEYS = ("device", "mac", "id", "old", "room", "name", "type", "app", "key", "source")
 # what the agent pushes from a scan, not anyone's edit
 SCAN_FILES = {"devices.csv", "monitor_state.json", "events.csv", "app_rooms.csv",
-              "battery_history.csv", "traffic.json", "source_setup.json"}
+              "battery_history.csv", "traffic.json", "source_health.json",
+              "source_results.json", "nodes.json", "internet.json", "ha_presence.json",
+              "signal_history.csv"}
 _audit_lock = threading.Lock()
 
 
@@ -6973,6 +7352,7 @@ $('run').addEventListener('click',async()=>{
  $('run').disabled=true;
  try{const r=await apiPost('/api/traffic-run',{});const j=await r.json().catch(()=>({}));
   if(!r.ok){say('Not started: '+(j.error||r.status),true);$('run').disabled=false;return}
+  if(j.queued){say(`Asked ${j.on}, which runs the capture: it starts at its next check (within a few minutes).`);$('run').disabled=false;return}
   pending=Date.now()+15000;say(`Listening for ${j.seconds} s…`);render();schedule()}
  catch(e){say('Not started: '+e.message,true);$('run').disabled=false}});
 load();setInterval(load,60000)</script>"""
@@ -7121,7 +7501,7 @@ def make_server(args):
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
                    "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person", "/api/pair-dismiss",
                    "/api/refresh", "/api/source-set", "/api/source-credentials",
-                   "/api/source-delete",
+                   "/api/source-delete", "/api/source-copy",
                    *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
@@ -7240,7 +7620,8 @@ def make_server(args):
                 _send(self, 200, _json.dumps(hist).encode(), "application/json")
                 return
             if path == "/api/sources":   # this Mac's own page sees stored account names
-                data = api_sources(local=_local_client(self.client_address[0], self.headers))
+                data = api_sources(local=_local_client(self.client_address[0], self.headers),
+                                   editor=self._may_edit())
             else:
                 data = payload(path)
             if data is None:
@@ -7372,8 +7753,10 @@ def make_server(args):
                 if self._status == 202:
                     bump()               # the request syncs on toward the scanner
                 return
-            if path in ("/api/source-credentials", "/api/source-delete"):
+            if path in ("/api/source-credentials", "/api/source-delete", "/api/source-copy"):
                 self._source_account(path, req)
+                if self._status == 200:
+                    bump()               # nodes.json says what this copy holds now
                 return
             if path == "/api/source-set":
                 with write_lock:
@@ -7406,13 +7789,13 @@ def make_server(args):
             bump()   # tell a connected agent to sync now
 
         def _refresh(self, req):
-            """Check a source now (this copy scans), or leave the request
-            for the copy that does; '*' reads every source."""
+            """Check a source now (this copy runs it), or leave the request
+            for the copy that does; '*' asks every copy to read all of its."""
             src = str(req.get("source") or "")
             if src != "*" and not refreshable(src):
                 _send(self, 400, b'{"error":"unknown source"}', "application/json")
                 return
-            if runs_checks_here() and src != "*":
+            if src != "*" and check_node(src) == NODE:
                 try:
                     h = refresh_source(src)
                 except Exception as e:  # noqa: BLE001
@@ -7439,32 +7822,64 @@ def make_server(args):
                 return
             pause = req.get("pause")
             note = req.get("note")
+            runs_on = req.get("runs_on")
+            if runs_on is not None:
+                # a copy that has said what it can do, and can't, is refused;
+                # one not heard from yet may be picked ahead of its setup
+                info = sources_mod.load_nodes(NODES_JSON).get(str(runs_on))
+                if str(runs_on) == NODE:
+                    info = dict(node_info(), node=NODE)
+                ok, why = sources_mod.can_run(src, info) if info else (True, "")
+                if not ok:
+                    _send(self, 400, _json.dumps({"error": f"{node_label(str(runs_on))} "
+                                                           f"can't run it: {why}"}).encode(),
+                          "application/json")
+                    return
             try:
                 row = sources_mod.update(
                     SOURCES_CSV, src, enabled=enabled,
                     pause=None if pause is None else str(pause),
                     note=None if note is None else str(note),
+                    runs_on=None if runs_on is None else str(runs_on),
                     who=can_edit(self.client_address[0], self.headers)[1] or "")
             except ValueError as e:
                 _send(self, 400, _json.dumps({"error": str(e)}).encode(), "application/json")
                 return
-            self._audit_detail = f"{src}: {sources_mod.state(row)}"
-            _send(self, 200, _json.dumps({"state": sources_mod.state(row),
+            run = sources_mod.runner(src, row)
+            self._audit_detail = f"{src}: {sources_mod.state(row)} on {run}"
+            _send(self, 200, _json.dumps({"state": sources_mod.state(row), "runs_on": run,
                                           "paused_until": row.get("PausedUntil", "")}).encode(),
                   "application/json")
 
         def _source_account(self, path, req):
-            """Set up or delete a source's credentials: only on the scanning
-            Mac, from that Mac itself. Secrets never leave it, so they are
-            never typed into the Pi or net.aspl.net, which would store them
-            in files that sync."""
+            """Set up, delete or copy a source's account on this copy. Stored
+            here only (the Keychain, or an owner-only credentials.json), never
+            in a file that syncs. Who may: see may_set_credentials; copying
+            to the Pi only from the Mac itself."""
             src = str(req.get("source") or "")
             if src not in source_catalog():
                 _send(self, 400, b'{"error":"unknown source"}', "application/json")
                 return
-            if not (runs_checks_here() and _local_client(self.client_address[0], self.headers)):
-                _send(self, 403, b'{"error":"accounts are set up on the Mac that scans, '
-                                 b'on its own dashboard (or netinv set-cloud)"}',
+            local = _local_client(self.client_address[0], self.headers)
+            if path == "/api/source-copy":
+                if not (local and NODE == "scanner"):
+                    _send(self, 403, b'{"error":"accounts are copied to the Pi from the Mac\'s '
+                                     b'own dashboard"}', "application/json")
+                    return
+                try:
+                    msg = copy_credentials_to_hub(src)
+                except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+                    _send(self, 400, _json.dumps({"error": str(e)[:300]}).encode(),
+                          "application/json")
+                    return
+                self._audit_detail = f"copied {src}'s account to the Pi"
+                _send(self, 200, _json.dumps({"copied": True, "message": msg}).encode(),
+                      "application/json")
+                return
+            if not (allow_write and may_set_credentials(self.client_address[0], self.headers)):
+                _send(self, 403, _json.dumps({"error": "accounts are set up on the copy that "
+                                              "runs the source: the Mac's own dashboard, or "
+                                              "signed in as an editor on the website"}).encode(),
                       "application/json")
                 return
             try:
@@ -7490,7 +7905,16 @@ def make_server(args):
                   "application/json")
 
         def _traffic_run(self, req):
-            """Start a capture in the background; the page polls /api/traffic."""
+            """Start a capture in the background; the page polls /api/traffic.
+            Traffic assigned to another copy: ask it (its next check)."""
+            if check_node("traffic") != NODE:
+                with write_lock:
+                    request_refresh("traffic", can_edit(self.client_address[0],
+                                                        self.headers)[1] or "")
+                bump()
+                _send(self, 202, _json.dumps({"queued": True, "on": node_label(
+                    check_node("traffic"))}).encode(), "application/json")
+                return
             if not traffic_can_run():
                 _send(self, 409, b'{"error":"this copy can\'t capture: set traffic_via '
                                  b'in its config"}', "application/json")
@@ -7851,7 +8275,21 @@ def make_server(args):
         ip = _lan_ip()
         print(f"  on your network: http://{ip or '<this-mac-ip>'}:{args.port}/batteries")
         print("  ! the inventory is readable by anyone on the LAN (they can't edit)")
+    if NODE == "web" and not getattr(args, "no_worker", False):
+        # the website runs the sources assigned to it (the Sources page)
+        threading.Thread(target=_web_worker, args=(bump,), daemon=True).start()
+        print("  running the sources assigned to the website")
     return srv
+
+
+def _web_worker(on_change):
+    clocks = {}
+    while True:
+        try:
+            node_pass(clocks, on_change=on_change)
+        except Exception as e:  # noqa: BLE001  (the worker must outlive any one failure)
+            warn(f"sources: {e}")
+        time.sleep(60)
 
 
 def cmd_alerts(args):
@@ -7903,21 +8341,24 @@ def cmd_source(args):
             if st == "paused":
                 st = "paused until " + rows[s]["PausedUntil"].replace("T", " ")[:16]
             h = hl.get(s) or {}
-            print(f"  {health.LABELS.get(s, s)[:26]:26} {s:12} {st:24} {h.get('state', '-'):8} "
+            print(f"  {health.LABELS.get(s, s)[:26]:26} {s:12} {st:24} "
+                  f"{sources.runner(s, rows.get(s)):8} {h.get('state', '-'):8} "
                   + (rows.get(s, {}).get("Note") or ""))
         return
     if src not in source_catalog():
         print(f"  unknown source '{src}'. Options: {', '.join(source_catalog())}")
         return
     kw = {"on": {"enabled": True}, "off": {"enabled": False}, "resume": {"pause": ""},
-          "pause": {"pause": args.value or "1d"}, "note": {"note": args.value or ""}}[act]
+          "pause": {"pause": args.value or "1d"}, "note": {"note": args.value or ""},
+          "runs-on": {"runs_on": args.value or "scanner"}}[act]
     try:
         row = sources.update(SOURCES_CSV, src, who="this machine", **kw)
     except ValueError as e:
         print(f"  ! {e}")
         return
     st = sources.state(row)
-    print(f"  {src}: {st}" + (f" until {row['PausedUntil']}" if st == "paused" else "")
+    print(f"  {src}: {st}, on {node_label(sources.runner(src, row))}"
+          + (f" until {row['PausedUntil']}" if st == "paused" else "")
           + (f" ({row['Note']})" if row.get("Note") else ""))
 
 
@@ -8158,11 +8599,18 @@ def main():
 
     so = sub.add_parser("source", help="list data sources, or turn one off/on, pause it, "
                                         "note why (the Sources page does the same)")
-    so.add_argument("action", choices=["list", "on", "off", "pause", "resume", "note"])
+    so.add_argument("action", choices=["list", "on", "off", "pause", "resume", "note",
+                                       "runs-on"])
     so.add_argument("source", nargs="?", default="", help="e.g. tuya, gateway, ble")
     so.add_argument("value", nargs="?", default="",
-                    help="pause: 1h, 1d (default), 1w or an ISO time; note: the text")
+                    help="pause: 1h, 1d (default), 1w or an ISO time; note: the text; "
+                         "runs-on: scanner, hub or web")
     so.set_defaults(func=cmd_source)
+    sr = sub.add_parser("sources-run", help="run the sources assigned to this copy (the Pi's "
+                                            "netinventory-sources service)")
+    sr.add_argument("--once", action="store_true", help="one round, then exit")
+    sr.add_argument("--force", action="store_true", help="even on the scanner")
+    sr.set_defaults(func=cmd_sources_run)
 
     h = sub.add_parser("history", help="join history + current record for a device")
     h.add_argument("query", help="MAC or name substring")
@@ -8222,6 +8670,11 @@ def main():
     except (AttributeError, ValueError):
         pass
     args.func(args)
+
+
+# The copy this process is (scanner, hub or web): see _infer_node.
+NODE = _infer_node()
+sources_mod.NODE = NODE
 
 
 if __name__ == "__main__":

@@ -1491,8 +1491,9 @@ def batteries(providers=None, log=print, ble=True, report=None):
     import sources
     report = report or (lambda *a: None)
     out = []
-    if providers is None:     # the schedule: not the ones turned off on the Sources page
-        providers = [p for p in BATTERY_READERS if sources.active(p) and creds(p) is not None]
+    remote = providers is None
+    if providers is None:     # the schedule: the ones on, and run here (Sources page)
+        providers = [p for p in BATTERY_READERS if sources.runs_here(p) and creds(p) is not None]
     for p in providers:
         c = creds(p)
         if c is None or p not in BATTERY_READERS:
@@ -1505,7 +1506,10 @@ def batteries(providers=None, log=print, ble=True, report=None):
             continue
         report(p, True, len(got), "")
         out += got
-    if ble and sources.active("ble"):
+    if remote:                # what the sources run on another copy last read
+        for p, got in sources.remote_results("readings").items():
+            out += [r for r in got if isinstance(r, dict)]
+    if ble and sources.runs_here("ble"):
         got = battery_ble()
         if got is None:
             log("  ! bluetooth: scan unavailable (pip install bleak; allow Bluetooth "
@@ -1535,10 +1539,13 @@ def discover(providers=None, report=None):
     One failing connector is reported (and to report(), if given) and skipped."""
     import sources
     report = report or (lambda *a: None)
+    remote = providers is None
     if providers is None:     # battery-only providers (govee-app) name nothing
-        providers = [p for p in configured_providers()
-                     if p in DISCOVERERS and sources.active(p)]
+        providers = [p for p in DISCOVERERS if sources.runs_here(p) and creds(p) is not None]
     items = []
+    if remote:                # names found by the sources run on another copy
+        for p, got in sources.remote_results("items").items():
+            items += [i for i in got if isinstance(i, dict)]
     for p in providers:
         c = creds(p)
         if c is None:

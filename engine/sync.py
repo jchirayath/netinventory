@@ -57,12 +57,16 @@ FILES = {
     "monitor_state.json":  ("push", (), None, False),
     "events.csv":          ("push", (), None, False),
     "app_rooms.csv":       ("push", (), None, False),
-    "traffic.json":        ("push", (), None, False),
-    "source_health.json":  ("push", (), None, False),
     "signal_history.csv":  ("push", (), None, False),
-    "internet.json":       ("push", (), None, False),
-    "ha_presence.json":    ("push", (), None, False),
-    "source_setup.json":   ("push", (), None, False),
+    # Written by whichever copy runs that source (the Sources page's Runs on):
+    # per entry, the one stamped later wins, on both sides
+    "source_health.json":  ("keyed", ("last_try",), None, False),
+    "source_results.json": ("keyed", ("at",), None, False),
+    "nodes.json":          ("keyed", ("at",), None, False),
+    # ... or the whole file, the copy that wrote it last
+    "traffic.json":        ("newest", (), None, False),
+    "internet.json":       ("newest", (), None, False),
+    "ha_presence.json":    ("newest", (), None, False),
 }
 
 
@@ -157,6 +161,26 @@ def merge3(base, mine, theirs, cols, fields=None, deletions=True, mine_newer=Tru
     return out_m, out_t
 
 
+def merge_keyed(mine_text, theirs_text, stamp):
+    """Two JSON objects {key: {..., stamp: ISO}} -> one: per key, the entry
+    with the later stamp (ties keep mine). Either side unreadable -> None."""
+    try:
+        m = json.loads(mine_text) if mine_text else {}
+        t = json.loads(theirs_text) if theirs_text else {}
+    except ValueError:
+        return None
+    if not isinstance(m, dict) or not isinstance(t, dict):
+        return None
+    out = dict(m)
+    for k, v in t.items():
+        mv = out.get(k)
+        ms = mv.get(stamp, "") if isinstance(mv, dict) else ""
+        ts = v.get(stamp, "") if isinstance(v, dict) else ""
+        if k not in out or str(ts) > str(ms):
+            out[k] = v
+    return json.dumps(out, indent=1, sort_keys=True)
+
+
 def merge_file(name, base_text, mine_text, theirs_text, mine_newer=True, scanner=False):
     """(text for mine, text for theirs, text to store as the new base)."""
     rule, cols, fields, deletions = FILES[name]
@@ -164,6 +188,19 @@ def merge_file(name, base_text, mine_text, theirs_text, mine_newer=True, scanner
         if scanner and mine_text:
             return mine_text, mine_text, mine_text
         return mine_text, theirs_text, base_text
+    if rule == "newest":                # the copy written last wins
+        if not mine_text or not theirs_text or mine_text == theirs_text:
+            text = mine_text or theirs_text
+        else:
+            text = mine_text if mine_newer else theirs_text
+        return text, text, text
+    if rule == "keyed":
+        if mine_text == theirs_text:
+            return mine_text, theirs_text, mine_text
+        text = merge_keyed(mine_text, theirs_text, cols[0])
+        if text is None:                # a broken file: leave both as they are
+            return mine_text, theirs_text, base_text
+        return text, text, text
     hb, base = parse(base_text)
     hm, mine = parse(mine_text)
     ht, theirs = parse(theirs_text)
