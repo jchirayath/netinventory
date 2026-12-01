@@ -1430,12 +1430,24 @@ EMAIL_FIELDS = [("smtp_host", False, "SMTP server (Gmail: smtp.gmail.com)"),
                 ("password", True, "SMTP password (Gmail: an app password; "
                                    "blank = send through Mail.app)"),
                 ("to", False, "Send alerts to (email address)")]
+# Optional: the From address when it isn't the login (betty.aspl.net's
+# submission login netinventory@localdomain sends as netinventory@aspl.net).
+EMAIL_OPTIONAL = [("from", False, "Send as (blank = the SMTP login)")]
 
 
 def email_settings():
     """Whatever email fields are stored, missing ones as None."""
     import connectors
-    return {f: connectors.kc_get("email", f) for f, _s, _p in EMAIL_FIELDS}
+    return {f: connectors.kc_get("email", f) for f, _s, _p in EMAIL_FIELDS + EMAIL_OPTIONAL}
+
+
+def email_ready():
+    """Whether this copy can send email on its own (a full SMTP login)."""
+    try:
+        s = email_settings()
+    except Exception:  # noqa: BLE001
+        return False
+    return all(s.get(f) for f, _s, _p in EMAIL_FIELDS)
 
 
 # Arguments go in as argv, never spliced into the script, so a device name with
@@ -1511,10 +1523,14 @@ def send_email(subject, body, c=None):
         ok, msg = send_smtp(subject, body, s)
         if ok:
             return ok, msg
-        ok, mail_msg = send_via_mail_app(subject, body, s["to"], s.get("username"))
+        if sys.platform != "darwin":       # no Mail.app to fall back on
+            return False, f"SMTP: {msg}"
+        ok, mail_msg = send_via_mail_app(subject, body, s["to"], s.get("from") or s.get("username"))
         return ok, (f"{mail_msg} (SMTP failed: {msg})" if ok
                     else f"SMTP: {msg}; {mail_msg}")
-    return send_via_mail_app(subject, body, s["to"], s.get("username"))
+    if sys.platform != "darwin":
+        return False, "no SMTP login on this copy"
+    return send_via_mail_app(subject, body, s["to"], s.get("from") or s.get("username"))
 
 
 def send_smtp(subject, body, c):
@@ -1522,7 +1538,7 @@ def send_smtp(subject, body, c):
     import ssl
     from email.message import EmailMessage
     msg = EmailMessage()
-    msg["Subject"], msg["From"], msg["To"] = subject, c["username"], c["to"]
+    msg["Subject"], msg["From"], msg["To"] = subject, c.get("from") or c["username"], c["to"]
     msg.set_content(body)
     try:
         port = int(c["smtp_port"])
@@ -1568,6 +1584,12 @@ def cmd_set_email(args):
             print(f"  aborted: '{field}' empty")
             return
         connectors.kc_set("email", field, val)
+    for field, _s, prompt in EMAIL_OPTIONAL:
+        val = input(f"{prompt}: ").strip()
+        if val:
+            connectors.kc_set("email", field, val)
+        else:
+            connectors.kc_delete("email", field)
     print("  stored email settings in Keychain; sending a test…")
     ok, msg = send_email("netinventory: test alert", "Email alerts are set up.")
     print(f"  {'ok' if ok else 'FAILED'}: {msg}")
@@ -2905,8 +2927,8 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
     internet = src_here("internet")
     if INTERNET_CHECK and not blind and internet:
         internet_pass(do_email, do_notify)
-    elif not internet and src_on("internet"):
-        remote_outages_pass(do_email, do_notify)   # the Pi checks; this copy emails
+    elif not internet and src_on("internet") and not alerts_elsewhere("internet"):
+        remote_outages_pass(do_email, do_notify)   # the Pi checks but can't email
     if not once and not blind and internet \
             and due("speed", monitor.parse_duration(SPEED_EVERY) or 0):
         threading.Thread(target=speed_pass, daemon=True).start()
@@ -2949,6 +2971,8 @@ def node_pass(clocks, on_change=None):
         wrote = True
     if refresh_requests_pass() is not None:
         wrote = True
+    if email_ready() and due("alerts", 300):
+        health_alerts(do_email=True)    # for the sources this copy runs
     cloud_every = monitor.parse_duration(MONITOR_CLOUD_EVERY) or 3600
     for src in source_catalog():
         if src in sources.FIXED or not src_here(src):
@@ -2959,7 +2983,7 @@ def node_pass(clocks, on_change=None):
                     wrote = True
             elif src == "internet":
                 if INTERNET_CHECK:
-                    internet_pass()
+                    internet_pass(do_email=email_ready())
                     wrote = True
                 if due("speed", monitor.parse_duration(SPEED_EVERY) or 0):
                     threading.Thread(target=speed_pass, daemon=True).start()
@@ -3431,7 +3455,8 @@ def node_info():
             # (never an ssh user or path), and how this copy captures
             "host": socket.gethostname().split(".")[0][:40],
             "ip": _lan_ip() if lan else "",
-            "capture": _capture_how(), "traffic_every": TRAFFIC_EVERY if traffic_can_run() else ""}
+            "capture": _capture_how(), "traffic_every": TRAFFIC_EVERY if traffic_can_run() else "",
+            "email": email_ready()}
 
 
 def _capture_how():
@@ -3722,10 +3747,49 @@ def api_status():
             "now": now_stamp().replace(" ", "T")}
 
 
-def health_alerts(do_email=False, do_notify=False):
-    """Tell once when a data source has been failing for a day (health.py)."""
+HEALTH_TOLD = os.path.join(DATA_DIR, ".health_told.json")   # this copy's, never synced
+
+
+def alerts_elsewhere(src):
+    """Whether the copy that runs src tells about it itself: it isn't this
+    one, and it can send email (nodes.json). Then this copy stays quiet,
+    so nothing is told twice."""
+    import sources
+    node = check_node(src)
+    if node == NODE:
+        return False
+    return bool((sources.load_nodes(NODES_JSON).get(node) or {}).get("email"))
+
+
+def alert_sources():
+    """The sources this copy tells about: the ones it runs, and on the
+    scanner also those whose copy can't send email."""
     import health
-    for a in health.due_alerts(SOURCE_HEALTH, off=sources_off()):
+    out = set()
+    for src in health.load(SOURCE_HEALTH):
+        node = check_node(src)
+        if node == NODE or (NODE == "scanner" and not alerts_elsewhere(src)):
+            out.add(src)
+    return out
+
+
+def health_alerts(do_email=False, do_notify=False):
+    """Tell once when a data source has been failing for a day (health.py),
+    for the sources this copy tells about (alert_sources)."""
+    import health
+    mine = alert_sources()
+    off = dict(sources_off())
+    off.update({s: "elsewhere" for s in health.load(SOURCE_HEALTH) if s not in mine})
+    # Which failures this copy has told about, kept here: the "alerted" mark
+    # in source_health.json can be replaced by another copy's newer entry
+    # when they sync, and the same failure must not be told twice.
+    import status
+    told = status.load_json(HEALTH_TOLD)
+    for a in health.due_alerts(SOURCE_HEALTH, off=off):
+        if told.get(a["source"]) == a["failing_since"]:
+            continue
+        told[a["source"]] = a["failing_since"]
+        store.write_text(HEALTH_TOLD, json.dumps(told, indent=1, sort_keys=True))
         title = f"netinventory: {a['label']} has stopped working"
         body = (f"{a['label']} has been failing since {a['failing_since'].replace('T', ' ')}"
                 + (f" (last worked {a['last_ok'].replace('T', ' ')})" if a["last_ok"] else "")
@@ -4313,8 +4377,8 @@ def cmd_creds(args):
     JSON on stdout, for `deploy.sh --copy-credentials` to pipe over ssh;
     creds-import: store that JSON here. Never written to a file in transit."""
     import connectors
-    providers = dict(connectors.PROVIDERS, email=EMAIL_FIELDS, agent=[("token", True, "")],
-                     gateway=GATEWAY_FIELDS)
+    providers = dict(connectors.PROVIDERS, email=EMAIL_FIELDS + EMAIL_OPTIONAL,
+                     agent=[("token", True, "")], gateway=GATEWAY_FIELDS)
     if args.action == "export":
         if sys.stdout.isatty():
             sys.exit("  refusing to print secrets to a terminal; pipe it (deploy.sh does)")
