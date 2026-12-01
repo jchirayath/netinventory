@@ -419,8 +419,7 @@ def sync(data_dir, tgt, dry_run=False, log=print, scanner=False):
     # the sync start over instead of overwriting that edit with the merge.
     expect = {n: fingerprint(f["text"]) for n, f in mine.items()}
     _unchanged(data_dir, to_mine, expect)
-    if to_theirs:
-        tgt.import_(to_theirs)
+    skipped = import_known(tgt, to_theirs, log) if to_theirs else []
     if to_mine:
         agent_import(data_dir, to_mine, expect)
     # Only once both sides hold the merge: a failed write must not make the
@@ -428,6 +427,28 @@ def sync(data_dir, tgt, dry_run=False, log=print, scanner=False):
     # Unchanged bases aren't rewritten: an idle sync writes nothing (SD cards).
     os.makedirs(base_dir, exist_ok=True)
     for bp, text in bases.items():
+        if os.path.basename(bp) in skipped:
+            continue                     # not on the other side yet: send it again next time
         if text != old.get(os.path.basename(bp)):
             store.write_text(bp, text)
     return changed
+
+
+def import_known(tgt, files, log=print):
+    """tgt.import_(files), leaving out any file the other copy refuses because
+    its older code doesn't know it yet (a new feature's file), so one new file
+    can't stop every other one from syncing. Returns the names left out."""
+    files, skipped = dict(files), []
+    while files:
+        try:
+            tgt.import_(files)
+            break
+        except (RuntimeError, ValueError) as e:
+            m = re.search(r"refusing to write '([^']+)'", str(e))
+            if not m or m.group(1) not in files:
+                raise
+            skipped.append(m.group(1))
+            files.pop(m.group(1))
+            log(f"  {m.group(1)}: {tgt.label} doesn't know this file yet (older version); "
+                "skipped until it's updated")
+    return skipped
