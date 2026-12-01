@@ -2815,18 +2815,60 @@ def internet_pass(do_email=False, do_notify=False):
     if change and change[0] == "down":
         warn("the internet is down (the home network still answers)")
     elif change:
-        a, b = (dt.datetime.fromisoformat(t) for t in change)
-        mins = round((b - a).total_seconds() / 60)
-        msg = f"The internet was down from {a:%H:%M} to {b:%H:%M} ({mins} min)."
-        log(msg)
-        if mins >= INTERNET_ALERT_MIN:
-            if do_notify:
-                notify("Internet outage", msg)
-            if do_email:
-                ok, why = send_email(f"netinventory: internet was down {mins} min", msg)
-                if not ok:
-                    warn(f"internet outage email: {why}")
+        tell_outage(*change, do_email=do_email, do_notify=do_notify)
+        _outage_told(change[1])
     return up
+
+
+def tell_outage(start, end, *, do_email=False, do_notify=False, where=""):
+    """Log an outage that ended, and email / notify about one of
+    INTERNET_ALERT_MIN minutes or more (an email can't leave while it's down)."""
+    a, b = (dt.datetime.fromisoformat(t) for t in (start, end))
+    mins = round((b - a).total_seconds() / 60)
+    msg = f"The internet was down from {a:%H:%M} to {b:%H:%M} ({mins} min){where}."
+    log(msg)
+    if mins >= INTERNET_ALERT_MIN:
+        if do_notify:
+            notify("Internet outage", msg)
+        if do_email:
+            ok, why = send_email(f"netinventory: internet was down {mins} min", msg)
+            if not ok:
+                warn(f"internet outage email: {why}")
+
+
+INTERNET_TOLD = os.path.join(DATA_DIR, ".internet_told")   # this copy's, never synced
+
+
+def _outage_told(end=None):
+    """The end of the last outage this copy has told about; with `end`, set it."""
+    if end:
+        store.write_text(INTERNET_TOLD, end)
+        return end
+    try:
+        with open(INTERNET_TOLD) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def remote_outages_pass(do_email=False, do_notify=False):
+    """The scanner, when the internet check runs on another copy (the Pi):
+    tell about each outage it recorded (internet.json syncs here), once.
+    The first time, only outages from now on."""
+    import status
+    outs = [o for o in status.load_json(INTERNET_JSON).get("outages", [])
+            if isinstance(o, list) and len(o) == 2 and o[1]]
+    told = _outage_told()
+    if told is None:
+        _outage_told(max([o[1] for o in outs], default=now_stamp().replace(" ", "T")))
+        return 0
+    new = sorted((o for o in outs if o[1] > told), key=lambda o: o[1])
+    for a, b in new:
+        tell_outage(a, b, do_email=do_email, do_notify=do_notify,
+                    where=f", seen by {node_label(check_node('internet'))}")
+    if new:
+        _outage_told(new[-1][1])
+    return len(new)
 
 
 def speed_pass():
@@ -2863,6 +2905,8 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
     internet = src_here("internet")
     if INTERNET_CHECK and not blind and internet:
         internet_pass(do_email, do_notify)
+    elif not internet and src_on("internet"):
+        remote_outages_pass(do_email, do_notify)   # the Pi checks; this copy emails
     if not once and not blind and internet \
             and due("speed", monitor.parse_duration(SPEED_EVERY) or 0):
         threading.Thread(target=speed_pass, daemon=True).start()

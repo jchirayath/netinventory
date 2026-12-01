@@ -643,6 +643,32 @@ class TestTrafficPlace(_Files):
             self.assertEqual(netinv._capture_how(), "captures on this machine (sudo)")
 
 
+class TestRemoteOutages(_Files):
+    def test_the_mac_emails_outages_the_pi_recorded_once(self):
+        sources.update(netinv.SOURCES_CSV, "internet", runs_on="hub")
+        path = self.p("internet.json")
+        old = [["2026-12-01T08:00:00", "2026-12-01T08:30:00"]]
+        with open(path, "w") as f:
+            json.dump({"up": True, "outages": old}, f)
+        sent = []
+        with mock.patch.object(netinv, "INTERNET_JSON", path), \
+                mock.patch.object(netinv, "INTERNET_TOLD", self.p(".told")), \
+                mock.patch.object(netinv, "send_email",
+                                  side_effect=lambda s, b: sent.append((s, b)) or (True, "")), \
+                mock.patch("builtins.print"):
+            self.assertEqual(netinv.remote_outages_pass(do_email=True), 0)   # history: no email
+            with open(path, "w") as f:
+                json.dump({"up": True, "outages": old + [
+                    ["2026-12-01T10:00:00", "2026-12-01T10:25:00"],     # 25 min: emailed
+                    ["2026-12-01T11:00:00", "2026-12-01T11:03:00"],     # 3 min: logged only
+                    ["2026-12-01T12:00:00", None]]}, f)                 # still down: later
+            self.assertEqual(netinv.remote_outages_pass(do_email=True), 2)
+            self.assertEqual(netinv.remote_outages_pass(do_email=True), 0)   # once
+        self.assertEqual(len(sent), 1)
+        self.assertIn("25 min", sent[0][0])
+        self.assertIn("seen by the Pi", sent[0][1])
+
+
 class TestHubPages(_Files):
     node = "hub"
 
