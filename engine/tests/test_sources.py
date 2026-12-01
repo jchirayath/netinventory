@@ -781,13 +781,31 @@ class TestSyncRace(unittest.TestCase):
                         put(b, {"hub": {"at": "2026-12-01T10:05:00", "email": True}})
                     return got
             t = Racy(b)
+            # a file the Pi keeps rewriting is merged again there, not refused
+            sync.sync(a, t, log=lambda m: None, scanner=True)
+            got = json.load(open(os.path.join(b, "nodes.json")))
+            self.assertTrue(got["hub"]["email"])                   # the Pi's write kept
+            self.assertIn("scanner", got)                          # and the Mac's arrived
+            sync.sync(a, t, log=lambda m: None, scanner=True)      # next time: the Mac too
+            self.assertTrue(json.load(open(os.path.join(a, "nodes.json")))["hub"]["email"])
+
+    def test_an_edit_mid_sync_is_still_refused(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            for d, room in ((a, "Office"), (b, "Office")):
+                with open(os.path.join(d, "rooms.csv"), "w") as f:
+                    f.write(f"Room;Floor\\n{room};1\\n")
+            with open(os.path.join(a, "rooms.csv"), "w") as f:
+                f.write("Room;Floor\\nOffice;2\\n")                # edited on the Mac
+
+            class Racy(sync.LocalTarget):
+                def export(self):
+                    got = super().export()
+                    with open(os.path.join(b, "rooms.csv"), "w") as f:   # edited there now
+                        f.write("Room;Floor\\nOffice;3\\n")
+                    return got
             with self.assertRaises(sync.Conflict):
-                sync.sync(a, t, log=lambda m: None, scanner=True)
-            sync.sync(a, t, log=lambda m: None, scanner=True)      # again: in step
-            for d in (a, b):
-                got = json.load(open(os.path.join(d, "nodes.json")))
-                self.assertTrue(got["hub"]["email"], d)
-                self.assertIn("scanner", got)
+                sync.sync(a, Racy(b), log=lambda m: None, scanner=True)
+            self.assertIn("Office;3", open(os.path.join(b, "rooms.csv")).read())
 
     def test_ssh_target_conflict_and_an_older_copy(self):
         t = sync.SshTarget("pi@192.0.2.4", "/opt/x")
@@ -811,26 +829,28 @@ class TestSyncRace(unittest.TestCase):
     def test_the_receiving_side_refuses_a_stale_merge(self):
         import subprocess
         engine = os.path.dirname(HERE)
+        old, mine = "Room;Floor\nOffice;1\n", "Room;Floor\nOffice;2\n"
         with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "nodes.json"), "w") as f:
-                f.write('{"hub": 1}')
-            now = sync.fingerprint('{"hub": 1}')
+            path = os.path.join(d, "rooms.csv")
+            with open(path, "w") as f:
+                f.write(old)
+            now = sync.fingerprint(old)
             env = dict(os.environ, NETINV_HOME=d, HOME=d)
 
             def run(body):
                 return subprocess.run([sys.executable, "netinv.py", "sync-import"], cwd=engine,
                                       input=json.dumps(body), capture_output=True, text=True,
                                       env=env, timeout=60)
-            r = run({sync.GUARDED: 1, "files": {"nodes.json": "{}"},
-                     "expect": {"nodes.json": "stale"}})
+            r = run({sync.GUARDED: 1, "files": {"rooms.csv": mine},
+                     "expect": {"rooms.csv": "stale"}})          # an edit here meanwhile
             self.assertEqual(r.returncode, 3)
-            self.assertIn("CONFLICT: nodes.json", r.stderr)
-            self.assertEqual(open(os.path.join(d, "nodes.json")).read(), '{"hub": 1}')
-            r = run({sync.GUARDED: 1, "files": {"nodes.json": "{}"}, "expect": {"nodes.json": now}})
+            self.assertIn("CONFLICT: rooms.csv", r.stderr)
+            self.assertEqual(open(path).read(), old)
+            r = run({sync.GUARDED: 1, "files": {"rooms.csv": mine}, "expect": {"rooms.csv": now}})
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(open(os.path.join(d, "nodes.json")).read(), "{}")
-            self.assertEqual(run({"nodes.json": "[]"}).returncode, 0)       # an older copy's
-            self.assertEqual(open(os.path.join(d, "nodes.json")).read(), "[]")
+            self.assertEqual(open(path).read(), mine)
+            self.assertEqual(run({"rooms.csv": old}).returncode, 0)       # an older copy's
+            self.assertEqual(open(path).read(), old)
 
 
 class TestHubPages(_Files):

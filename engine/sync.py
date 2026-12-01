@@ -354,14 +354,49 @@ def agent_import(data_dir, files, expect):
     for name in files:
         if name not in FILES or not isinstance(files[name], str):
             raise ValueError(f"refusing to write {name!r}")
-    _unchanged(data_dir, files, expect)
-    import_dir(data_dir, files)
+    import_dir(data_dir, _reconcile(data_dir, files, expect))
+
+
+# Files this copy itself rewrites every few minutes (a source's status and
+# results, what a copy can do, the internet and traffic records). One that
+# changed here during the round trip isn't a conflict: a keyed file is merged
+# again, entry by entry, with what's here now (always safe: the later entry
+# wins); for a "newest" file, the copy just written here is the newer one and
+# is kept. Waiting for a quiet moment instead would never end on a copy that
+# writes them every minute.
+_SELF_HEALING = ("keyed", "newest")
+
+
+def _reconcile(data_dir, files, expect):
+    """`files` as they should be written, given what changed here since the
+    export they were merged from. Raises Conflict for a file that changed
+    here and can't be merged again (an edit)."""
+    out = {}
+    for name, text in files.items():
+        now = _read(os.path.join(data_dir, name), None)
+        if (fingerprint(now) if now is not None else "") == expect.get(name, ""):
+            out[name] = text
+            continue
+        rule, cols = FILES[name][0], FILES[name][1]
+        if rule == "keyed":
+            merged = merge_keyed(now or "", text, cols[0])
+            if merged is None:
+                raise Conflict(name)
+            out[name] = merged
+        elif rule == "newest":
+            continue                     # written here meanwhile: newer, kept
+        else:
+            raise Conflict(name)
+    return out
 
 
 def _unchanged(data_dir, names, expect):
     """Raise Conflict unless each named file still has its expected
-    fingerprint ("" = absent)."""
+    fingerprint ("" = absent); files that heal themselves (_SELF_HEALING)
+    are merged again at write time instead."""
     for name in names:
+        if FILES.get(name, ("",))[0] in _SELF_HEALING:
+            continue
         now = _read(os.path.join(data_dir, name), None)
         if (fingerprint(now) if now is not None else "") != expect.get(name, ""):
             raise Conflict(name)
