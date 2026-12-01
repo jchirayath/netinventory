@@ -461,19 +461,49 @@ class TestWebGuards(_Files):
             netinv.refresh_source("ha-presence")
         self.assertIn("can't run it", health.load(netinv.SOURCE_HEALTH)["ha-presence"]["message"])
 
-    def test_redirects_are_checked(self):
+    def test_redirects_and_connections_are_checked(self):
+        import socket
         import urllib.request
-
-        def guard(u):
-            if "inside" in u:
-                raise ValueError("private")
+        inside = [(2, 1, 6, "", ("172.30.0.3", 443))]
+        outside = [(2, 1, 6, "", ("93.184.216.34", 443))]
         h = connectors._GuardedRedirect()
         req = urllib.request.Request("https://ph.example/api")
-        with mock.patch.object(connectors, "URL_GUARD", guard):
-            with self.assertRaises(Exception):
-                h.redirect_request(req, None, 302, "Found", {}, "https://inside/")
-            self.assertIsNotNone(h.redirect_request(req, None, 302, "Found", {},
-                                                    "https://ph.example/b"))
+        with mock.patch.object(connectors, "PUBLIC_ONLY", True):
+            with mock.patch("socket.getaddrinfo", return_value=inside):
+                with self.assertRaises(Exception):
+                    h.redirect_request(req, None, 302, "Found", {}, "https://inside.example/")
+                with self.assertRaises(ValueError):
+                    connectors._open_account_url(req)
+                # every connector that reads an account URL refuses, whoever calls it
+                got = []
+                with mock.patch.object(connectors, "creds",
+                                       return_value={"url": "https://ph.example", "token": "t"}):
+                    connectors.batteries(["waterguru"], ble=False,
+                                         report=lambda *a: got.append(a))
+                self.assertEqual(got[0][:2], ("waterguru", False))
+            with mock.patch("socket.getaddrinfo", return_value=outside):
+                with self.assertRaises(Exception):          # http:// after a redirect
+                    h.redirect_request(req, None, 302, "Found", {}, "http://ph.example/")
+                with self.assertRaises(RuntimeError):       # HA: home network only
+                    connectors.ha_call({"url": "https://ha.example", "token": "t"}, [])
+            # the connection goes to the address that was checked, by name for TLS
+            Conn = None
+            handler = connectors._pinned_https()
+            with mock.patch.object(handler, "do_open", side_effect=lambda c, r: c):
+                Conn = handler.https_open(req)
+            conn = Conn("ph.example", 443, timeout=5)
+            fake = mock.MagicMock()
+            with mock.patch("socket.getaddrinfo", return_value=outside), \
+                    mock.patch("socket.socket", return_value=fake), \
+                    mock.patch("ssl.create_default_context") as ctx:
+                conn.connect()
+            fake.connect.assert_called_once_with(("93.184.216.34", 443))
+            self.assertEqual(ctx.return_value.wrap_socket.call_args.kwargs["server_hostname"],
+                             "ph.example")
+            with mock.patch("socket.getaddrinfo", return_value=inside), \
+                    mock.patch("socket.socket", return_value=fake), self.assertRaises(ValueError):
+                Conn("ph.example", 443).connect()                # switched since: refused
+        del socket
 
     def test_no_answer_is_the_pi_not_the_website(self):
         with mock.patch.object(netinv, "SYNC_TARGET", ""), \

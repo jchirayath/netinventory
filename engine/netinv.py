@@ -3237,22 +3237,10 @@ def check_public_url(url):
     """The website fetches only https URLs whose host resolves to public
     addresses: an editor's account URL must not point it at the server's own
     network (other containers, the cloud's metadata service). Raises
-    ValueError. (Each redirect is checked too: connectors.URL_GUARD.)"""
-    import ipaddress
-    from urllib.parse import urlparse
-    u = urlparse(str(url or ""))
-    if u.scheme != "https" or not u.hostname:
-        raise ValueError("the website only fetches https:// URLs")
-    try:
-        infos = socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)
-    except (OSError, UnicodeError) as e:
-        raise ValueError(f"{u.hostname} doesn't resolve: {e}") from e
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if not ip.is_global:
-            raise ValueError(f"{u.hostname} is a private or local address; the website "
-                             "only fetches public ones")
-    return url
+    ValueError. The fetch itself connects only to the address checked, and
+    checks each redirect (connectors.PUBLIC_ONLY)."""
+    import connectors
+    return connectors.check_public_url(url)
 
 
 def node_info():
@@ -8730,7 +8718,7 @@ def main():
 NODE = _infer_node()
 sources_mod.NODE = NODE
 if NODE == "web":
-    __import__("connectors").URL_GUARD = check_public_url
+    __import__("connectors").PUBLIC_ONLY = True
 
 
 if __name__ == "__main__":
