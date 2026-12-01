@@ -5917,6 +5917,9 @@ _THEME_CSS = """
  --text:#e2e8f0;--muted:#94a3b8;--faint:#64748b;--accent:#2dd4bf;--accent-soft:#5eead4;
  --accent-ink:#04211d;--good:#34d399;--fair:#fbbf24;--weak:#f87171;--head:var(--surface-2);
  --warn-bg:rgba(251,191,36,.10);--warn-line:rgba(251,191,36,.35);color-scheme:dark}
+/* light: the device's setting (system), or picked with the header button */
+:root[data-theme=light]{--bg:#f5f7fb;--surface:#ffffff;--surface-2:#eef2f7;--line:#d6dde8;--hover:#e7f0f6;--text:#0f172a;--muted:#475569;--faint:#64748b;--accent:#0f766e;--accent-soft:#0d9488;--accent-ink:#ffffff;--good:#047857;--fair:#b45309;--weak:#b91c1c;--warn-bg:rgba(180,83,9,.08);--warn-line:rgba(180,83,9,.35);color-scheme:light}
+@media (prefers-color-scheme: light){:root:not([data-theme=dark]){--bg:#f5f7fb;--surface:#ffffff;--surface-2:#eef2f7;--line:#d6dde8;--hover:#e7f0f6;--text:#0f172a;--muted:#475569;--faint:#64748b;--accent:#0f766e;--accent-soft:#0d9488;--accent-ink:#ffffff;--good:#047857;--fair:#b45309;--weak:#b91c1c;--warn-bg:rgba(180,83,9,.08);--warn-line:rgba(180,83,9,.35);color-scheme:light}}
 html{background:var(--bg)}
 body{background:var(--bg);color:var(--text);margin:0 auto;padding:0 16px 2rem;
  font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -5930,6 +5933,9 @@ nav.tabs{display:flex;gap:2px;flex-wrap:wrap}
 header.top .ver{margin-left:auto;font:11.5px ui-monospace,Menlo,monospace;color:var(--muted);text-decoration:none;
  border:1px solid var(--line);border-radius:6px;padding:1px 6px;white-space:nowrap}
 header.top .ver:hover{color:var(--accent);border-color:var(--accent)}
+header.top .thm{background:none;border:1px solid var(--line);border-radius:6px;color:var(--muted);cursor:pointer;
+ font:12px system-ui;padding:1px 7px}
+header.top .thm:hover{color:var(--accent);border-color:var(--accent)}
 nav.tabs a{color:var(--muted);text-decoration:none;padding:6px 11px;border-radius:7px}
 nav.tabs a:hover{color:var(--text);background:var(--surface)}
 nav.tabs a.on{color:var(--accent);background:rgba(45,212,191,.12)}
@@ -5957,7 +5963,7 @@ tr.grp td,tr.grp{background:var(--surface-2)!important;color:var(--text)}
 .sev{color:var(--bg)}
 .room{background:var(--surface);border-color:var(--line)}
 .room h2{background:var(--surface-2);color:var(--text);border-bottom:1px solid var(--line)}
-.room.unassigned h2{background:#2e2610;color:var(--fair)}
+.room.unassigned h2{background:color-mix(in srgb,var(--fair) 16%,var(--surface));color:var(--fair)}
 .room.over{background:var(--hover);outline-color:var(--accent)}
 .dev{background:var(--bg)}
 dialog{background:var(--surface);color:var(--text);border:1px solid var(--line)}
@@ -5994,8 +6000,21 @@ def render_page(page, active, writable=False, ro_note=None):
     ver = _h.escape(running_version() or "")
     ver = (f'<a class=ver href="status" title="the version this copy ({_h.escape(node_label(NODE))}) '
            f'runs; Status says whether it is the latest">{ver}</a>' if ver else "")
-    header = (f'<header class=top><a class=brand href="./">{_logo(30)}'
-              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav>{ver}</header>{badge}')
+    # Theme: the device's setting, or light / dark picked here (remembered in
+    # this browser). Set before the page draws, so it doesn't flash.
+    theme = ("<script>(()=>{let t='';try{t=localStorage.getItem('netinv.theme')||''}catch(e){}"
+             "if(t)document.documentElement.dataset.theme=t;"
+             "const L={'':'theme: system','light':'theme: light','dark':'theme: dark'};"
+             "addEventListener('DOMContentLoaded',()=>{const b=document.getElementById('thm');if(!b)return;"
+             "const show=()=>{b.textContent=L[t]||L['']};show();b.onclick=()=>{"
+             "t=t===''?'light':t==='light'?'dark':'';"
+             "if(t)document.documentElement.dataset.theme=t;else delete document.documentElement.dataset.theme;"
+             "try{t?localStorage.setItem('netinv.theme',t):localStorage.removeItem('netinv.theme')}catch(e){}"
+             "show()}})})()</script>")
+    header = (f'{theme}<header class=top><a class=brand href="./">{_logo(30)}'
+              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav>{ver}'
+              f'<button class=thm id=thm type=button title="system, light or dark">theme</button>'
+              f'</header>{badge}')
     html = (page.replace("__THEME__", _THEME_CSS)
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)

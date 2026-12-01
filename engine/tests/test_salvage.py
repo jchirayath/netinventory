@@ -31,7 +31,9 @@ class TestAppPatterns(unittest.TestCase):
     def test_risky_patterns_are_refused_and_never_run(self):
         for bad in ("(a+)+$", "(a|ab)*c", r"(x)\1", "(?=a)b", "(?<!a)b",
                     "(?x)(a +)+",                      # verbose mode can't hide it
-                    "(?P<n>a)(?P=n)", "(?:a*)*", "((ab)*)+"):
+                    "(?P<n>a)(?P=n)", "(?:a*)*", "((ab)*)+",
+                    r"\d*\d*\d*x",                     # three long repeats side by side
+                    "(?:a++)+", "(?>a*)*"):            # possessive and atomic repeats
             with self.assertRaises(ValueError, msg=bad):
                 home.add_app([], "Evil", "", bad)
             self.assertFalse(home._match(bad, "a" * 40 + "!"))

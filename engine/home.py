@@ -175,11 +175,20 @@ def load_apps(path):
 MATCH_HAY_MAX = 512
 
 
+# At most this many repeats that can run long (more than LONG_REPEAT times)
+# in one pattern: with the text capped at MATCH_HAY_MAX, two side by side
+# stay quadratic at worst, a fraction of a second.
+LONG_REPEATS_MAX = 2
+LONG_REPEAT = 16
+
+
 def _risky(pattern):
-    """Whether a pattern can take more than linear time. Decided on the
-    pattern as Python parses it, not its text (verbose mode, comments and
-    named groups can't hide anything): a repeat (more than once) holding
-    another repeat or a choice, a back-reference, a lookaround."""
+    """Whether a pattern can take more than about quadratic time. Decided on
+    the pattern as Python parses it, not its text (verbose mode, comments and
+    named groups can't hide anything), and refusing by default: a repeat
+    (more than once) holding another repeat or a choice, more than
+    LONG_REPEATS_MAX long repeats, a back-reference, a lookaround, or
+    anything this check doesn't know."""
     try:
         import re._parser as sre        # Python 3.11+
     except ImportError:                 # 3.10
@@ -188,32 +197,36 @@ def _risky(pattern):
         tree = sre.parse(pattern or "")
     except re.error:
         return False                    # invalid: refused (or not run) elsewhere
-    consts = sre._constants if hasattr(sre, "_constants") else __import__("sre_constants")
-    repeats = (consts.MAX_REPEAT, consts.MIN_REPEAT)
-    bad = (consts.GROUPREF, consts.GROUPREF_EXISTS, consts.ASSERT, consts.ASSERT_NOT)
+    c = sre._constants if hasattr(sre, "_constants") else __import__("sre_constants")
+    repeats = {c.MAX_REPEAT, c.MIN_REPEAT, getattr(c, "POSSESSIVE_REPEAT", c.MAX_REPEAT)}
+    leaves = {c.LITERAL, c.NOT_LITERAL, c.ANY, c.IN, c.AT, c.CATEGORY, c.RANGE,
+              c.NEGATE, c.CHARSET, c.BIGCHARSET}
+    long_count = [0]
 
     def walk(items, in_repeat):
         for op, av in items:
-            if op in bad:
-                return True
+            if op in leaves:
+                continue
             if op in repeats:
                 lo, hi, sub = av
-                many = hi is consts.MAXREPEAT or hi > 1
-                if in_repeat and many:
+                many = hi is c.MAXREPEAT or hi > 1
+                if hi is c.MAXREPEAT or hi > LONG_REPEAT:
+                    long_count[0] += 1
+                    if long_count[0] > LONG_REPEATS_MAX:
+                        return True
+                if (in_repeat and many) or walk(sub, in_repeat or many):
                     return True
-                if walk(sub, in_repeat or many):
+            elif op is c.BRANCH:
+                if in_repeat or any(walk(alt, in_repeat) for alt in av[1]):
                     return True
-            elif op is consts.BRANCH:
-                if in_repeat:
-                    return True
-                if any(walk(alt, in_repeat) for alt in av[1]):
-                    return True
-            elif op is consts.SUBPATTERN:
+            elif op is c.SUBPATTERN:
                 if walk(av[-1], in_repeat):
                     return True
-            elif op in (consts.ATOMIC_GROUP,) if hasattr(consts, "ATOMIC_GROUP") else ():
+            elif op is getattr(c, "ATOMIC_GROUP", None):
                 if walk(av, in_repeat):
                     return True
+            else:                       # a back-reference, a lookaround, or unknown
+                return True
         return False
     return walk(tree, False)
 
