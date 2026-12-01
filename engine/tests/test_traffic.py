@@ -325,9 +325,7 @@ class TestByDeviceAndView(unittest.TestCase):
         traffic.view({"seconds": 10, "issues": []})
 
 
-import argparse  # noqa: E402
 import json  # noqa: E402
-import urllib.request  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import netinv  # noqa: E402

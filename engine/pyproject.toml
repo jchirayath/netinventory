@@ -38,6 +38,14 @@ Repository = "https://github.com/jchirayath/netinventory"
 [project.scripts]
 netinv = "netinv:main"
 
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+# E741: `l` for a length or a lower-cased string is idiomatic in the parsers.
+ignore = ["E741"]
+
 [tool.setuptools]
 # Every engine module: the installed `netinv` script can import only these
 # (tests/test_netinv.py checks the list against engine/*.py).

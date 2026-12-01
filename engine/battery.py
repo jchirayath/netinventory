@@ -19,9 +19,7 @@ whenever its reported level changes (Time;Device;Provider;Level;Pct), so it
 stays small. A rise
 from low to high is logged as an automatic 'replaced' entry. Standard
 library only."""
-import csv
 import datetime as dt
-import os
 import uuid
 
 import store

@@ -726,6 +726,22 @@ another node goes into `source_results.json` and its status into
 and the scanner merges the names and feeds the monitors from them exactly as
 if it had read them itself. A result older than 6 hours is ignored.
 
+### Sync to apps, the address map, themes, Help
+
+- **Sync to apps** (Rooms page → Sync to apps…): push netinventory's names and
+  rooms to Smart Life (Tuya), Kasa, Home Assistant or SmartThings. It runs
+  `netinv home push` on the copy that holds that app's account: **Preview**
+  first (lists every change, makes none), then **Apply**. What each printed
+  stays on the page (`push_results.json`, the last 20).
+- **Address map** (Devices page): the home /24's 256 addresses at a glance,
+  coloured online, unnamed, offline, long gone, alert or free.
+- **Themes**: every page follows the device's light or dark setting, or the
+  header's theme button (system, light, dark). The header also shows the
+  version this copy runs.
+- **Help**: the docs, in the page.
+- **App patterns** (Rooms → apps) are plain names separated by `|`, matched as
+  text; only the built-in catalog's patterns are regular expressions.
+
 ### Email alerts
 
 **Email alerts** is a source too. **Sent by** picks the copy that sends every

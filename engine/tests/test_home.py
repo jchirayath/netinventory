@@ -126,7 +126,8 @@ class TestDraft(unittest.TestCase):
         self.assertEqual(self.drafted()["SmartThings Hub"]["Expose"], "")
 
     def test_guess_type_edge_cases(self):
-        g = lambda dev, vendor="": home.guess_type({"Device": dev, "Vendor": vendor})
+        def g(dev, vendor=""):
+            return home.guess_type({"Device": dev, "Vendor": vendor})
         self.assertEqual(g("Blink Sync Module 2"), ("hub", "blink"))
         self.assertEqual(g("Gas sensor")[0], "sensor")
         self.assertEqual(g("Water Monitor", "Espressif Inc.")[1], "")   # chip maker, not app

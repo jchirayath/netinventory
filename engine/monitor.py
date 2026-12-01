@@ -27,10 +27,8 @@ one row each; edit it by hand or with `netinv monitor on|off`:
 State (when each device was last confirmed, what was alerted) lives in
 monitor_state.json. Each alert fires once when a threshold is crossed and
 once more on recovery, never every poll. Standard library only."""
-import csv
 import datetime as dt
 import json
-import os
 import re
 import socket
 import subprocess

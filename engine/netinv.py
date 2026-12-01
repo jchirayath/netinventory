@@ -540,7 +540,8 @@ def ssdp_discover(timeout=3):
             continue
         try:
             with sync.agent_opener().open(url, timeout=4) as r:
-                xml = r.read().decode("utf-8", "replace")
+                # a description is a few KB; any device on the LAN can answer
+                xml = r.read(65536).decode("utf-8", "replace")
             fn = re.search(r"<friendlyName>([^<]+)</friendlyName>", xml, re.I)
             mn = re.search(r"<modelName>([^<]+)</modelName>", xml, re.I)
             mf = re.search(r"<manufacturer>([^<]+)</manufacturer>", xml, re.I)
@@ -2488,7 +2489,10 @@ def write_xlsx(master):
         return
 
     rows = sorted(master.values(), key=lambda r: ip_key(r["IP"]))
-    wb = xlsxwriter.Workbook(REPORT_XLSX)
+    # Names and hostnames come from the network (or the gateway): a cell must
+    # stay text, never become a live formula ("=...") or a link.
+    wb = xlsxwriter.Workbook(REPORT_XLSX, {"strings_to_formulas": False,
+                                           "strings_to_urls": False})
     hdr = wb.add_format({"bold": True, "bg_color": "#1F4E78", "font_color": "white",
                          "border": 1})
     cell = wb.add_format({"border": 1})
@@ -3139,6 +3143,8 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
         ha_presence_pass()
     outbox_pass()                        # mail waiting for this copy to send
     if not once:
+        push_requests_pass()             # previews and pushes asked of this copy
+    if not once:
         email_change_pass()
     if not once and due("node", 600):
         write_node_info()
@@ -3172,6 +3178,8 @@ def node_pass(clocks, on_change=None):
     if refresh_requests_pass() is not None:
         wrote = True
     if outbox_pass():
+        wrote = True
+    if push_requests_pass():
         wrote = True
     if can_send_email() and due("alerts", 300):
         health_alerts(do_email=True)    # for the sources this copy runs
@@ -3899,6 +3907,148 @@ def api_sources(local=False, editor=False, relay=None):
             "pauses": list(sources.PAUSES), "now": now_stamp().replace(" ", "T")}
 
 
+# --------------------------------------------------------------------------- #
+# Sync to apps: push netinventory's names and rooms to Tuya, Kasa, Home
+# Assistant or SmartThings, from the website, on the copy that holds the
+# account (the Sources page's Runs on), with a preview first
+# --------------------------------------------------------------------------- #
+PUSH_REQUESTS = os.path.join(DATA_DIR, "push_requests.csv")
+PUSH_FIELDS = ("Id", "App", "Mode", "Device", "Apply", "CreateAreas", "Requested", "By")
+PUSH_RESULTS = os.path.join(DATA_DIR, "push_results.json")
+PUSH_KEEP = 20
+# app -> mode -> what it does (the `netinv home push` it runs)
+PUSH_MODES = {
+    "tuya": {"names": "Rename devices to netinventory's names",
+             "rooms": "Put each device in its room (creating rooms as needed)"},
+    "kasa": {"names": "Rename Kasa plugs to netinventory's names"},
+    "ha": {"names": "Set each device's name and area",
+           "areas": "Set areas only (keep Home Assistant's names)"},
+    "smartthings": {"rooms": "Put each device in its room (creating rooms as needed)"},
+}
+
+
+def push_argv(app, mode, apply, device="", create_areas=False):
+    """The `netinv home push` argv for a request: a fixed program, options
+    only from PUSH_MODES, a device as --device=VALUE (never read as an option)."""
+    if mode not in PUSH_MODES.get(app, {}):
+        raise ValueError("unknown app or mode")
+    argv = [sys.executable, os.path.join(HERE, "netinv.py"), "home", "push", f"--to={app}"]
+    if mode in ("rooms", "areas"):
+        argv.append("--rooms-only")
+    if not apply:
+        argv.append("--dry-run")
+    if device:
+        argv.append(f"--device={device}")
+    if create_areas and app == "ha":
+        argv.append("--create-areas")
+    return argv
+
+
+def request_push(app, mode, apply=False, device="", create_areas=False, who=""):
+    """Ask the copy that runs app to preview (or apply) a push. Returns its id."""
+    import secrets
+    device = " ".join(str(device or "").split())[:80]
+    if any(ord(ch) < 32 for ch in device):
+        raise ValueError("device: one line")
+    push_argv(app, mode, apply, device, create_areas)            # validates
+    rows = store.read_rows(PUSH_REQUESTS, PUSH_FIELDS)
+    rid = secrets.token_hex(6)
+    rows.append({"Id": rid, "App": app, "Mode": mode, "Device": device,
+                 "Apply": "yes" if apply else "", "CreateAreas": "yes" if create_areas else "",
+                 "Requested": now_stamp().replace(" ", "T"), "By": str(who or "")[:80]})
+    store.write_rows(PUSH_REQUESTS, PUSH_FIELDS, rows[-50:])
+    return rid
+
+
+def _put_push_result(rid, entry):
+    import sources
+    d = sources._load_json(PUSH_RESULTS)
+    d[rid] = entry
+    keep = sorted(d, key=lambda k: str((d[k] or {}).get("at", "")))[-PUSH_KEEP:]
+    store.write_text(PUSH_RESULTS, json.dumps({k: d[k] for k in keep}, indent=1, sort_keys=True))
+
+
+def _push_redact(app, line):
+    """A line of push output with this copy's stored credential values for
+    app (and anything that looks like a bearer token or URL password) hidden."""
+    import connectors
+    try:
+        secrets_ = [v for v in (connectors.creds(app) or {}).values() if len(str(v)) >= 6]
+    except Exception:  # noqa: BLE001
+        secrets_ = []
+    for v in sorted(secrets_, key=len, reverse=True):
+        line = line.replace(str(v), "[hidden]")
+    line = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[hidden]", line)
+    return re.sub(r"(://[^/\s:@]+:)[^@\s/]+@", r"\1[hidden]@", line)
+
+
+def push_requests_pass():
+    """Run the previews and pushes asked of this copy (it runs that app),
+    one at a time, and keep what each printed for the page."""
+    rows = store.read_rows(PUSH_REQUESTS, PUSH_FIELDS)
+    mine = [r for r in rows if r["App"] in PUSH_MODES and check_node(r["App"]) == NODE]
+    if not mine:
+        return 0
+    ids = {r["Id"] for r in mine}
+    store.write_rows(PUSH_REQUESTS, PUSH_FIELDS,
+                     [r for r in store.read_rows(PUSH_REQUESTS, PUSH_FIELDS) if r["Id"] not in ids])
+    for r in mine:
+        apply = r["Apply"] == "yes"
+        base = {"app": r["App"], "mode": r["Mode"], "device": r["Device"], "apply": apply,
+                "by": r["By"], "requested": r["Requested"], "node": NODE}
+        try:
+            argv = push_argv(r["App"], r["Mode"], apply, r["Device"], r["CreateAreas"] == "yes")
+        except ValueError as e:
+            _put_push_result(r["Id"], dict(base, ok=False, lines=[str(e)],
+                                           at=now_stamp().replace(" ", "T")))
+            continue
+        log(f"{'pushing' if apply else 'previewing'} {r['App']} {r['Mode']} "
+            f"(asked by {r['By'] or '?'})")
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=300, cwd=HERE)
+            # stderr: its last lines only (a library's traceback says little and
+            # could quote more than it should)
+            err = [ln for ln in p.stderr.splitlines() if ln.strip()][-3:]
+            out = p.stdout.splitlines() + err
+            ok = p.returncode == 0
+        except subprocess.TimeoutExpired:
+            out, ok = ["stopped after 5 minutes"], False
+        lines = [_push_redact(r["App"], re.sub(r"\x1b\[[0-9;]*m", "", ln).rstrip())[:300]
+                 for ln in out if ln.strip()]
+        _put_push_result(r["Id"], dict(base, ok=ok, lines=lines[-300:],
+                                       at=now_stamp().replace(" ", "T")))
+    return len(mine)
+
+
+def api_push(editor=False):
+    """GET /api/push: what can be pushed where, what's waiting, the latest
+    results. Who asked and what each printed only for editors (and this
+    machine); others, and the read-only snapshot, see the outcome."""
+    import health
+    import sources
+    nodes = sources.load_nodes(NODES_JSON)
+    rows = sources.load(SOURCES_CSV)
+    apps = []
+    for app, modes in PUSH_MODES.items():
+        run = check_node(app)
+        stored = set((nodes.get(run) or {}).get("setup", {}).get(app) or [])
+        need = [f for f, _s, _p in credential_fields(app)]
+        apps.append({"app": app, "label": health.LABELS.get(app, app),
+                     "modes": [{"mode": m, "label": lbl} for m, lbl in modes.items()],
+                     "runs_on": run, "runs_on_label": node_label(run),
+                     "state": sources.state(rows.get(app)),
+                     "ready": not need or set(need) <= stored or (run == NODE and all(
+                         credential_stored(app, f) for f in need))})
+    results = sorted(({"id": k, **v} for k, v in sources._load_json(PUSH_RESULTS).items()
+                      if isinstance(v, dict)), key=lambda x: str(x.get("at", "")), reverse=True)
+    pending = store.read_rows(PUSH_REQUESTS, PUSH_FIELDS)
+    if not editor:
+        results = [{k: v for k, v in r.items() if k not in ("lines", "by")} for r in results]
+        pending = [{k: v for k, v in p.items() if k != "By"} for p in pending]
+    return {"apps": apps, "pending": pending, "results": results, "editor": bool(editor),
+            "now": now_stamp().replace(" ", "T")}
+
+
 def runs_checks_here():
     """Whether this copy is the one that scans."""
     return NODE == "scanner"
@@ -4359,7 +4509,6 @@ def battery_write(action, req):
 
 
 def cmd_battery(args):
-    import battery
     act = args.action
     if act in ("log", "edit", "delete"):
         req = {k: v for k, v in (("device", args.device), ("event", args.event),
@@ -4401,7 +4550,7 @@ def cmd_battery(args):
         print(f"  {s['device'][:32]:32} {lvl:>6}  {s['battery'][:16]:16} "
               f"{s['last_changed'] or '-':10} {s['days_since'] if s['days_since'] is not None else '-':>5} "
               f"{(str(s['avg_days']) + 'd') if s['avg_days'] else '-':>6}  {s['next_due'] or '-'}")
-    print(f"\n  log a change: netinv battery log \"<device>\" --type \"2x AA\" --note \"...\"")
+    print("\n  log a change: netinv battery log \"<device>\" --type \"2x AA\" --note \"...\"")
 
 
 def deliver_monitor_alerts(alerts, master, home_rows, do_email, do_notify, pending=()):
@@ -4760,8 +4909,8 @@ def cmd_monitor(args):
 def _print_monitors(mons):
     import monitor
     if not mons:
-        print(f"  no monitors yet. Start with: netinv monitor suggest   "
-              f"or: netinv monitor on \"QNAP NAS\" --offline 30m")
+        print("  no monitors yet. Start with: netinv monitor suggest   "
+              "or: netinv monitor on \"QNAP NAS\" --offline 30m")
         return
     state = monitor.load_state(MONITOR_STATE)
     master = load_master()
@@ -4925,7 +5074,8 @@ def guess_type(vendor, info):
     seen, out = set(), []
     for t in types:
         if t and t not in seen:
-            seen.add(t); out.append(t)
+            seen.add(t)
+            out.append(t)
     return ", ".join(out[:3])
 
 
@@ -5913,6 +6063,9 @@ _THEME_CSS = """
  --text:#e2e8f0;--muted:#94a3b8;--faint:#64748b;--accent:#2dd4bf;--accent-soft:#5eead4;
  --accent-ink:#04211d;--good:#34d399;--fair:#fbbf24;--weak:#f87171;--head:var(--surface-2);
  --warn-bg:rgba(251,191,36,.10);--warn-line:rgba(251,191,36,.35);color-scheme:dark}
+/* light: the device's setting (system), or picked with the header button */
+:root[data-theme=light]{--bg:#f5f7fb;--surface:#ffffff;--surface-2:#eef2f7;--line:#d6dde8;--hover:#e7f0f6;--text:#0f172a;--muted:#475569;--faint:#64748b;--accent:#0f766e;--accent-soft:#0d9488;--accent-ink:#ffffff;--good:#047857;--fair:#b45309;--weak:#b91c1c;--warn-bg:rgba(180,83,9,.08);--warn-line:rgba(180,83,9,.35);color-scheme:light}
+@media (prefers-color-scheme: light){:root:not([data-theme=dark]){--bg:#f5f7fb;--surface:#ffffff;--surface-2:#eef2f7;--line:#d6dde8;--hover:#e7f0f6;--text:#0f172a;--muted:#475569;--faint:#64748b;--accent:#0f766e;--accent-soft:#0d9488;--accent-ink:#ffffff;--good:#047857;--fair:#b45309;--weak:#b91c1c;--warn-bg:rgba(180,83,9,.08);--warn-line:rgba(180,83,9,.35);color-scheme:light}}
 html{background:var(--bg)}
 body{background:var(--bg);color:var(--text);margin:0 auto;padding:0 16px 2rem;
  font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -5923,6 +6076,12 @@ header.top{display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap;padding:1
 .brand svg{display:block;border-radius:7px}
 .brand b{color:var(--accent);font-weight:600}
 nav.tabs{display:flex;gap:2px;flex-wrap:wrap}
+header.top .ver{margin-left:auto;font:11.5px ui-monospace,Menlo,monospace;color:var(--muted);text-decoration:none;
+ border:1px solid var(--line);border-radius:6px;padding:1px 6px;white-space:nowrap}
+header.top .ver:hover{color:var(--accent);border-color:var(--accent)}
+header.top .thm{background:none;border:1px solid var(--line);border-radius:6px;color:var(--muted);cursor:pointer;
+ font:12px system-ui;padding:1px 7px}
+header.top .thm:hover{color:var(--accent);border-color:var(--accent)}
 nav.tabs a{color:var(--muted);text-decoration:none;padding:6px 11px;border-radius:7px}
 nav.tabs a:hover{color:var(--text);background:var(--surface)}
 nav.tabs a.on{color:var(--accent);background:rgba(45,212,191,.12)}
@@ -5950,7 +6109,7 @@ tr.grp td,tr.grp{background:var(--surface-2)!important;color:var(--text)}
 .sev{color:var(--bg)}
 .room{background:var(--surface);border-color:var(--line)}
 .room h2{background:var(--surface-2);color:var(--text);border-bottom:1px solid var(--line)}
-.room.unassigned h2{background:#2e2610;color:var(--fair)}
+.room.unassigned h2{background:color-mix(in srgb,var(--fair) 16%,var(--surface));color:var(--fair)}
 .room.over{background:var(--hover);outline-color:var(--accent)}
 .dev{background:var(--bg)}
 dialog{background:var(--surface);color:var(--text);border:1px solid var(--line)}
@@ -5963,7 +6122,8 @@ code{background:var(--surface-2);color:var(--accent-soft)}
 
 _PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"), ("people", "people", "People"),
               ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"),
-              ("sources", "sources", "Sources"), ("status", "status", "Status"))
+              ("sources", "sources", "Sources"), ("status", "status", "Status"),
+              ("help", "help", "Help"))
 
 
 def render_page(page, active, writable=False, ro_note=None):
@@ -5981,8 +6141,26 @@ def render_page(page, active, writable=False, ro_note=None):
              "const n=H.filter(h=>h.state=='failing'||h.state=='idle').length,b=document.getElementById('navbad');"
              "if(n&&b){b.textContent=n;b.title=n+' data source'+(n>1?'s':'')+' failing or out of date';"
              "b.hidden=false}}catch(e){}})()</script>")
-    header = (f'<header class=top><a class=brand href="./">{_logo(30)}'
-              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav></header>{badge}')
+    # which code this copy runs, on every page (Status explains the rest)
+    import html as _h
+    ver = _h.escape(running_version() or "")
+    ver = (f'<a class=ver href="status" title="the version this copy ({_h.escape(node_label(NODE))}) '
+           f'runs; Status says whether it is the latest">{ver}</a>' if ver else "")
+    # Theme: the device's setting, or light / dark picked here (remembered in
+    # this browser). Set before the page draws, so it doesn't flash.
+    theme = ("<script>(()=>{let t='';try{t=localStorage.getItem('netinv.theme')||''}catch(e){}"
+             "if(t)document.documentElement.dataset.theme=t;"
+             "const L={'':'theme: system','light':'theme: light','dark':'theme: dark'};"
+             "addEventListener('DOMContentLoaded',()=>{const b=document.getElementById('thm');if(!b)return;"
+             "const show=()=>{b.textContent=L[t]||L['']};show();b.onclick=()=>{"
+             "t=t===''?'light':t==='light'?'dark':'';"
+             "if(t)document.documentElement.dataset.theme=t;else delete document.documentElement.dataset.theme;"
+             "try{t?localStorage.setItem('netinv.theme',t):localStorage.removeItem('netinv.theme')}catch(e){}"
+             "show()}})})()</script>")
+    header = (f'{theme}<header class=top><a class=brand href="./">{_logo(30)}'
+              f'<span>net<b>inventory</b></span></a><nav class=tabs>{tabs}</nav>{ver}'
+              f'<button class=thm id=thm type=button title="system, light or dark">theme</button>'
+              f'</header>{badge}')
     html = (page.replace("__THEME__", _THEME_CSS)
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)
@@ -6041,10 +6219,34 @@ tbody tr[data-mac]{cursor:pointer}
 .pairs input{padding:3px 6px;border-radius:5px;min-width:14rem}
 .pairs .why{color:var(--muted);font-size:12px}
 __HISTCSS__
+.amap{border:1px solid var(--line);border-radius:8px;background:var(--surface);padding:6px 10px;margin:0 0 .7rem}
+.amap summary{cursor:pointer;font-weight:600}
+.amg{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:2px;margin:8px 0 4px;max-width:44rem}
+@media (max-width:640px){.amg{grid-template-columns:repeat(16,minmax(0,1fr))}}
+.am{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:4px}
+.amg button{aspect-ratio:1;border:0;border-radius:2px;padding:0;cursor:default;min-width:0}
+.amg button[data-mac]{cursor:pointer}
+.amg button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.am.free,.amg .free{background:var(--surface-2)}
+.am.on,.amg .on{background:var(--good)}
+.am.un,.amg .un{background:var(--good);box-shadow:inset 0 0 0 2px var(--surface)}
+.am.off,.amg .off{background:var(--fair);opacity:.75}
+.am.gone,.amg .gone{background:var(--faint);opacity:.6}
+.am.al,.amg .al{box-shadow:0 0 0 2px var(--weak)}
+.amg .edge{background:transparent;border:1px dashed var(--line)}
+.amleg{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--muted);margin-top:6px}
+.amt{font-size:12.5px;color:var(--muted);min-height:1.4em}
 __THEME__</style>
 <h1>Devices</h1><div id=sum>loading…</div>
 <div id=pairs class=pairs hidden></div>
 <div id=flaky class=pairs hidden></div>
+<details id=amap class=amap><summary>Address map <span class=dim id=ams></span></summary>
+<div class=amleg><span><i class="am on"></i>online</span><span><i class="am un"></i>online, unnamed</span>
+<span><i class="am off"></i>offline</span><span><i class="am gone"></i>long gone</span><span><i class="am al"></i>alert</span>
+<span><i class="am free"></i>free</span></div>
+<div class=amg id=amg role=group aria-label="The home network's 256 addresses; arrow keys move between them"></div>
+<div class=amt id=amt aria-live=polite>Point at an address, or tab to the map and use the arrow keys.</div>
+</details>
 <div class=bar>
  <input id=q placeholder="search all fields…">
  <label>Group <select id=gb>
@@ -6266,9 +6468,48 @@ function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
  showHistory({title:d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',board:d.Device||'mac:'+mac,
   meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
 const onDeviceChange=()=>load();
+// ---- the address map: the home /24 at a glance ----
+let ALERTS=new Set();
+function renderMap(){
+ const el=document.getElementById('amap');if(!el)return;
+ const oct=ip=>{const p=(''+(ip||'')).split('.');return p.length==4&&p.every(x=>/^[0-9]{1,3}$/.test(x))?p:null};
+ const pre={};for(const d of D){const p=oct(d.IP);if(p&&d.Status=='online'){const k=p.slice(0,3).join('.');pre[k]=(pre[k]||0)+1}}
+ const prefix=Object.keys(pre).sort((a,b)=>pre[b]-pre[a])[0];
+ if(!prefix){el.hidden=true;return}
+ el.hidden=false;
+ const by={},rank={online:0,offline:1,defunct:2};
+ for(const d of D){const p=oct(d.IP);if(!p||p.slice(0,3).join('.')!=prefix)continue;
+  const n=+p[3];if(n>255)continue;const cur=by[n];if(!cur||(rank[d.Status]??3)<(rank[cur.Status]??3))by[n]=d}
+ const used=Object.keys(by).filter(n=>n>0&&n<255).length;
+ document.getElementById('ams').textContent=`${prefix}.0/24 · ${used} of 254 in use`;
+ const g=document.getElementById('amg'),tip=document.getElementById('amt');
+ const label=n=>{const d=by[n];
+  if(n==0)return `${prefix}.0: the network itself`;
+  if(n==255)return `${prefix}.255: broadcast`;
+  if(!d)return `${prefix}.${n}: free`;
+  const nm=d.Device||d.Hostname||d.Vendor||d.MAC;
+  return `${prefix}.${n}: ${nm} · ${d.Status=='online'?'online':d.Status=='defunct'?'long gone, last seen '+seen(d):'offline, last seen '+seen(d)}`+
+   (d.Device?'':' · unnamed')+(ALERTS.has(d.MAC)?' · has an alert':'')};
+ const cells=[];
+ for(let n=0;n<256;n++){const d=by[n],b=document.createElement('button');b.type='button';
+  b.className=(n==0||n==255)?'edge':!d?'free':d.Status=='online'?(d.Device?'on':'un'):d.Status=='defunct'?'gone':'off';
+  if(d&&ALERTS.has(d.MAC))b.classList.add('al');
+  b.tabIndex=n==1?0:-1;b.setAttribute('aria-label',label(n));b.title=label(n);
+  if(d){b.dataset.mac=d.MAC;b.onclick=()=>showDevice(d.MAC)}
+  b.onmouseenter=b.onfocus=()=>{tip.textContent=label(n)};
+  cells.push(b)}
+ g.replaceChildren(...cells);
+ g.onkeydown=e=>{const i=cells.indexOf(document.activeElement);if(i<0)return;
+  const cols=getComputedStyle(g).gridTemplateColumns.split(' ').length;
+  const step={ArrowRight:1,ArrowLeft:-1,ArrowDown:cols,ArrowUp:-cols,Home:-i,End:255-i}[e.key];
+  if(step===undefined)return;e.preventDefault();const j=Math.max(0,Math.min(255,i+step));
+  cells[i].tabIndex=-1;cells[j].tabIndex=0;cells[j].focus()};
+ try{if(!el.dataset.init){el.dataset.init=1;el.open=localStorage.getItem('netinv.amap')=='1';
+  el.addEventListener('toggle',()=>{try{localStorage.setItem('netinv.amap',el.open?'1':'0')}catch(e){}})}}catch(e){}}
 async function load(){D=await (await fetch('api/devices')).json();
  const s=await (await fetch('api/summary')).json();shownTotal=s;
- if(!ST.built){buildFilters();ST.built=true}render();renderFlaky()}
+ try{ALERTS=new Set((await (await fetch('api/alerts')).json()).map(a=>a.mac))}catch(e){}
+ if(!ST.built){buildFilters();ST.built=true}render();renderFlaky();renderMap()}
 load().then(()=>{const m=(new URLSearchParams(location.search).get('device')||'').toUpperCase();
  if(m&&D.some(x=>x.MAC==m))showDevice(m)});
 setInterval(load,15000);loadPairs()</script>"""
@@ -6693,6 +6934,166 @@ async function load(){S=await (await fetch('api/sources')).json();if(!$('dlg').o
 load();setInterval(load,30000)</script>"""
 
 
+# Help: the repo's own docs, rendered in the page as DOM nodes (never as an
+# HTML string, so a doc can't inject markup); links only to http(s), in-page
+# anchors and the other help pages.
+_HELP_PAGE = r"""<!doctype html><meta charset=utf-8><title>netinventory help</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+.docs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px}
+.docs a{border:1px solid var(--line);border-radius:6px;padding:4px 10px;text-decoration:none;color:var(--muted);font-size:13px}
+.docs a.on{color:var(--accent);border-color:var(--accent)}
+#doc{max-width:56rem;line-height:1.55;font-size:14px}
+#doc h1{font-size:1.4rem}#doc h2{font-size:1.15rem;margin-top:1.6em;border-bottom:1px solid var(--line);padding-bottom:4px}
+#doc h3{font-size:1rem;margin-top:1.3em}#doc h4{font-size:.95rem}
+#doc code{font-size:12.5px;background:var(--surface-2);border-radius:4px;padding:0 4px}
+#doc pre{background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow-x:auto}
+#doc pre code{background:none;padding:0}
+#doc table{border-collapse:collapse;display:block;overflow-x:auto;font-size:13px}
+#doc th,#doc td{border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}
+#doc blockquote{border-left:3px solid var(--line);margin:0;padding:2px 12px;color:var(--muted)}
+#doc a{color:var(--accent)}
+.mut{color:var(--muted)}
+__THEME__</style>
+<h1>Help</h1>
+<div class=docs id=docs></div>
+<div id=doc class=mut>loading…</div>
+<script>
+const $=id=>document.getElementById(id);
+function h(tag,attrs,...kids){const e=document.createElement(tag);
+ for(const [k,v] of Object.entries(attrs||{}))if(v!=null)e.setAttribute(k,v);
+ for(const k of kids.flat())e.append(k instanceof Node?k:String(k));return e}
+const slug=s=>s.toLowerCase().replace(/[^a-z0-9 -]/g,'').trim().replace(/ +/g,'-');
+// links between the docs, as their file names appear in them
+const DOC_LINKS={'README.md':'readme','../README.md':'readme','engine/README.md':'engine',
+ 'app/README.md':'app','../app/README.md':'app'};
+function safeHref(href){
+ href=href.trim();
+ if(/^https?:\/\//i.test(href))return {href,external:true};
+ if(href.startsWith('#'))return {href};
+ const [file,anchor]=href.replace(/^(\.\/)+/,'').split('#');
+ const doc=DOC_LINKS[file];
+ if(doc)return {href:'?doc='+doc+(anchor?'#'+anchor:'')};
+ return null}
+function inline(text){
+ const out=[],re=/(`[^`]+`)|(\*\*[^*]+\*\*)|(\[[^\]]+\]\([^)\s]+\))|(\*[^*\s][^*]*\*|_[^_\s][^_]*_)/g;
+ let last=0,m;
+ while((m=re.exec(text))){
+  if(m.index>last)out.push(text.slice(last,m.index));
+  const t=m[0];
+  if(m[1])out.push(h('code',{},t.slice(1,-1)));
+  else if(m[2])out.push(h('strong',{},inline(t.slice(2,-2))));
+  else if(m[3]){const [,label,href]=t.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/),s=safeHref(href);
+   out.push(s?h('a',{href:s.href,target:s.external?'_blank':null,rel:s.external?'noopener noreferrer':null},inline(label)):inline(label))}
+  else if(m[4])out.push(h('em',{},inline(t.slice(1,-1))));
+  last=m.index+t.length}
+ if(last<text.length)out.push(text.slice(last));
+ return out}
+const cells=row=>row.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());
+function render(md){
+ const frag=document.createDocumentFragment(),lines=md.replace(/\r/g,'').split('\n'),para=[];
+ const flush=()=>{if(para.length)frag.append(h('p',{},inline(para.join(' '))));para.length=0};
+ let i=0;
+ while(i<lines.length){
+  const line=lines[i];
+  if(/^```/.test(line)){flush();const code=[];i++;
+   while(i<lines.length&&!/^```/.test(lines[i])){code.push(lines[i]);i++}
+   frag.append(h('pre',{},h('code',{},code.join('\n'))));i++;continue}
+  const hm=line.match(/^(#{1,4})\s+(.*)$/);
+  if(hm){flush();frag.append(h('h'+hm[1].length,{id:slug(hm[2].replace(/`/g,''))},inline(hm[2])));i++;continue}
+  if(/^\s*\|/.test(line)&&i+1<lines.length&&/^\s*\|?\s*:?-{3,}/.test(lines[i+1])){flush();
+   const head=cells(line);i+=2;const rows=[];
+   while(i<lines.length&&/^\s*\|/.test(lines[i])){rows.push(cells(lines[i]));i++}
+   frag.append(h('table',{},h('thead',{},h('tr',{},head.map(c=>h('th',{},inline(c))))),
+    h('tbody',{},rows.map(r=>h('tr',{},r.map(c=>h('td',{},inline(c))))))));continue}
+  const lm=line.match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+  if(lm){flush();const list=h(/\d/.test(lm[2])?'ol':'ul');
+   while(i<lines.length){const m2=lines[i].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+    if(m2){list.append(h('li',{},inline(m2[3])));i++}
+    else if(/^\s{2,}\S/.test(lines[i])&&list.lastChild){list.lastChild.append(' ',...inline(lines[i].trim()));i++}
+    else break}
+   frag.append(list);continue}
+  if(/^>\s?/.test(line)){flush();const q=[];
+   while(i<lines.length&&/^>\s?/.test(lines[i])){q.push(lines[i].replace(/^>\s?/,''));i++}
+   frag.append(h('blockquote',{},h('p',{},inline(q.join(' ')))));continue}
+  if(/^<\/?[a-z][^>]*>\s*$/i.test(line.trim())){flush();i++;continue}   // raw HTML: skipped
+  if(!line.trim()){flush();i++;continue}
+  para.push(line.trim());i++}
+ flush();return frag}
+async function load(){
+ let idx=[];
+ try{idx=await (await fetch('api/help')).json()}catch(e){}
+ if(!idx.length){$('doc').textContent='No help pages on this copy.';return}
+ const want=new URLSearchParams(location.search).get('doc');
+ const cur=idx.find(d=>d.id==want)||idx[0];
+ $('docs').replaceChildren(...idx.map(d=>h('a',{href:'?doc='+d.id,class:d.id==cur.id?'on':null},d.title)));
+ try{const d=await (await fetch('api/help/'+encodeURIComponent(cur.id))).json();
+  $('doc').className='';$('doc').replaceChildren(render(d.markdown||''));
+  if(location.hash){const el=document.getElementById(decodeURIComponent(location.hash.slice(1)));if(el)el.scrollIntoView()}}
+ catch(e){$('doc').textContent='This help page could not be loaded.'}}
+load()</script>"""
+
+# Sync to apps: preview, then apply, a push of names and rooms to an app.
+_SYNC_PAGE = r"""<!doctype html><meta charset=utf-8><title>netinventory sync to apps</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:0 0 12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:6px 0}
+.row label{font-size:13px;color:var(--muted)}
+select,input{padding:5px 8px;font:13px system-ui;border-radius:6px}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 12px;cursor:pointer;font:13px system-ui}
+.btn.pri{font-weight:600}.btn[disabled]{opacity:.5;cursor:default}
+.mut{color:var(--muted);font-size:12.5px}.bad{color:var(--weak)}.okc{color:var(--good)}
+.res{border-top:1px solid var(--line);padding:8px 0}
+.res h3{font-size:13.5px;margin:0 0 4px;display:flex;gap:8px;flex-wrap:wrap;align-items:baseline}
+pre{background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;max-height:22rem;overflow:auto;font-size:12px;margin:4px 0 0;white-space:pre-wrap}
+__THEME__</style>
+<h1>Sync to apps</h1>
+<p class=mut>Push netinventory's names and rooms (Rooms page) to the apps that control your devices. It runs on the
+copy that holds each app's account. <b>Preview</b> first: it lists every change and makes none. <b>Apply</b> makes them.</p>
+<div class=card id=form></div>
+<div class=card><b>Latest</b><div id=list class=mut>loading…</div></div>
+<script>
+const WRITABLE=__WRITABLE__;
+__AUTHJS__
+const $=id=>document.getElementById(id);
+const esc=s=>(''+(s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+let S=null,busy=false;
+function form(){
+ const a=S.apps.find(x=>x.app==$('app')?.value)||S.apps[0];
+ const keep={app:a.app,mode:$('mode')?.value,device:$('dev')?.value||'',ca:$('ca')?.checked};
+ const modes=a.modes.map(m=>`<option value="${m.mode}"${m.mode==keep.mode?' selected':''}>${esc(m.label)}</option>`).join('');
+ const note=a.state!='on'?`<span class=bad>${esc(a.label)} is ${esc(a.state)} on the Sources page.</span>`
+  :!a.ready?`<span class=bad>${esc(a.label)}'s account isn't set up on ${esc(a.runs_on_label)}.</span>`
+  :`<span class=mut>Runs on ${esc(a.runs_on_label)}.</span>`;
+ $('form').innerHTML=`<div class=row><label for=app>App</label><select id=app>${S.apps.map(x=>`<option value="${x.app}"${x.app==a.app?' selected':''}>${esc(x.label)}</option>`).join('')}</select>
+  <label for=mode>Push</label><select id=mode>${modes}</select></div>
+  <div class=row><label for=dev>Only one device (optional)</label><input id=dev maxlength=80 value="${esc(keep.device)}" placeholder="its name, old or new">
+  ${a.app=='ha'?`<label><input type=checkbox id=ca${keep.ca?' checked':''}> create missing areas</label>`:''}</div>
+  <div class=row>${WRITABLE?`<button class="btn pri" id=pv>Preview</button><button class=btn id=ap>Apply…</button>`:'<span class=mut>View only.</span>'} ${note}</div>`;
+ $('app').onchange=form}
+function list(){
+ const P=S.pending.map(p=>`<div class=res><h3>${p.Apply?'Apply':'Preview'}: ${esc(p.App)} ${esc(p.Mode)}${p.Device?' · '+esc(p.Device):''}
+  <span class=mut>waiting for ${esc((S.apps.find(a=>a.app==p.App)||{}).runs_on_label||'its copy')} · asked ${esc(seenAt(p.Requested))}</span></h3></div>`).join('');
+ const R=S.results.map(r=>`<div class=res><h3>${r.apply?'Applied':'Preview'}: ${esc(r.app)} ${esc(r.mode)}${r.device?' · '+esc(r.device):''}
+  <span class="${r.ok?'okc':'bad'}">${r.ok?'done':'failed'}</span><span class=mut>${esc(seenAt(r.at))}${r.by?' · '+esc(r.by):''}</span></h3>
+  ${r.lines?`<pre>${esc(r.lines.join('\n'))}</pre>`:''}</div>`).join('');
+ $('list').innerHTML=P+R||'Nothing yet.'}
+async function ask(apply){
+ if(busy)return;
+ const app=$('app').value,mode=$('mode').value,a=S.apps.find(x=>x.app==app);
+ if(apply&&!confirm(`Apply to ${a.label} now? This changes the app: ${$('mode').selectedOptions[0].text.toLowerCase()}. Preview first if you haven't.`))return;
+ busy=true;
+ try{const r=await apiPost('/api/push',{app,mode,apply,device:$('dev').value,create_areas:!!$('ca')?.checked});
+  const j=await r.json().catch(()=>({}));if(!r.ok&&r.status!=202)alert('Not asked: '+(j.error||r.status))}
+ catch(e){alert('Not asked: '+e.message)}
+ busy=false;load()}
+document.addEventListener('click',e=>{if(e.target.id=='pv')ask(false);if(e.target.id=='ap')ask(true)});
+async function load(){S=await (await fetch('api/push')).json();if(!$('app'))form();list()}
+load();setInterval(load,10000)</script>"""
+
 # Room board: drag a device onto a room (or right-click > Move to) to set its
 # Room in home.csv. Same look as _DASHBOARD; writes need --allow-write.
 _ROOMS_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory rooms</title>
@@ -6775,6 +7176,7 @@ __THEME__</style>
  <select id=froom title="filter by room"></select><select id=ftype title="filter by type"></select><select id=fapp title="filter by app"></select>
  <button class=btn id=fclear type=button style=display:none>Clear filters</button>
  <span class=spacer></span>
+ <a class=btn href="sync" title="push these names and rooms to Tuya, Kasa, Home Assistant or SmartThings">Sync to apps…</a>
  <form id=addf style="display:flex;gap:6px;margin:0">
   <input id=newroom placeholder="new room name" maxlength=40>
   <button class=btn id=add type=submit>+ Room</button>
@@ -6979,7 +7381,7 @@ function openEditor(k,c,name){
    field('e_portal','Management portal',a.portal,"https://… where you manage it, or <code>local</code> "+
     "for gear managed on its own web page (its cards link to the device's IP)",300)+
    field('e_match','Match',a.match,'Words in a device\\'s name, hostname or vendor that mean this app, '+
-    'separated by | (a regular expression), e.g. <code>ring|doorbell</code>. Blank: never guessed.',200)+
+    'separated by | (plain text: letters, digits, spaces, . _ + & \\' -), e.g. <code>ring|doorbell</code>. Blank: never guessed.',200)+
    (c?`<div class=hint>Key <code>${esc(c)}</code> (what home.csv Native holds) stays the same.</div>`:'')}
  ed.style.display='flex';setTimeout(()=>{const i=edb.querySelector('input');i.focus();i.select()})}
 function closeEditor(){ed.style.display='none';editing=false;render()}
@@ -7301,7 +7703,7 @@ AUDIT_KEYS = ("device", "mac", "id", "old", "room", "name", "type", "app", "key"
 SCAN_FILES = {"devices.csv", "monitor_state.json", "events.csv", "app_rooms.csv",
               "battery_history.csv", "traffic.json", "source_health.json",
               "source_results.json", "nodes.json", "internet.json", "ha_presence.json",
-              "signal_history.csv", "outbox.csv"}
+              "signal_history.csv", "outbox.csv", "push_results.json"}
 _audit_lock = threading.Lock()
 
 
@@ -7973,9 +8375,32 @@ $('run').addEventListener('click',async()=>{
 load();setInterval(load,60000)</script>"""
 
 
+# The Help page's docs: id -> title and path from the engine folder. A copy
+# that has only the engine (the website) shows the ones it has.
+HELP_DOCS = (("engine", "Setup, commands and pages", "README.md"),
+             ("readme", "Overview", os.path.join("..", "README.md")),
+             ("app", "The phone app", os.path.join("..", "app", "README.md")))
+
+
+def api_help(doc=None):
+    """GET /api/help: [{id, title}] of the docs on this copy; with doc, its
+    {id, title, markdown}, or None for an unknown or missing one. Only the
+    listed files, never a path from the request."""
+    have = [(i, t, os.path.join(HERE, p)) for i, t, p in HELP_DOCS
+            if os.path.isfile(os.path.join(HERE, p))]
+    if doc is None:
+        return [{"id": i, "title": t} for i, t, _p in have]
+    hit = next((x for x in have if x[0] == doc), None)
+    if hit is None:
+        return None
+    with open(hit[2], encoding="utf-8") as f:
+        return {"id": hit[0], "title": hit[1], "markdown": f.read()[:400000]}
+
+
 API_PATHS = ("/api/devices", "/api/summary", "/api/alerts", "/api/events",
              "/api/monitors", "/api/batteries", "/api/board", "/api/traffic",
-             "/api/pairs", "/api/health", "/api/people", "/api/status", "/api/sources")
+             "/api/pairs", "/api/health", "/api/people", "/api/status", "/api/sources",
+             "/api/push")
 
 
 def api_payload(path):
@@ -7995,6 +8420,8 @@ def api_payload(path):
         return api_people(master)
     if path == "/api/sources":
         return api_sources()
+    if path == "/api/push":
+        return api_push()
     if path == "/api/status":
         return api_status()
     if path == "/api/alerts":
@@ -8054,7 +8481,8 @@ def export_site(out):
              "traffic/index.html": (_TRAFFIC_PAGE, "traffic"),
              "people/index.html": (_PEOPLE_PAGE, "people"),
              "status/index.html": (_STATUS_PAGE, "status"),
-             "sources/index.html": (_SOURCES_PAGE, "sources")}
+             "sources/index.html": (_SOURCES_PAGE, "sources"),
+             "help/index.html": (_HELP_PAGE, "help")}
     files = {}
     banner = (f'<div style="background:var(--warn-bg);color:var(--fair);padding:6px 12px;'
               f'border-bottom:1px solid var(--warn-line);margin:0 -16px">{note}</div>')
@@ -8116,7 +8544,7 @@ def make_server(args):
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
                    "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person", "/api/pair-dismiss",
                    "/api/refresh", "/api/source-set", "/api/source-credentials",
-                   "/api/source-delete", "/api/source-copy",
+                   "/api/source-delete", "/api/source-copy", "/api/push",
                    *CATEGORY_PATHS, *BATTERY_PATHS)
     traffic_last = {"error": None, "at": None}     # how the last Run now ended
     agent_seen = [None]                  # when the agent last synced, for /api/summary
@@ -8217,7 +8645,9 @@ def make_server(args):
                     "/traffic": (_TRAFFIC_PAGE, "traffic"),
                     "/people": (_PEOPLE_PAGE, "people"),
                     "/status": (_STATUS_PAGE, "status"),
-                    "/sources": (_SOURCES_PAGE, "sources")}.get(path)
+                    "/sources": (_SOURCES_PAGE, "sources"),
+                    "/help": (_HELP_PAGE, "help"),
+                    "/sync": (_SYNC_PAGE, "rooms")}.get(path)
             if page:
                 # inject whether this visitor may edit, so the UI shows edit controls
                 if self._may_edit():
@@ -8251,6 +8681,18 @@ def make_server(args):
                           "application/json")
                     return
                 _send(self, 200, _json.dumps(hist).encode(), "application/json")
+                return
+            if path == "/api/help" or path.startswith("/api/help/"):
+                data = api_help(path[len("/api/help/"):] if path != "/api/help" else None)
+                if data is None:
+                    self.send_error(404)
+                    return
+                _send(self, 200, _json.dumps(data).encode(), "application/json")
+                return
+            if path == "/api/push":      # who asked and the output: editors only
+                local = _local_client(self.client_address[0], self.headers)
+                data = api_push(editor=local or self._may_edit())
+                _send(self, 200, _json.dumps(data).encode(), "application/json")
                 return
             if path == "/api/sources":   # this Mac's own page sees stored account names
                 data = api_sources(local=_local_client(self.client_address[0], self.headers),
@@ -8394,6 +8836,21 @@ def make_server(args):
                 self._source_account(path, req)
                 if self._status == 200:
                     bump()               # nodes.json says what this copy holds now
+                return
+            if path == "/api/push":
+                try:
+                    with write_lock:
+                        rid = request_push(str(req.get("app") or ""), str(req.get("mode") or ""),
+                                           req.get("apply") is True, str(req.get("device") or ""),
+                                           req.get("create_areas") is True,
+                                           can_edit(self.client_address[0], self.headers)[1] or "")
+                except ValueError as e:
+                    _send(self, 400, _json.dumps({"error": str(e)}).encode(), "application/json")
+                    return
+                self._audit_detail = f"{req.get('app')} {req.get('mode')}" + \
+                    (" apply" if req.get("apply") is True else " preview")
+                _send(self, 202, _json.dumps({"queued": True, "id": rid}).encode(), "application/json")
+                bump()                   # on its way to the copy that runs the app
                 return
             if path == "/api/source-set":
                 with write_lock:

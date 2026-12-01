@@ -4,7 +4,6 @@ The standard is docs/home-standard.md. Two semicolon CSVs live next to
 devices.csv: rooms.csv (Room;Floor;Aliases) and home.csv (one row per device a
 person controls). `draft` seeds home.csv from devices.csv; `check` validates
 both files against the standard. Standard library only."""
-import csv
 import os
 import re
 
@@ -168,11 +167,32 @@ def load_apps(path):
     return _read(path, APP_FIELDS) if os.path.exists(path) else default_apps()
 
 
+# A device's name, hostname and vendor come from the network, and app
+# patterns can be added by website editors, so matching must stay cheap.
+# Only the built-in catalog's patterns (part of this program) are regular
+# expressions. A pattern anyone adds is plain names separated by '|',
+# matched as text: no regex engine, so nothing can make it backtrack. A
+# hand-edited apps.csv pattern that is neither is never run.
+MATCH_HAY_MAX = 512
+NAMES_RE = re.compile(r"[a-z0-9 ._+&'-]{1,60}(?:\|[a-z0-9 ._+&'-]{1,60}){0,30}")
+
+
+def _builtin_patterns():
+    return {p for _k, _l, _u, p in APP_CATALOG if p}
+
+
 def _match(pattern, hay):
-    try:
-        return bool(pattern) and re.search(pattern, hay) is not None
-    except re.error:                 # a hand-edited apps.csv; the board rejects these
+    if not pattern:
         return False
+    hay = hay[:MATCH_HAY_MAX]
+    if pattern in _builtin_patterns():
+        try:
+            return re.search(pattern, hay) is not None
+        except re.error:
+            return False
+    if NAMES_RE.fullmatch(pattern):
+        return any(name and name in hay for name in pattern.split("|"))
+    return False                       # a hand-edited regex: never run
 
 
 def guess_app(row, apps=None):
@@ -216,10 +236,9 @@ def _app_fields(label, portal, match):
         raise ValueError("portal must be an http(s):// address, 'local', or blank")
     if len(match) > 200:
         raise ValueError("match is longer than 200 characters")
-    try:
-        re.compile(match)
-    except re.error as e:
-        raise ValueError(f"match is not a valid pattern: {e}") from None
+    if match and match.lower() not in _builtin_patterns() and not NAMES_RE.fullmatch(match.lower()):
+        raise ValueError("match: names separated by | (letters, digits, spaces and . _ + & ' -), "
+                         "e.g. tuya|smart life")
     return label, (LOCAL if portal.lower() == LOCAL else portal), match.lower()
 
 
