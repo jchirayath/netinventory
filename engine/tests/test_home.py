@@ -6,6 +6,8 @@ import unittest
 
 ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ENGINE)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import isolated  # noqa: E402,F401  (first: keeps the tests off live data)
 import home  # noqa: E402
 
 ROOMS = home.load_rooms(os.path.join(ENGINE, "rooms.example.csv"))

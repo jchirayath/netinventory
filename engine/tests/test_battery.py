@@ -15,6 +15,8 @@ import urllib.request
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import isolated  # noqa: E402,F401  (first: keeps the tests off live data)
 import battery  # noqa: E402
 import connectors  # noqa: E402
 import netinv  # noqa: E402

@@ -8,6 +8,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import isolated  # noqa: E402,F401  (first: keeps the tests off live data)
 import sync  # noqa: E402
 
 DEV_HDR = ["Device", "MAC", "IP", "Status", "Notes"]

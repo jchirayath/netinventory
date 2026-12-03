@@ -11,6 +11,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import isolated  # noqa: E402,F401  (first: keeps the tests off live data)
 import netinv  # noqa: E402
 import people  # noqa: E402
 from test_battery import _ServerCase  # noqa: E402
