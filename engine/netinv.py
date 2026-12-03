@@ -4553,13 +4553,27 @@ def cmd_battery(args):
     print("\n  log a change: netinv battery log \"<device>\" --type \"2x AA\" --note \"...\"")
 
 
+def alert_place(device, mon, master, home_rows):
+    """(name, room) an alert shows for a monitored device. One with no network
+    row is monitored by its cloud's name ('Motion Sensor'): home.csv knows it
+    as 'Entry Motion Sensor', in the Entry. A network device keeps its own."""
+    import home
+    import monitor
+    h = find_home_row(device, mon, "", master, home_rows)[0] or {}
+    own = monitor.norm(h.get("Device", "")) == monitor.norm(device)
+    room = h.get("Room", "")
+    return (device if own else h.get("Name") or device), ("" if room == home.TODO else room)
+
+
 def deliver_monitor_alerts(alerts, master, home_rows, do_email, do_notify, pending=()):
     """Print, log to events.csv, and optionally notify / email monitor alerts.
     pending: [device, kind, message, time] from passes whose email failed;
     they go in this email too. Returns the alerts still not emailed (with
     their times) when the email fails, else []."""
     import monitor
-    room_of = {h["Device"]: h["Room"] for h in home_rows if h["Device"]}
+    mons = {m["Device"]: m for m in monitor.load(MONITORS_CSV)}
+    # events.csv and the queue keep the monitor's own name: it's their key
+    place = lambda dev: alert_place(dev, mons.get(dev), master, home_rows)  # noqa: E731
     stamp = now_stamp()
     queue = [list(p) for p in pending if len(p) == 4 and p[1] in MONITOR_WORD]
     for dev, kind, msg in alerts:
@@ -4569,7 +4583,7 @@ def deliver_monitor_alerts(alerts, master, home_rows, do_email, do_notify, pendi
         r["Device"], r["Source"] = dev, f"monitor: {msg}"
         log_events([r], kind=kind)
         if do_notify:
-            notify(f"{dev}: {MONITOR_WORD[kind].lower()}", msg)
+            notify(f"{place(dev)[0]}: {MONITOR_WORD[kind].lower()}", msg)
         queue.append([dev, kind, msg, stamp])
     if not do_email or not queue:
         return []
@@ -4583,10 +4597,11 @@ def deliver_monitor_alerts(alerts, master, home_rows, do_email, do_notify, pendi
         rows = monitor.rows_for({"Device": dev}, master)
         r = rows[0] if rows else {}
         late = f"   (raised {at.replace('T', ' ')}; not delivered then)" if at != stamp else ""
-        lines += [f"{MONITOR_WORD[kind]}: {dev}{late}", f"  {msg}",
-                  f"  Room: {room_of.get(dev) or '-'}   IP: {r.get('IP') or '-'}   "
+        name, room = place(dev)
+        lines += [f"{MONITOR_WORD[kind]}: {name}{late}", f"  {msg}",
+                  f"  Room: {room or '-'}   IP: {r.get('IP') or '-'}   "
                   f"MAC: {r.get('MAC') or '-'}", ""]
-    subject = (f"netinventory: {queue[0][0]} {queue[0][2]}" if len(queue) == 1 else
+    subject = (f"netinventory: {place(queue[0][0])[0]} {queue[0][2]}" if len(queue) == 1 else
                "netinventory: " + ", ".join(f"{n} {MONITOR_WORD[k].lower()}"
                                             for k, n in counts.items()))
     ok, msg = send_email(subject, "\n".join(lines))
