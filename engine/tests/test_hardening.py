@@ -204,6 +204,34 @@ class TestUndeliveredAlerts(unittest.TestCase):
                 [("NAS", "offline", "x")], self.master, [], True, False), [])
 
 
+class TestAlertNames(unittest.TestCase):
+    def test_a_sensor_with_no_network_row_gets_its_home_name_and_room(self):
+        mon = dict({k: "" for k in monitor.FIELDS}, Device="Motion Sensor", Match="ha=Motion Sensor")
+        blank = {k: "" for k in home.HOME_FIELDS}
+        rows = [dict(blank, Name="Entry Motion Sensor", Room="Entry",
+                     AppNames="smartthings=Motion Sensor"),
+                dict(blank, Device="NAS", Name="Office NAS", Room="Office")]
+        master = {"AA:BB:CC:00:00:01": _row("NAS", "AA:BB:CC:00:00:01")}
+        sent, events = [], []
+        with mock.patch.object(monitor, "load", return_value=[mon]), \
+                mock.patch.object(netinv, "log"), \
+                mock.patch.object(netinv, "log_events", side_effect=lambda r, kind: events.extend(r)), \
+                mock.patch.object(netinv, "email_settings", return_value={"to": "x@example.com"}), \
+                mock.patch.object(netinv, "send_email",
+                                  side_effect=lambda s, b: sent.append((s, b)) or (True, "sent")):
+            for dev in ("Motion Sensor", "NAS", "Unlisted Sensor"):
+                netinv.deliver_monitor_alerts([(dev, "online", "back online after 2h")],
+                                              master, rows, True, False)
+        self.assertEqual(sent[0][0], "netinventory: Entry Motion Sensor back online after 2h")
+        self.assertIn("BACK ONLINE: Entry Motion Sensor\n", sent[0][1])
+        self.assertIn("Room: Entry ", sent[0][1])
+        self.assertIn("BACK ONLINE: NAS\n", sent[1][1])        # a network device keeps its name
+        self.assertIn("Room: Office ", sent[1][1])
+        self.assertIn("BACK ONLINE: Unlisted Sensor\n", sent[2][1])
+        self.assertIn("Room: - ", sent[2][1])
+        self.assertEqual(events[0]["Device"], "Motion Sensor")  # the history's key
+
+
 class TestSyncLocalConflict(unittest.TestCase):
     def test_edit_during_sync_is_not_overwritten(self):
         hdr = "Room;Floor;Aliases\r\n"
