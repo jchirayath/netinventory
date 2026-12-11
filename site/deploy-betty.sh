@@ -34,7 +34,7 @@ az account show >/dev/null 2>&1 || die "not logged in — run: az login"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/img"
-cp site/index.html "$STAGE/"
+cp site/index.html site/analytics.js "$STAGE/"
 cp assets/screenshots/web-devices.png assets/screenshots/web-rooms.png \
    assets/screenshots/web-batteries.png assets/screenshots/web-battery-history.png \
    assets/brand/netinventory-logo.svg "$STAGE/img/"
