@@ -4474,6 +4474,8 @@ def api_battery(device):
     log = [r for r in battery.load_log(BATTERY_LOG) if r["Device"] == device]
     hist = [h for h in battery.load_history(BATTERY_HISTORY) if h["Device"] == device]
     summary = battery.summarize([device], log, hist, battery_levels())
+    # typed-in levels belong on the chart too (By: manual)
+    hist = sorted(hist + battery.manual_points(log), key=lambda h: h["Time"])
     if summary:
         import monitor
         mon = next((m for m in monitor.load(MONITORS_CSV) if m["Device"] == device), None)
@@ -8129,6 +8131,13 @@ function logRows(log){return log.length?`<div class=wrap><table><thead><tr><th>D
 function readRows(hist){if(!hist.length)return '';const r=[...hist].reverse();
  return `<details><summary>${hist.length} level reading${hist.length!=1?'s':''}</summary><div class=wrap style="max-height:14rem;overflow:auto"><table><thead><tr><th>Time</th><th>Level</th><th>Reported</th><th>By</th></tr></thead><tbody>`+
   r.map(h=>`<tr><td>${esc((h.t||'').replace('T',' ').slice(0,16))}</td><td>${h.pct}%</td><td>${h.label&&h.label!=String(h.pct)?esc(h.label):''}</td><td>${esc(h.by||'')}</td></tr>`).join('')+'</tbody></table></div></details>'}
+// Each battery's life, newest first: shrinking days or a faster drain from
+// one to the next is a pack wearing out.
+function cycleRows(c){if(c.length<1)return'';
+ return `<h3>Each battery</h3><div class=wrap><table><thead><tr><th>Fitted</th><th>Until</th><th>Lasted</th><th>Drain</th><th>Battery</th></tr></thead><tbody>`+
+  c.slice().reverse().map(x=>`<tr><td>${esc(x.from)} <span class=ro>${esc(x.event)}</span></td><td>${x.ongoing?'<span class=ro>in use</span>':esc(x.to)}</td>`+
+   `<td>${x.days} day${x.days!=1?'s':''}${x.ongoing?' so far':''}</td><td>${x.per_month!=null?'~'+x.per_month+' pts/month':'<span class=ro>-</span>'}</td><td>${esc(x.battery)}</td></tr>`).join('')+
+  `</tbody></table></div>`}
 async function openDevice(dev){const s=B.devices.find(x=>x.device==dev);if(!s)return;dvDev=dev;
  let log=B.log.filter(e=>e.Device==dev),hist=(s.trend||[]).map(p=>({t:p.t,pct:p.pct})),full=false;
  const draw=()=>{if(dvDev!=dev)return;const kv=(k,v)=>v||v===0?`<dt>${k}</dt><dd>${esc(v)}</dd>`:'';
@@ -8138,6 +8147,7 @@ async function openDevice(dev){const s=B.devices.find(x=>x.device==dev);if(!s)re
    `<div style=margin-top:.5rem>${lvl(s)}</div><dl>`+kv('Room',s.room)+kv('Type',s.type)+kv('App',s.app_label)+
    kv('Battery',s.battery)+kv('Last changed',s.last_changed)+kv('Days since',s.days_since)+
    kv('Lasts about',s.avg_days?s.avg_days+' days':'')+kv('Next due',s.next_due)+(s.forecast?kv('Forecast',`reaches ${s.forecast.at}% around ${s.forecast.date} (falling ~${s.forecast.per_month} points a month)`):'')+kv('Reported by',s.provider)+`</dl>`+
+   cycleRows(s.cycles||[])+
    `<h3>Level over time</h3>`+chart(hist,log)+(full||hist.length<2?'':'<p class=ro>Showing the latest readings.</p>')+readRows(hist)+
    `<h3>Battery changes (${log.length})</h3>`+logRows(log);
   dvx.onclick=()=>dv.close()};

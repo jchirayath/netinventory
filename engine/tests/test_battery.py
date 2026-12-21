@@ -109,6 +109,75 @@ class TestSummary(unittest.TestCase):
         self.assertIsNone(out[0]["avg_days"])
 
 
+class TestHandTracked(unittest.TestCase):
+    """A device nothing reports on (a keypad, a door sensor): its changes and
+    typed-in levels give it a level, a trend, a forecast and its cycles."""
+    def keypad(self):
+        log = []
+        battery.add_entry(log, "Keypad", "charged", "2026-01-01", "Li-ion pack", "100")
+        battery.add_entry(log, "Keypad", "checked", "2026-02-01", level="40")
+        battery.add_entry(log, "Keypad", "checked", "2026-03-01", level="10")   # same day as ...
+        battery.add_entry(log, "Keypad", "charged", "2026-03-01", level="100")  # ... recharging
+        battery.add_entry(log, "Keypad", "checked", "2026-03-21", level="60")
+        battery.add_entry(log, "Keypad", "checked", "2026-04-10", level="20")
+        battery.add_entry(log, "Keypad", "note", "2026-04-11", notes="beeping")
+        return log
+
+    def test_typed_in_levels_become_readings(self):
+        pts = battery.manual_points(self.keypad())
+        self.assertEqual([p["Pct"] for p in pts], ["100", "40", "10", "100", "60", "20"])
+        self.assertTrue(all(p["Provider"] == "manual" for p in pts))
+        # the check sorts before the change logged the same day
+        same_day = sorted((p for p in pts if p["Time"].startswith("2026-03-01")),
+                          key=lambda p: p["Time"])
+        self.assertEqual([p["Pct"] for p in same_day], ["10", "100"])
+        auto = battery.add_entry([], "Lock", level="90", source="auto")
+        self.assertEqual(battery.manual_points([auto]), [])   # its reading is in history already
+
+    def test_level_trend_and_cycles_without_any_reporter(self):
+        s = battery.summarize([], self.keypad(), [], {}, today="2026-04-20")[0]
+        self.assertEqual((s["device"], s["pct"], s["provider"], s["at"]),
+                         ("Keypad", 20, "manual", "2026-04-10"))
+        self.assertEqual(len(s["trend"]), 6)
+        self.assertEqual((s["changes"], s["avg_days"], s["battery"]), (2, 59, "Li-ion pack"))
+        old, cur = s["cycles"]
+        self.assertEqual((old["from"], old["to"], old["days"], old["ongoing"]),
+                         ("2026-01-01", "2026-03-01", 59, False))
+        # 100 -> 10 over 59 days (the same-day check counts for the old pack)
+        self.assertEqual(old["per_month"], round(90 / 59 * 30, 1))
+        self.assertEqual((cur["from"], cur["to"], cur["days"], cur["ongoing"]),
+                         ("2026-03-01", "", 50, True))
+        self.assertEqual(cur["per_month"], round(80 / 40 * 30, 1))   # wearing: drains faster
+        self.assertEqual(cur["battery"], "Li-ion pack")      # the recharge didn't restate it
+
+    def test_forecast_reaches_back_further_for_typed_in_levels(self):
+        log = []
+        battery.add_entry(log, "Sensor", "replaced", "2026-01-01", level="100")
+        battery.add_entry(log, "Sensor", "checked", "2026-04-01", level="80")
+        battery.add_entry(log, "Sensor", "checked", "2026-07-01", level="60")
+        s = battery.summarize([], log, [], {}, today="2026-07-10")[0]
+        self.assertIsNotNone(s["forecast"])          # points older than 90 days still count
+        self.assertTrue(5 < s["forecast"]["per_month"] < 8, s["forecast"])
+
+    def test_a_live_reading_wins_over_a_typed_in_level(self):
+        log = []
+        battery.add_entry(log, "Lock", "checked", "2026-01-01", level="30")
+        s = battery.summarize(["Lock"], log, [], {"Lock": {"pct": 90, "provider": "tuya"}},
+                              today="2026-02-01")[0]
+        self.assertEqual((s["pct"], s["provider"]), (90, "tuya"))
+
+    def test_auto_change_owns_its_whole_day(self):
+        log, hist = [], []
+        battery.add_entry(log, "Cam", "replaced", "2026-01-01", source="auto")
+        battery.add_entry(log, "Cam", "replaced", "2026-03-01", source="auto")
+        for t, p in (("2026-01-01T08:00:00", 100), ("2026-02-28T08:00:00", 40),
+                     ("2026-03-01T08:00:00", 100)):
+            hist.append({"Time": t, "Device": "Cam", "Provider": "ha", "Level": str(p),
+                         "Pct": str(p)})
+        c = battery.summarize(["Cam"], log, hist, {}, today="2026-03-05")[0]["cycles"]
+        self.assertEqual(c[0]["per_month"], round(60 / 58 * 30, 1))   # 100 -> 40, not -> 100
+
+
 class TestForecast(unittest.TestCase):
     TODAY = dt.date(2026, 11, 30)
 

@@ -202,4 +202,20 @@ void main() {
         'device is required');
     expect(const WriteResult(0, {}).error, 'HTTP 0');
   });
+
+  test('each battery: newest first, so far vs lasted, drain and type', () {
+    final lines = batteryCycleLines({
+      'cycles': [
+        {'from': '2026-01-01', 'to': '2026-03-01', 'days': 59, 'event': 'charged',
+         'battery': 'Li-ion pack', 'ongoing': false, 'per_month': 45.8},
+        {'from': '2026-03-01', 'to': '', 'days': 1, 'event': 'charged',
+         'battery': '', 'ongoing': true, 'per_month': null},
+      ]
+    });
+    expect(lines, [
+      '2026-03-01 charged · 1 day so far',
+      '2026-01-01 charged · lasted 59 days · ~45.8 pts/month · Li-ion pack',
+    ]);
+    expect(batteryCycleLines({}), isEmpty);
+  });
 }
