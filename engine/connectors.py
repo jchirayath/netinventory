@@ -1429,6 +1429,35 @@ def ha_devices(states, ents, devs, areas=()):
     return out, integrations
 
 
+def ha_battery_history(c, entity_ids, days=10, now=None):
+    """{entity_id: [(local time ISO, pct)]} oldest first: Home Assistant's
+    recorder history of these numeric battery sensors over `days` days
+    (its default retention is 10). Unavailable and word states are left
+    out. One websocket call."""
+    import datetime as dt
+    if not entity_ids:
+        return {}
+    now = now or dt.datetime.now(dt.timezone.utc)
+    res, = ha_call(c, [{"type": "history/history_during_period",
+                        "start_time": (now - dt.timedelta(days=days)).isoformat(),
+                        "entity_ids": list(entity_ids), "minimal_response": True,
+                        "no_attributes": True, "significant_changes_only": False}], timeout=60)
+    out = {}
+    for eid, rows in (res or {}).items():
+        pts = []
+        for r in rows or []:
+            v, t = str(r.get("s", "")), r.get("lu") or r.get("lc")
+            try:
+                pct = round(float(v))
+            except ValueError:
+                continue                  # unavailable, unknown
+            if not isinstance(t, (int, float)) or not 0 <= pct <= 100:
+                continue
+            pts.append((dt.datetime.fromtimestamp(t).replace(microsecond=0).isoformat(), pct))
+        out[eid] = sorted(pts)
+    return out
+
+
 def discover_ha(c):
     """Home Assistant device names, by MAC where HA knows one."""
     try:
@@ -1513,8 +1542,10 @@ def battery_ha(c):
         level = s["state"] if online else None
         if eid.startswith("binary_sensor."):          # on = battery low
             level = ("low" if s["state"] == "on" else "ok") if online else None
-        out.append(_reading("ha", name, level, online, mac=dev_mac.get(did, ""),
-                            seen=s.get("last_reported") or s.get("last_changed", "")))
+        r = _reading("ha", name, level, online, mac=dev_mac.get(did, ""),
+                     seen=s.get("last_reported") or s.get("last_changed", ""))
+        r["entity"] = eid                 # for the history backfill
+        out.append(r)
     # Every other device: whether HA can reach it. Online only, no battery;
     # a monitor falls back to one of these when no other reading matches it
     # (monitor.run), so a battery reading is never displaced by one.

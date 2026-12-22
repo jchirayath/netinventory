@@ -410,3 +410,43 @@ def reminders(summaries, today, ahead=DUE_AHEAD_DAYS, check_every=CHECK_EVERY_DA
                                 f"in its app and log it as 'checked' on the Batteries page, so "
                                 f"its drain and next change can be worked out.")})
     return out
+
+
+# --------------------------------------------------------------------------- #
+# backfill from Home Assistant's recorder
+# --------------------------------------------------------------------------- #
+BACKFILL_DAYS = 10        # Home Assistant's recorder keeps 10 days by default
+BACKFILL_SLACK_H = 2      # a level we logged this soon before HA's change is the same change
+
+
+def backfill_points(history_rows, device, points, provider="ha", now=None):
+    """History rows to add for `device` from another record of its levels
+    (Home Assistant's recorder): points [(time ISO, pct)], oldest first, each
+    a change of level that holds until the next. One is added only when our
+    history has no row at that level while it held (from BACKFILL_SLACK_H
+    hours before it, since a pass can see a change before HA's timestamp
+    rounds, until the next point): so a normal week adds nothing, and the
+    hours the scanner was down get their changes back. A point repeating
+    the previous level is not a change. Returns new rows; adds nothing to
+    history_rows."""
+    now = now or now_iso()
+    ours = sorted((h["Time"], h["Pct"]) for h in history_rows if h["Device"] == device)
+    # the level we already had going in: HA's first point is often just the
+    # level carried into its window, not a change
+    before = [p for t, p in ours if points and t < points[0][0]]
+    out, prev = [], (int(before[-1]) if before and before[-1].isdigit() else None)
+    for i, (t, pct) in enumerate(points):
+        if pct == prev:
+            continue
+        prev = pct
+        end = points[i + 1][0] if i + 1 < len(points) else now
+        try:
+            start = (dt.datetime.fromisoformat(t)
+                     - dt.timedelta(hours=BACKFILL_SLACK_H)).isoformat(timespec="seconds")
+        except ValueError:
+            continue
+        if any(start <= ot < end and op == str(pct) for ot, op in ours):
+            continue
+        out.append({"Time": t, "Device": device, "Provider": provider,
+                    "Level": str(pct), "Pct": str(pct)})
+    return out

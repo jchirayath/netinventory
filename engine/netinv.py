@@ -3196,6 +3196,14 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
     if clocks.get("backup") != today:
         clocks["backup"] = today
         backup_pass()
+    if not once and not blind and clocks.get("backfill") != today:
+        clocks["backfill"] = today           # daily: HA keeps 10 days, so nothing is lost
+        import connectors
+        if connectors.creds("ha") is not None:
+            try:
+                battery_backfill(log_fn=log)
+            except Exception as e:  # noqa: BLE001  (HA down: tomorrow's run covers it)
+                warn(f"battery backfill: {e}")
     if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0) and src_here("ha-presence"):
         ha_presence_pass()
     outbox_pass()                        # mail waiting for this copy to send
@@ -4306,6 +4314,53 @@ def record_battery_levels(before, after):
             print(f"    + battery log: {e['Device']}: {e['Notes']}")
 
 
+def battery_backfill(days=None, dry_run=False, log_fn=print):
+    """Fill battery_history.csv from Home Assistant's recorder: for each
+    monitored device whose battery comes from HA, the level changes HA saw
+    that our history missed (the scanner was off, asleep or blind). Returns
+    {device: rows added (or that would be, with dry_run)}. Changes are
+    history only: no replacement is logged from a backfill."""
+    import battery
+    import connectors
+    import monitor
+    c = connectors.creds("ha")
+    if c is None:
+        log_fn("  ha is not configured; run: netinv set-cloud ha")
+        return {}
+    days = days or battery.BACKFILL_DAYS
+    state = monitor.load_state(MONITOR_STATE)
+    from_ha = {k for k, v in state.items() if k != "_meta" and isinstance(v, dict)
+               and (v.get("battery") or {}).get("provider") == "ha"}
+    master = load_master()
+    import home
+    home_rows = home.load_home(HOME_CSV)
+    readings = [r for r in connectors.battery_ha(c) if r.get("entity") and not r.get("presence")]
+    want = {}
+    for m in monitor.load(MONITORS_CSV):
+        if m["Device"] in from_ha:
+            rd = monitor.match_reading(m, monitor.rows_for(m, master), readings, home_rows)
+            if rd:
+                want[m["Device"]] = rd["entity"]
+    pts = connectors.ha_battery_history(c, set(want.values()), days=days)
+    hist = battery.load_history(BATTERY_HISTORY)
+    added = {}
+    for dev, eid in sorted(want.items()):
+        new = battery.backfill_points(hist, dev, pts.get(eid, []))
+        if new:
+            added[dev] = new
+            hist += new
+            log_fn(f"  {dev}: {len(new)} level change(s) from Home Assistant "
+                   f"({', '.join(r['Time'][:16].replace('T', ' ') + ' ' + r['Pct'] + '%' for r in new[:4])}"
+                   f"{'…' if len(new) > 4 else ''})")
+    if added and not dry_run:
+        hist.sort(key=lambda h: h["Time"])
+        battery._write(BATTERY_HISTORY, battery.HISTORY_FIELDS, hist)
+    log_fn(f"  backfill: {sum(map(len, added.values()))} row(s) for {len(added)} of "
+           f"{len(want)} Home Assistant battery device(s)"
+           + (" (dry run: nothing written)" if dry_run and added else ""))
+    return added
+
+
 def battery_levels():
     """{device: battery reading} from the monitors' last pass."""
     import monitor
@@ -4614,6 +4669,9 @@ def cmd_battery(args):
         print(f"  {act}: {e['Id']}" + (f"  {e['Date']} {e['Device']}: {e['Event']}"
                                       f"{' (' + e['Battery'] + ')' if e['Battery'] else ''}"
                                       if act != "delete" else " deleted"))
+        return
+    if act == "backfill":
+        battery_backfill(args.days, dry_run=args.dry_run)
         return
     if act == "history":
         if not args.device:
@@ -9757,9 +9815,10 @@ def main():
 
     bt = sub.add_parser("battery", help="battery changes and levels (battery_log.csv)")
     bt.add_argument("action", nargs="?", default="list",
-                    choices=["list", "log", "history", "edit", "delete"],
+                    choices=["list", "log", "history", "edit", "delete", "backfill"],
                     help="list (default); log \"Device\": record a change; history \"Device\"; "
-                         "edit/delete --id <entry id>")
+                         "edit/delete --id <entry id>; backfill: fill level history from "
+                         "Home Assistant's recorder (--days, --dry-run)")
     bt.add_argument("device", nargs="?", help="log/history: device name")
     bt.add_argument("--event", help="replaced (default) | charged | checked | note")
     bt.add_argument("--type", help="battery type, e.g. '2x CR123A'")
@@ -9767,6 +9826,8 @@ def main():
     bt.add_argument("--date", help="YYYY-MM-DD (default today)")
     bt.add_argument("--note", help="notes")
     bt.add_argument("--id", help="edit/delete: the entry id (shown by history)")
+    bt.add_argument("--days", type=int, help="backfill: how far back (default 10)")
+    bt.add_argument("--dry-run", action="store_true", help="backfill: show, don't write")
     bt.set_defaults(func=cmd_battery)
     se = sub.add_parser("set-email", help="store SMTP settings for email alerts in Keychain")
     se.set_defaults(func=cmd_set_email)

@@ -1036,3 +1036,47 @@ class TestReminders(unittest.TestCase):
         self.assertEqual(sorted(x["kind"] for x in first), ["check", "due"])
         self.assertEqual(again, [])
         self.assertEqual(mail.call_count, 2)
+
+
+class TestBackfill(unittest.TestCase):
+    """Level changes Home Assistant saw while our history wasn't recording."""
+    def h(self, t, pct, dev="Lock"):
+        return {"Time": t, "Device": dev, "Provider": "ha", "Level": str(pct), "Pct": str(pct)}
+
+    def test_only_the_changes_we_missed(self):
+        ours = [self.h("2026-12-10T09:00:00", 80),
+                self.h("2026-12-12T10:05:00", 70),        # seen ~1 h after HA's change
+                self.h("2026-12-12T10:05:00", 50, dev="Other")]
+        ha = [("2026-12-11T00:00:00", 80),                # carried into the window
+              ("2026-12-12T09:10:00", 70),                # we have it
+              ("2026-12-14T03:00:00", 60),                # scanner off: missed
+              ("2026-12-15T03:00:00", 60),                # a repeat, not a change
+              ("2026-12-16T03:00:00", 50)]                # missed
+        new = battery.backfill_points(ours, "Lock", ha, now="2026-12-20T00:00:00")
+        self.assertEqual([(r["Time"], r["Pct"], r["Provider"]) for r in new],
+                         [("2026-12-14T03:00:00", "60", "ha"), ("2026-12-16T03:00:00", "50", "ha")])
+        self.assertEqual(len(ours), 3)                     # history_rows untouched
+
+    def test_a_change_we_logged_slightly_before_has_timestamp(self):
+        ours = [self.h("2026-12-12T08:30:00", 70)]
+        self.assertEqual(battery.backfill_points(ours, "Lock", [("2026-12-12T09:10:00", 70)],
+                                                 now="2026-12-20T00:00:00"), [])
+
+    def test_a_device_with_no_history_gets_everything(self):
+        new = battery.backfill_points([], "Lock", [("2026-12-12T09:10:00", 70),
+                                                   ("2026-12-13T09:10:00", 65)])
+        self.assertEqual([r["Pct"] for r in new], ["70", "65"])
+
+    def test_reads_ha_history_skipping_unavailable_and_words(self):
+        import connectors
+        res = {"sensor.lock_battery": [{"s": "80", "lu": 1765900000.5},
+                                       {"s": "unavailable", "lu": 1765950000},
+                                       {"s": "79.6", "lu": 1766000000},
+                                       {"s": "low", "lu": 1766100000}]}
+        with mock.patch.object(connectors, "ha_call", return_value=[res]) as call:
+            got = connectors.ha_battery_history({}, {"sensor.lock_battery"}, days=10)
+        self.assertEqual([p for _, p in got["sensor.lock_battery"]], [80, 80])
+        cmd = call.call_args[0][1][0]
+        self.assertEqual((cmd["type"], cmd["entity_ids"], cmd["no_attributes"]),
+                         ("history/history_during_period", ["sensor.lock_battery"], True))
+        self.assertEqual(connectors.ha_battery_history({}, set()), {})   # no call at all
