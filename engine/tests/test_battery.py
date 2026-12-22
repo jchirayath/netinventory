@@ -150,6 +150,23 @@ class TestHandTracked(unittest.TestCase):
         self.assertEqual(cur["per_month"], round(80 / 40 * 30, 1))   # wearing: drains faster
         self.assertEqual(cur["battery"], "Li-ion pack")      # the recharge didn't restate it
 
+    def test_change_without_level_clears_the_old_batterys_level(self):
+        log = self.keypad()
+        battery.add_entry(log, "Keypad", "replaced", "2026-04-12")     # no level given
+        s = battery.summarize([], log, [], {}, today="2026-04-20")[0]
+        self.assertIsNone(s["pct"])            # not the 20% the old pack was at
+        self.assertEqual(len(s["trend"]), 6)   # the old readings still chart
+        # a check the same day counts for the old pack (it came first), as in cycles
+        battery.add_entry(log, "Keypad", "checked", "2026-04-12", level="15")
+        self.assertIsNone(battery.summarize([], log, [], {}, today="2026-04-20")[0]["pct"])
+        battery.add_entry(log, "Keypad", "checked", "2026-04-13", level="95")
+        s = battery.summarize([], log, [], {}, today="2026-04-20")[0]
+        self.assertEqual((s["pct"], s["at"]), (95, "2026-04-13"))
+        # a change that states its level is a reading of the new pack
+        battery.add_entry(log, "Keypad", "charged", "2026-04-18", level="100")
+        s = battery.summarize([], log, [], {}, today="2026-04-20")[0]
+        self.assertEqual((s["pct"], s["at"]), (100, "2026-04-18"))
+
     def test_forecast_reaches_back_further_for_typed_in_levels(self):
         log = []
         battery.add_entry(log, "Sensor", "replaced", "2026-01-01", level="100")
