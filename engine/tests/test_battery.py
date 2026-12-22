@@ -88,6 +88,39 @@ class TestLevels(unittest.TestCase):
                               {"A": {"pct": 60}, "B": {"pct": 100}})
         self.assertEqual(log, [])
 
+    def replay(self, readings, provider="tuya", labels=None):
+        """Feed (time, pct) readings one monitor pass at a time."""
+        labels = labels or {10: "low", 50: "middle", 100: "high"}
+        log, hist, before = [], [], {}
+        for t, pct in readings:
+            after = {"S": {"pct": pct, "label": labels.get(pct, str(pct)), "provider": provider}}
+            battery.record_levels(log, hist, before, after, now=t)
+            before = after
+        return log
+
+    def test_word_label_wobble_is_not_a_replacement(self):
+        # Casita Sensor, Dec 2026: Tuya flipping low <-> middle for weeks
+        casita = [("2026-11-11T23:27:40", 50), ("2026-12-01T12:44:31", 10),
+                  ("2026-12-02T12:25:57", 50), ("2026-12-05T18:47:57", 10),
+                  ("2026-12-05T19:50:47", 50), ("2026-12-20T03:55:18", 10),
+                  ("2026-12-20T06:00:56", 50)]
+        self.assertEqual(self.replay(casita), [])
+        # ... and middle <-> high
+        self.assertEqual(self.replay([("2026-11-11T00:00:00", 50), ("2026-11-12T00:00:00", 100),
+                                      ("2026-11-13T00:00:00", 50)]), [])
+
+    def test_low_to_high_is_still_a_replacement(self):
+        log = self.replay([("2026-10-01T00:00:00", 100), ("2026-11-20T00:00:00", 50),
+                           ("2026-12-10T00:00:00", 10), ("2026-12-12T00:00:00", 100)])
+        self.assertEqual([(e["Date"], e["Level"]) for e in log], [("2026-12-12", "100")])
+
+    def test_numeric_bounce_back_is_not_a_replacement(self):
+        # a real change, then the reading dips and recovers within two weeks
+        log = self.replay([("2026-01-01T00:00:00", 15), ("2026-01-02T00:00:00", 95),
+                           ("2026-01-05T00:00:00", 20), ("2026-01-06T00:00:00", 90)],
+                          provider="ha")
+        self.assertEqual([e["Date"] for e in log], ["2026-01-02"])
+
 
 class TestSummary(unittest.TestCase):
     def test_summary_intervals_and_order(self):
