@@ -2230,6 +2230,11 @@ def ha_presence_pass():
     return trackers
 
 
+# Home Assistant integrations whose devices netinventory also reads by
+# itself: while that source works, HA losing them is not an outage.
+HA_READ_DIRECTLY = {"govee_ble": "ble"}
+
+
 def ha_integration_health(integrations):
     """Each Home Assistant integration as a source on the Status page
     (ha/<integration>): failing when every one of its entities is
@@ -2237,12 +2242,22 @@ def ha_integration_health(integrations):
     any other source after a day; ok with a count of what is down when only
     some are (an unplugged Echo). Integrations gone from HA are forgotten."""
     import health
+    hl = health.load(SOURCE_HEALTH)
+    off = sources_off()
     for name, n in integrations.items():
         down = n["unavailable"]
         msg = (f"all {n['entities']} entities unavailable in Home Assistant: check the "
                f"integration in Settings > Devices & services" if down == n["entities"]
                else f"{down} of {n['entities']} entities unavailable" if down else "")
-        source_ok(f"ha/{name}", down < n["entities"], count=n["devices"], message=msg)
+        ok = down < n["entities"]
+        direct = HA_READ_DIRECTLY.get(name)
+        if not ok and direct and direct not in off \
+                and (hl.get(direct) or {}).get("state") == "ok":
+            # netinventory reads these devices itself (the Mac hears the
+            # Govee thermometers that the Pi is out of Bluetooth range of)
+            ok, msg = True, (f"Home Assistant can't reach these; netinventory reads them "
+                             f"directly ({health.label(direct)})")
+        source_ok(f"ha/{name}", ok, count=n["devices"], message=msg)
     for src in health.load(SOURCE_HEALTH):
         if src.startswith("ha/") and src[3:] not in integrations:
             health.forget(SOURCE_HEALTH, src)

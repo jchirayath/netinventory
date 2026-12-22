@@ -66,6 +66,21 @@ class TestHealth(unittest.TestCase):
                          ("ok", "63 of 163 entities unavailable"))
         self.assertEqual((d["ha/tplink"]["message"], d["ha/tplink"]["count"]), ("", 8))
         self.assertTrue(d["ha/removed"].get("deleted"))      # gone from HA: forgotten
+
+    def test_ha_bluetooth_covered_by_the_macs_scan_is_not_failing(self):
+        gone = {"govee_ble": {"entities": 3, "unavailable": 3, "devices": 1}}
+        with mock.patch.object(netinv, "SOURCE_HEALTH", self.path), \
+                mock.patch.object(netinv, "sources_off", return_value={}):
+            netinv.ha_integration_health(gone)               # no Bluetooth scan: failing
+            self.assertEqual(health.load(self.path)["ha/govee_ble"]["state"], "failing")
+            health.record(self.path, "ble", True, count=18)
+            netinv.ha_integration_health(gone)
+            g = health.load(self.path)["ha/govee_ble"]
+            self.assertEqual(g["state"], "ok")
+            self.assertIn("reads them directly (Bluetooth)", g["message"])
+            health.record(self.path, "ble", False, message="scan unavailable")
+            netinv.ha_integration_health(gone)               # neither hears it: failing
+            self.assertEqual(health.load(self.path)["ha/govee_ble"]["state"], "failing")
         self.assertEqual(netinv.check_node("ha/smartthings"), netinv.check_node("ha-presence"))
 
     def test_a_source_not_read_for_two_days_is_idle(self):
