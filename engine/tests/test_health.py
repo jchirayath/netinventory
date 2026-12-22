@@ -33,6 +33,41 @@ class TestHealth(unittest.TestCase):
         g = health.summary(self.path, now=T0 + dt.timedelta(hours=6))[0]
         self.assertEqual((g["state"], g["failing_since"], g["count"]), ("ok", "", 140))
 
+    def test_home_assistant_integrations_follow_ha_presence(self):
+        health.record(self.path, "ha/smartthings", False, count=12, message="all down", now=T0)
+        health.record(self.path, "ha/xtend_tuya", True, now=T0)
+        s = {x["source"]: x for x in health.summary(self.path, now=T0)}
+        self.assertEqual(s["ha/smartthings"]["label"], "Home Assistant: SmartThings")
+        self.assertEqual(s["ha/xtend_tuya"]["label"], "Home Assistant: xtend tuya")
+        # idles on ha-presence's clock (1 h), not the 48 h default
+        later = T0 + dt.timedelta(hours=2)
+        self.assertEqual({x["source"]: x["state"] for x in health.summary(self.path, now=later)}
+                         ["ha/xtend_tuya"], "idle")
+        # turned off with ha-presence: shown off, and never alerts
+        off = health.summary(self.path, now=T0, off={"ha-presence": "off"})
+        self.assertEqual({x["state"] for x in off}, {"off"})
+        self.assertEqual(health.due_alerts(self.path, now=T0 + dt.timedelta(days=2),
+                                           off={"ha-presence": "off"}), [])
+        due = health.due_alerts(self.path, now=T0 + dt.timedelta(days=2))
+        self.assertEqual([(a["source"], a["label"]) for a in due],
+                         [("ha/smartthings", "Home Assistant: SmartThings")])
+
+    def test_integration_health_from_the_ha_pass(self):
+        with mock.patch.object(netinv, "SOURCE_HEALTH", self.path):
+            health.record(self.path, "ha/removed", True, now=T0)
+            netinv.ha_integration_health({
+                "smartthings": {"entities": 51, "unavailable": 51, "devices": 12},
+                "xtend_tuya": {"entities": 163, "unavailable": 63, "devices": 30},
+                "tplink": {"entities": 48, "unavailable": 0, "devices": 8}})
+            d = health.load(self.path)
+        self.assertEqual(d["ha/smartthings"]["state"], "failing")
+        self.assertIn("all 51 entities unavailable", d["ha/smartthings"]["message"])
+        self.assertEqual((d["ha/xtend_tuya"]["state"], d["ha/xtend_tuya"]["message"]),
+                         ("ok", "63 of 163 entities unavailable"))
+        self.assertEqual((d["ha/tplink"]["message"], d["ha/tplink"]["count"]), ("", 8))
+        self.assertTrue(d["ha/removed"].get("deleted"))      # gone from HA: forgotten
+        self.assertEqual(netinv.check_node("ha/smartthings"), netinv.check_node("ha-presence"))
+
     def test_a_source_not_read_for_two_days_is_idle(self):
         health.record(self.path, "gateway", True, count=143, now=T0)
         health.record(self.path, "scan", True, count=98, now=T0 + dt.timedelta(days=3))

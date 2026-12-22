@@ -460,5 +460,80 @@ class TestConnectorReadings(unittest.TestCase):
         self.assertEqual(len(got), 1)
 
 
+def ha_fixture():
+    """A hub with a Zigbee sensor behind it, a SmartThings plug that is gone,
+    a lock with a battery, and the Sun (a service, not a device)."""
+    devs = [{"id": "hub", "name": "SkyConnect", "manufacturer": "Nabu Casa", "model": "ZBT-1",
+             "sw_version": "7.4", "connections": [["mac", "aa:bb:cc:00:00:09"]], "area_id": "lr"},
+            {"id": "z1", "name": "zb sensor", "name_by_user": "Casita Sensor", "model": "TS0203",
+             "via_device_id": "hub", "area_id": "casita"},
+            {"id": "st", "name": "Plug-HDX", "manufacturer": "Samsung"},
+            {"id": "lock", "name": "Front Door"},
+            {"id": "sun", "name": "Sun", "entry_type": "service"}]
+    ents = [{"entity_id": "sensor.hub_rssi", "device_id": "hub", "platform": "zha"},
+            {"entity_id": "binary_sensor.casita", "device_id": "z1", "platform": "zha"},
+            {"entity_id": "sensor.casita_lqi", "device_id": "z1", "platform": "zha"},
+            {"entity_id": "switch.plug", "device_id": "st", "platform": "smartthings"},
+            {"entity_id": "sensor.plug_power", "device_id": "st", "platform": "smartthings"},
+            {"entity_id": "sensor.plug_old", "device_id": "st", "platform": "smartthings",
+             "disabled_by": "user"},
+            {"entity_id": "sensor.front_door_battery", "device_id": "lock", "platform": "zwave_js"},
+            {"entity_id": "sensor.sun_next_dawn", "device_id": "sun", "platform": "sun"}]
+    st = lambda e, v, **a: {"entity_id": e, "state": v, "attributes": a,  # noqa: E731
+                            "last_changed": "2026-12-20T10:00:00+00:00"}
+    states = [st("sensor.hub_rssi", "-60"), st("binary_sensor.casita", "off"),
+              st("sensor.casita_lqi", "unavailable"), st("switch.plug", "unavailable"),
+              st("sensor.plug_power", "unknown"),
+              st("sensor.front_door_battery", "80", device_class="battery"),
+              st("sensor.sun_next_dawn", "2026-12-21T15:00:00+00:00")]
+    return states, ents, devs, [{"area_id": "casita", "name": "Casita"}]
+
+
+class TestHomeAssistantDevices(unittest.TestCase):
+    def test_devices_and_integrations(self):
+        devs, integ = connectors.ha_devices(*ha_fixture())
+        by = {d["name"]: d for d in devs}
+        self.assertEqual(sorted(by), ["Casita Sensor", "Front Door", "Plug-HDX", "SkyConnect"])
+        c = by["Casita Sensor"]
+        self.assertEqual((c["via"], c["model"], c["area"], c["integration"], c["available"],
+                          c["unavailable"], c["entities"]),
+                         ("SkyConnect", "TS0203", "Casita", "zha", True, 1, 2))
+        self.assertEqual((by["SkyConnect"]["firmware"], by["SkyConnect"]["mac"]),
+                         ("7.4", "AA:BB:CC:00:00:09"))
+        self.assertFalse(by["Plug-HDX"]["available"])      # every enabled entity is down
+        self.assertEqual(integ["smartthings"], {"entities": 2, "unavailable": 2, "devices": 1})
+        self.assertEqual(integ["zha"], {"entities": 3, "unavailable": 1, "devices": 2})
+        self.assertNotIn("sun", integ)                     # a service, not a device
+
+    def test_battery_ha_adds_online_only_readings(self):
+        states, ents, devs, _ = ha_fixture()
+        with mock.patch.object(connectors, "ha_call", return_value=[states, ents, devs]):
+            got = connectors.battery_ha({})
+        batt = [r for r in got if not r.get("presence")]
+        pres = {r["name"]: r for r in got if r.get("presence")}
+        self.assertEqual([(r["name"], r["pct"]) for r in batt], [("Front Door", 80)])
+        self.assertEqual(sorted(pres), ["Casita Sensor", "Plug-HDX", "SkyConnect"])
+        self.assertIs(pres["Plug-HDX"]["online"], False)
+        self.assertIsNone(pres["Plug-HDX"]["pct"])
+
+    def test_online_only_reading_never_displaces_a_battery_reading(self):
+        rds = [dict(reading("ha", "Casita Sensor", None, online=True), presence=True),
+               reading("tuya", "Casita Sensor", "low", online=False)]
+        state = {}
+        monitor.run([mon("Casita Sensor", Check="cloud", BatteryBelow="20")], {}, state, rds,
+                    now=T0)
+        self.assertEqual((state["Casita Sensor"]["battery"]["provider"],
+                          state["Casita Sensor"]["up"]), ("tuya", False))
+
+    def test_online_only_reading_answers_when_nothing_else_does(self):
+        rds = [dict(reading("ha", "Plug-HDX", None, online=False), presence=True)]
+        state = {}
+        mons = [mon("Plug-HDX", Check="cloud", OfflineAfter="1h")]
+        monitor.run(mons, {}, state, rds, now=T0)
+        a = monitor.run(mons, {}, state, rds, now=T0 + dt.timedelta(hours=1))
+        self.assertEqual([k for _, k, _ in a], ["offline"])
+        self.assertNotIn("battery", state["Plug-HDX"])
+
+
 if __name__ == "__main__":
     unittest.main()

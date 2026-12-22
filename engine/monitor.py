@@ -380,7 +380,14 @@ def run(monitors, master, state, readings=None, *, home_rows=(), now=None,
             # by an explicit Match or the Govee app's name (see match_reading).
             # A ble monitor ignores the clouds: HA's copy may be stale.
             pool_rd = [rd for rd in readings or [] if (rd["provider"] == "ble") == (check == "ble")]
-            reading = match_reading(m, rows, pool_rd, home_rows) if pool_rd else None
+            # Online-only readings (Home Assistant devices with no battery)
+            # answer only when nothing else does: they must never displace
+            # the reading that carries a device's battery level.
+            full = [rd for rd in pool_rd if not rd.get("presence")]
+            reading = match_reading(m, rows, full, home_rows) if full else None
+            if reading is None and len(full) < len(pool_rd):
+                reading = match_reading(m, rows, [rd for rd in pool_rd if rd.get("presence")],
+                                        home_rows)
             present = None
             if check == "ble":
                 # Readings exist only when the scan ran and heard something,

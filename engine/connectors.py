@@ -1373,6 +1373,62 @@ def ha_registry(c):
     return out, {a["area_id"]: a["name"] for a in areas or []}
 
 
+HA_DOWN = ("unavailable", "unknown")
+
+
+def ha_devices(states, ents, devs, areas=()):
+    """What Home Assistant knows about each device, from one get_states and
+    the entity / device / area registries: [{id, name, mac, manufacturer,
+    model, firmware, hardware, via (the hub or bridge it is reached
+    through), integration, area, entities, unavailable, available,
+    changed}], and per integration {platform: {entities, unavailable,
+    devices}}. A device is available while any of its entities is: Home
+    Assistant marks every entity of a device it can't reach 'unavailable',
+    which is the only offline signal for a Zigbee, Bluetooth or cloud device
+    that has no address on the network. Service entries (Sun, Backup) are
+    not devices and are left out, as are their integrations."""
+    state = {s["entity_id"]: s for s in states or []}
+    real = {d["id"]: d for d in devs or [] if d.get("entry_type") != "service"}
+    names = {i: d.get("name_by_user") or d.get("name") or "" for i, d in real.items()}
+    area = {a["area_id"]: a["name"] for a in areas or []}
+    per_dev, plat = {}, {}
+    for e in ents or []:
+        did = e.get("device_id")
+        s = state.get(e["entity_id"])
+        if did not in real or s is None or e.get("disabled_by"):
+            continue
+        down = s.get("state") in HA_DOWN
+        d = per_dev.setdefault(did, {"entities": 0, "unavailable": 0, "platforms": {},
+                                     "changed": ""})
+        d["entities"] += 1
+        d["unavailable"] += down
+        d["platforms"][e.get("platform", "")] = d["platforms"].get(e.get("platform", ""), 0) + 1
+        d["changed"] = max(d["changed"], s.get("last_changed") or "")
+        p = plat.setdefault(e.get("platform", ""), {"entities": 0, "unavailable": 0,
+                                                    "devices": set()})
+        p["entities"] += 1
+        p["unavailable"] += down
+        p["devices"].add(did)
+    out = []
+    for did, d in real.items():
+        c = per_dev.get(did)
+        if not c:
+            continue                      # no enabled entities: nothing to judge it by
+        macs = [_norm_mac(v) for k, v in d.get("connections") or [] if k == "mac"]
+        out.append({
+            "id": did, "name": names[did], "mac": macs[0] if macs else "",
+            "manufacturer": d.get("manufacturer") or "", "model": d.get("model") or "",
+            "firmware": d.get("sw_version") or "", "hardware": d.get("hw_version") or "",
+            "via": names.get(d.get("via_device_id"), ""),
+            "integration": max(c["platforms"], key=c["platforms"].get),
+            "area": area.get(d.get("area_id") or "", ""),
+            "entities": c["entities"], "unavailable": c["unavailable"],
+            "available": c["unavailable"] < c["entities"], "changed": c["changed"]})
+    integrations = {k: {"entities": v["entities"], "unavailable": v["unavailable"],
+                        "devices": len(v["devices"])} for k, v in plat.items() if k}
+    return out, integrations
+
+
 def discover_ha(c):
     """Home Assistant device names, by MAC where HA knows one."""
     try:
@@ -1459,6 +1515,19 @@ def battery_ha(c):
             level = ("low" if s["state"] == "on" else "ok") if online else None
         out.append(_reading("ha", name, level, online, mac=dev_mac.get(did, ""),
                             seen=s.get("last_reported") or s.get("last_changed", "")))
+    # Every other device: whether HA can reach it. Online only, no battery;
+    # a monitor falls back to one of these when no other reading matches it
+    # (monitor.run), so a battery reading is never displaced by one.
+    with_batt = {ent_dev.get(s["entity_id"]) for s in states or []
+                 if (s.get("attributes") or {}).get("device_class") == "battery"}
+    # reachable first: a name HA lists twice (a plug's stale SmartThings
+    # copy beside its live TP-Link one) is matched by the live one
+    for d in sorted(ha_devices(states, ents, devs)[0], key=lambda d: not d["available"]):
+        if d["id"] not in with_batt and d["name"]:
+            r = _reading("ha", d["name"], None, d["available"], mac=d["mac"],
+                         model=d["model"], seen=d["changed"])
+            r["presence"] = True
+            out.append(r)
     return out
 
 
