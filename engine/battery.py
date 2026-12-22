@@ -17,8 +17,14 @@ battery_log.csv (semicolon CSV next to devices.csv), one row per event:
 battery_history.csv gets a row for a monitored device's first reading and
 whenever its reported level changes (Time;Device;Provider;Level;Pct), so it
 stays small. A rise
-from low to high is logged as an automatic 'replaced' entry. Standard
-library only."""
+from low to high is logged as an automatic 'replaced' entry.
+
+A device nothing reports on (a keypad, a door sensor, a backup battery) is
+tracked by hand: log its changes, and a 'checked' entry with a Level whenever
+you know one. Those typed-in levels join the reported ones for its level,
+trend and forecast, and summarize() lists each battery's life ('cycles'):
+how long it lasted and how fast it drained, to show a pack wearing out.
+Standard library only."""
 import datetime as dt
 import uuid
 
@@ -179,20 +185,80 @@ FORECAST_MIN_DAYS = 7     # readings must span at least this long
 FORECAST_MAX_DAYS = 400   # further out than this is "not for a long time"
 
 
-def forecast(history, since="", threshold=FORECAST_AT, today=None):
+CHANGES = ("replaced", "charged")
+MANUAL_WINDOW = 400        # days of typed-in levels a forecast may use
+
+
+def manual_points(log_rows):
+    """Levels typed into the log (a check, or what a change left it at) as
+    history rows (Provider 'manual'), so a device nothing reports on, like a
+    keypad or a door sensor, still gets a trend. Auto entries are skipped:
+    their reading is in the history already. A change sorts after a check on
+    the same day (the check came first)."""
+    out = []
+    for r in log_rows:
+        lv = str(r.get("Level", "")).strip()
+        if lv.isdigit() and r.get("Source") != "auto" and r.get("Date"):
+            t = r["Date"] + ("T12:00:01" if r.get("Event") in CHANGES else "T12:00:00")
+            out.append({"Time": t, "Device": r["Device"], "Provider": "manual",
+                        "Level": lv, "Pct": lv})
+    return out
+
+
+def _measured(h):
+    """A numeric reading: 'ok' / 'high' word labels are not measurements."""
+    lvl = str(h.get("Level", ""))
+    return str(h.get("Pct", "")).isdigit() and (not lvl or lvl.replace(".", "", 1).isdigit())
+
+
+def _starts(change):
+    """When a change's battery begins, as a history Time to compare against.
+    A typed-in change counts from midday (manual_points' T12:00:01), so a
+    check logged the same day, before it, belongs to the old battery. An
+    auto change was dated by the very reading that showed it, so its whole
+    day belongs to the new battery."""
+    return change["Date"] + ("" if change.get("Source") == "auto" else "T12:00:01")
+
+
+def cycles(entries, points, today):
+    """One row per battery: from each change (replaced / charged) to the next,
+    or to today for the one in now. 'days' is how long it lasted (so far);
+    'per_month' how fast its level fell, from its first and last readings
+    when they span a week or more. Shrinking days or a rising drain from one
+    battery to the next is a battery (or a rechargeable pack) wearing out."""
+    changes = sorted((r for r in entries if r["Event"] in CHANGES), key=lambda r: r["Date"])
+    out, typ = [], ""
+    for i, c in enumerate(changes):
+        typ = c["Battery"] or typ          # a change that doesn't say keeps the last type
+        end = changes[i + 1]["Date"] if i + 1 < len(changes) else ""
+        lo = _starts(c)
+        hi = _starts(changes[i + 1]) if end else "~"
+        pts = [(h["Time"], int(h["Pct"])) for h in points
+               if _measured(h) and lo <= h["Time"] < hi]
+        per_month = None
+        if len(pts) >= 2:
+            span = (dt.datetime.fromisoformat(pts[-1][0])
+                    - dt.datetime.fromisoformat(pts[0][0])).total_seconds() / 86400
+            if span >= FORECAST_MIN_DAYS:
+                per_month = round((pts[0][1] - pts[-1][1]) / span * 30, 1)
+        out.append({"from": c["Date"], "to": end, "days": _days(c["Date"], end or today),
+                    "event": c["Event"], "battery": typ, "ongoing": not end,
+                    "per_month": per_month})
+    return out
+
+
+def forecast(history, since="", threshold=FORECAST_AT, today=None, window=90):
     """When a battery reaches `threshold`%, from a straight-line fit of its
-    numeric readings since `since` (its last change) over the last 90 days.
+    numeric readings since `since` (its last change) over the last `window`
+    days (longer for typed-in levels, which come weeks apart).
     history: [{'Time', 'Pct', 'Level'}] oldest first. Returns {'date', 'days',
     'per_month'} or None: too few readings (3+ over FORECAST_MIN_DAYS), a
     word-only level (Blink 'ok'), not falling, or already below."""
     today = today or dt.date.today()
-    start = max(since or "", (today - dt.timedelta(days=90)).isoformat())
+    start = max(since or "", (today - dt.timedelta(days=window)).isoformat())
     pts = []
     for h in history:
-        if h.get("Time", "") < start or not str(h.get("Pct", "")).isdigit():
-            continue
-        lvl = str(h.get("Level", ""))
-        if lvl and not lvl.replace(".", "", 1).isdigit():
+        if h.get("Time", "") < start or not _measured(h):
             continue                              # 'ok', 'high': not a measurement
         try:
             t = dt.datetime.fromisoformat(h["Time"])
@@ -228,18 +294,29 @@ def summarize(devices, log_rows, history_rows, levels, today=None, thresholds=No
     by_dev = {}
     for r in log_rows:
         by_dev.setdefault(r["Device"], []).append(r)
-    hist = {}
+    hist, reported = {}, set()
     for h in history_rows:
         hist.setdefault(h["Device"], []).append(h)
+        reported.add(h["Device"])
+    for h in manual_points(log_rows):
+        hist.setdefault(h["Device"], []).append(h)
+    for pts in hist.values():
+        pts.sort(key=lambda h: h["Time"])
     out = []
     for dev in sorted(set(devices) | set(by_dev)):
         entries = sorted(by_dev.get(dev, []), key=lambda r: r["Date"])
-        changes = [r["Date"] for r in entries if r["Event"] in ("replaced", "charged")]
+        changes = [r["Date"] for r in entries if r["Event"] in CHANGES]
         typ = next((r["Battery"] for r in reversed(entries) if r["Battery"]), "")
         gaps = [_days(a, b) for a, b in zip(changes, changes[1:]) if _days(a, b) > 0]
         avg = round(sum(gaps) / len(gaps)) if gaps else None
         last = changes[-1] if changes else ""
         lv = levels.get(dev) or {}
+        if lv.get("pct") is None:
+            # nothing reports this one: its latest typed-in level stands in
+            typed = [h for h in hist.get(dev, []) if h["Provider"] == "manual"]
+            if typed:
+                lv = {"pct": int(typed[-1]["Pct"]), "provider": "manual",
+                      "at": typed[-1]["Time"][:10]}
         next_due = ((dt.date.fromisoformat(last) + dt.timedelta(days=avg)).isoformat()
                     if last and avg else "")
         label = str(lv.get("label", "") or "")
@@ -256,7 +333,9 @@ def summarize(devices, log_rows, history_rows, levels, today=None, thresholds=No
             "trend": [{"t": h["Time"], "pct": int(h["Pct"])} for h in hist.get(dev, [])[-60:]
                       if h["Pct"].isdigit()],
             "forecast": forecast(hist.get(dev, []), last,
-                                 thresholds.get(dev) or FORECAST_AT, dt.date.fromisoformat(today)),
+                                 thresholds.get(dev) or FORECAST_AT, dt.date.fromisoformat(today),
+                                 window=90 if dev in reported else MANUAL_WINDOW),
+            "cycles": cycles(entries, hist.get(dev, []), today),
         })
     return sorted(out, key=lambda s: (s["pct"] is None, s["pct"] if s["pct"] is not None else 0,
                                       s["device"].lower()))

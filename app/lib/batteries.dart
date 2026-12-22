@@ -175,6 +175,26 @@ String batteryForecastText(Map s) {
       '${f['per_month'] != null ? ' (falling ~${f['per_month']} points a month)' : ''}';
 }
 
+/// One line per battery, newest first, from [s]['cycles'] ({from, to, days,
+/// event, battery, ongoing, per_month}): "2026-12-21 charged · 30 days so
+/// far · ~12.5 pts/month". Shrinking days or a faster drain from one to the
+/// next is a pack wearing out.
+List<String> batteryCycleLines(Map s) {
+  final c = s['cycles'];
+  if (c is! List) return const [];
+  return [
+    for (final x in c.reversed.whereType<Map>())
+      [
+        '${x['from'] ?? ''} ${x['event'] ?? ''}',
+        x['ongoing'] == true
+            ? '${x['days']} day${x['days'] == 1 ? '' : 's'} so far'
+            : 'lasted ${x['days']} day${x['days'] == 1 ? '' : 's'}',
+        if (x['per_month'] != null) '~${x['per_month']} pts/month',
+        if ('${x['battery'] ?? ''}'.isNotEmpty) '${x['battery']}',
+      ].join(' · '),
+  ];
+}
+
 /// When to expect the next change: the forecast date ("~2027-05-24"), else
 /// the average gap's next_due, else ''.
 String batteryNextText(Map s) {
@@ -495,6 +515,17 @@ class _BatteriesTabState extends State<BatteriesTab> {
             if (batteryForecastText(s).isNotEmpty)
               _kv('Forecast', batteryForecastText(s)),
             _kv('Reported by', '${s['provider'] ?? ''}'),
+            if (batteryCycleLines(s).isNotEmpty) ...[
+              const SizedBox(height: 12),
+              const Text('Each battery',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              for (final l in batteryCycleLines(s))
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Text(l, style: const TextStyle(fontSize: 12.5)),
+                ),
+            ],
             const SizedBox(height: 12),
             FutureBuilder<List<LevelReading>>(
               future: readings,
