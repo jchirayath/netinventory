@@ -984,3 +984,55 @@ class TestAgent(_ServerCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReminders(unittest.TestCase):
+    """A change coming due, and a nudge to log a level for a hand-tracked device."""
+    def summaries(self, today):
+        log = []
+        # door sensor: changed every ~90 days, no levels at all
+        for d in ("2026-01-10", "2026-04-10", "2026-07-09"):
+            battery.add_entry(log, "Door Sensor", "replaced", d, "CR2450")
+        # keypad: hand-tracked levels; its pack changed, then one check
+        battery.add_entry(log, "Keypad", "replaced", "2026-07-01")
+        battery.add_entry(log, "Keypad", "checked", "2026-07-02", level="98")
+        # a lock that reports its own level: never nudged
+        hist = [{"Time": "2026-07-01T10:00:00", "Device": "Lock", "Provider": "tuya",
+                 "Level": "90", "Pct": "90"}]
+        return battery.summarize(["Lock"], log, hist, {"Lock": {"pct": 90, "provider": "tuya"}},
+                                 today=today)
+
+    def test_due_a_week_ahead_and_check_after_a_month(self):
+        r = battery.reminders(self.summaries("2026-07-20"), "2026-07-20")
+        self.assertEqual(r, [])                            # nothing yet
+        r = {x["kind"]: x for x in battery.reminders(self.summaries("2026-08-01"), "2026-08-01")}
+        self.assertEqual(set(r), {"check"})                # 30 days since the 98%
+        self.assertEqual((r["check"]["device"], r["check"]["key"]),
+                         ("Keypad", "check:Keypad:2026-07-02"))
+        self.assertIn("98% on 2026-07-02", r["check"]["message"])
+        r = battery.reminders(self.summaries("2026-10-01"), "2026-10-01")
+        due = [x for x in r if x["kind"] == "due"][0]
+        self.assertEqual((due["device"], due["key"]), ("Door Sensor", "due:Door Sensor:2026-07-09"))
+        self.assertIn("in 6 days", due["message"])
+        self.assertIn("CR2450", due["message"])
+        self.assertNotIn("Lock", {x["device"] for x in r})
+
+    def test_a_forecast_covers_it_instead(self):
+        s = self.summaries("2026-10-01")
+        for x in s:
+            x["forecast"] = {"date": "2026-10-20"}
+        self.assertEqual([x["kind"] for x in battery.reminders(s, "2026-10-01")], ["check"])
+
+    def test_each_occasion_is_sent_once(self):
+        import netinv
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(netinv, "MONITOR_STATE", os.path.join(d, "state.json")), \
+                mock.patch.object(netinv, "api_batteries",
+                                  lambda: {"devices": self.summaries("2026-10-01")}), \
+                mock.patch.object(netinv, "send_email") as mail:
+            first = netinv.battery_reminders(do_email=True, today="2026-10-01")
+            again = netinv.battery_reminders(do_email=True, today="2026-10-02")
+        self.assertEqual(sorted(x["kind"] for x in first), ["check", "due"])
+        self.assertEqual(again, [])
+        self.assertEqual(mail.call_count, 2)

@@ -359,6 +359,54 @@ def summarize(devices, log_rows, history_rows, levels, today=None, thresholds=No
                                  thresholds.get(dev) or FORECAST_AT, dt.date.fromisoformat(today),
                                  window=90 if dev in reported else MANUAL_WINDOW),
             "cycles": cycles(entries, hist.get(dev, []), today),
+            # nothing reports it: its levels are typed in (the MyQ keypad)
+            "hand_tracked": dev not in reported and any(
+                h["Provider"] == "manual" for h in hist.get(dev, [])),
+            "last_level": max((h["Time"][:10] for h in hist.get(dev, [])
+                               if h["Provider"] == "manual"), default=""),
         })
     return sorted(out, key=lambda s: (s["pct"] is None, s["pct"] if s["pct"] is not None else 0,
                                       s["device"].lower()))
+
+
+DUE_AHEAD_DAYS = 7        # remind this long before a change is due
+CHECK_EVERY_DAYS = 30     # ask for a typed-in level this often
+
+
+def reminders(summaries, today, ahead=DUE_AHEAD_DAYS, check_every=CHECK_EVERY_DAYS):
+    """Reminders worth sending today: [{key, device, kind, title, message}].
+    kind 'due': its changes come every ~N days and the next is within
+    `ahead` days (or overdue), for devices with no level forecast (that one
+    warns on its own: netinv.forecast_alerts). kind 'check': a device whose
+    levels are typed in has had none logged (nor a change) for check_every
+    days. `key` names the occasion, so each is sent once: the same change
+    or the same last reading never reminds twice."""
+    t = dt.date.fromisoformat(today)
+    out = []
+    for s in summaries:
+        dev = s["device"]
+        if s.get("next_due") and not s.get("forecast"):
+            left = (dt.date.fromisoformat(s["next_due"]) - t).days
+            if left <= ahead:
+                when = (f"in {left} day{'s' if left != 1 else ''}" if left > 0
+                        else "today" if left == 0 else f"{-left} days ago")
+                out.append({
+                    "key": f"due:{dev}:{s['last_changed']}", "device": dev, "kind": "due",
+                    "title": f"netinventory: {dev} battery change due {s['next_due']}",
+                    "message": (f"{dev}'s battery was last changed {s['last_changed']}; it is "
+                                f"changed about every {s['avg_days']} days, so the next is due "
+                                f"{when} ({s['next_due']})."
+                                + (f" It takes {s['battery']}." if s.get("battery") else "")
+                                + " Log it on the Batteries page when you change it.")})
+        if s.get("hand_tracked"):
+            anchor = max(s.get("last_level") or "", s.get("last_changed") or "")
+            if anchor and (t - dt.date.fromisoformat(anchor)).days >= check_every:
+                lvl = (f"its last level was {s['pct']}% on {s['at']}" if s.get("pct") is not None
+                       else f"nothing has been logged since {anchor}")
+                out.append({
+                    "key": f"check:{dev}:{anchor}", "device": dev, "kind": "check",
+                    "title": f"netinventory: time to check {dev}'s battery",
+                    "message": (f"Nothing reports {dev}'s battery, and {lvl}. Look at its level "
+                                f"in its app and log it as 'checked' on the Batteries page, so "
+                                f"its drain and next change can be worked out.")})
+    return out
