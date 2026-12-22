@@ -312,8 +312,12 @@ def summarize(devices, log_rows, history_rows, levels, today=None, thresholds=No
         last = changes[-1] if changes else ""
         lv = levels.get(dev) or {}
         if lv.get("pct") is None:
-            # nothing reports this one: its latest typed-in level stands in
-            typed = [h for h in hist.get(dev, []) if h["Provider"] == "manual"]
+            # nothing reports this one: its latest typed-in level stands in,
+            # but only one of the battery fitted now: a level from before the
+            # last change says nothing about the new one, so it stays unknown
+            fitted = max((_starts(r) for r in entries if r["Event"] in CHANGES), default="")
+            typed = [h for h in hist.get(dev, [])
+                     if h["Provider"] == "manual" and h["Time"] >= fitted]
             if typed:
                 lv = {"pct": int(typed[-1]["Pct"]), "provider": "manual",
                       "at": typed[-1]["Time"][:10]}
