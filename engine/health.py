@@ -38,6 +38,19 @@ KINDS = {"gateway": "network", "scan": "network", "mdns": "network", "ssdp": "ne
          "ha-presence": "people", "email": "system"}
 
 
+def parent(src):
+    """The source that records src: each Home Assistant integration
+    (ha/<integration>) is read by the ha-presence pass, so it runs, idles
+    and is turned off with it."""
+    return "ha-presence" if src.startswith("ha/") else src
+
+
+def label(src):
+    if src.startswith("ha/"):
+        return "Home Assistant: " + LABELS.get(src[3:], src[3:].replace("_", " "))
+    return LABELS.get(src, src)
+
+
 def _now(now=None):
     return (now or dt.datetime.now()).replace(microsecond=0)
 
@@ -107,13 +120,13 @@ def summary(path, now=None, off=None):
             continue
         state = s.get("state", "ok")
         tried = _parse(s.get("last_try"))
-        idle_h = IDLE_AFTER.get(src, IDLE_AFTER_H)
-        if src in off:
-            state = off[src]
+        idle_h = IDLE_AFTER.get(parent(src), IDLE_AFTER_H)
+        if src in off or parent(src) in off:
+            state = off.get(src) or off[parent(src)]
         elif state == "ok" and tried and (now - tried).total_seconds() > idle_h * 3600:
             state = "idle"
-        out.append({"source": src, "label": LABELS.get(src, src), "state": state,
-                    "kind": KINDS.get(src, "cloud"),
+        out.append({"source": src, "label": label(src), "state": state,
+                    "kind": KINDS.get(parent(src), "cloud"),
                     "last_ok": s.get("last_ok", ""), "last_try": s.get("last_try", ""),
                     "failing_since": s.get("failing_since", ""),
                     "message": s.get("message", ""), "count": s.get("count")})
@@ -129,13 +142,13 @@ def due_alerts(path, now=None, after_h=None, off=()):
     d = load(path)
     due = []
     for src, s in d.items():
-        if src in off or not isinstance(s, dict) or s.get("deleted"):
+        if src in off or parent(src) in off or not isinstance(s, dict) or s.get("deleted"):
             continue
         since = _parse(s.get("failing_since")) if isinstance(s, dict) else None
         wait = after_h if after_h is not None else ALERT_AFTER.get(src, ALERT_AFTER_H)
         if since and not s.get("alerted") and (now - since).total_seconds() >= wait * 3600:
             s["alerted"] = _iso(now)
-            due.append({"source": src, "label": LABELS.get(src, src),
+            due.append({"source": src, "label": label(src),
                         "failing_since": s["failing_since"], "message": s.get("message", ""),
                         "last_ok": s.get("last_ok", "")})
     if due:

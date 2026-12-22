@@ -2194,10 +2194,14 @@ def ha_presence_pass():
     if c is None:
         return None
     try:
-        states, = connectors.ha_call(c, [{"type": "get_states"}], timeout=30)
+        states, ents, devs, areas = connectors.ha_call(
+            c, [{"type": "get_states"}, {"type": "config/entity_registry/list"},
+                {"type": "config/device_registry/list"}, {"type": "config/area_registry/list"}],
+            timeout=30)
     except Exception as e:  # noqa: BLE001
         source_ok("ha-presence", False, message=str(e))
         return None
+    devices, integrations = connectors.ha_devices(states, ents, devs, areas)
 
     def local(s):
         try:
@@ -2213,7 +2217,9 @@ def ha_presence_pass():
                 "state": s.get("state", ""), "changed": local(s.get("last_changed")),
                 "updated": local(s.get("last_updated"))}
     import status
-    status._save(HA_PRESENCE, {"at": now_stamp().replace(" ", "T"), "trackers": trackers})
+    status._save(HA_PRESENCE, {"at": now_stamp().replace(" ", "T"), "trackers": trackers,
+                               "devices": devices, "integrations": integrations})
+    ha_integration_health(integrations)
     cut = (dt.datetime.now() - dt.timedelta(days=3)).isoformat()
     stuck = sorted(n for n, t in trackers.items() if t["updated"] and t["updated"] < cut)
     source_ok("ha-presence", True, count=len(trackers), message=(
@@ -2222,6 +2228,40 @@ def ha_presence_pass():
         + (": open the Home Assistant app on that phone and set its location access to "
            "Always (and Background App Refresh on)" if stuck else "")))
     return trackers
+
+
+def ha_integration_health(integrations):
+    """Each Home Assistant integration as a source on the Status page
+    (ha/<integration>): failing when every one of its entities is
+    unavailable (an expired cloud token, a dead stick), so it alerts like
+    any other source after a day; ok with a count of what is down when only
+    some are (an unplugged Echo). Integrations gone from HA are forgotten."""
+    import health
+    for name, n in integrations.items():
+        down = n["unavailable"]
+        msg = (f"all {n['entities']} entities unavailable in Home Assistant: check the "
+               f"integration in Settings > Devices & services" if down == n["entities"]
+               else f"{down} of {n['entities']} entities unavailable" if down else "")
+        source_ok(f"ha/{name}", down < n["entities"], count=n["devices"], message=msg)
+    for src in health.load(SOURCE_HEALTH):
+        if src.startswith("ha/") and src[3:] not in integrations:
+            health.forget(SOURCE_HEALTH, src)
+
+
+def ha_device_info(mac="", name=""):
+    """Home Assistant's record of one device (ha_presence.json), by MAC,
+    else by name: maker, model, firmware, the hub it is behind, whether HA
+    can reach it. None when HA doesn't know it."""
+    import home
+    import status
+    devs = status.load_json(HA_PRESENCE).get("devices") or []
+    if mac:
+        hit = next((d for d in devs if d.get("mac") == mac), None)
+        if hit:
+            return hit
+    key = home.same_name(name or "").lower()
+    hits = [d for d in devs if key and home.same_name(d.get("name", "")).lower() == key]
+    return max(hits, key=lambda d: bool(d.get("available")), default=None)   # the live copy
 
 
 def people_follow_rename(old, new):
@@ -2280,6 +2320,7 @@ def api_history(mac, days=30, now=None, master=None):
                   "visits": len(visits), "median_visit_s": median},
         "events": [{k: r.get(k, "") for k in ("Timestamp", "Event", "IP", "Source")}
                    for r in reversed(events[-300:])],
+        "ha": ha_device_info(mac, row.get("Device") or ""),
     }
 
 
@@ -3440,6 +3481,8 @@ def check_node(src):
     if src == "email":
         node = mail_route()[1]
         return node or NODE              # each sends its own: the copy asked
+    import health
+    src = health.parent(src)             # ha/<integration>: the ha-presence pass reads it
     return "scanner" if src in SCANNER_CHECKS else sources.runner(src, path=SOURCES_CSV)
 
 
@@ -4207,7 +4250,8 @@ def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
         import connectors
         readings = connectors.batteries(report=source_ok)
         meta["cloud_at"] = monitor._iso(now)
-        print(f"  monitors: {len(readings)} battery reading(s) from the clouds")
+        print(f"  monitors: {sum(not r.get('presence') for r in readings)} battery reading(s) "
+              f"from the clouds")
     home_rows = home.load_home(HOME_CSV)
     before = {k: dict(v.get("battery") or {}) for k, v in state.items() if k != "_meta"}
     alerts = monitor.run(mons, master, state, readings, home_rows=home_rows, now=now,
@@ -4891,7 +4935,8 @@ def cmd_monitor(args):
         return
     if act == "batteries":
         import connectors
-        readings = connectors.batteries(report=source_ok)
+        # online-only Home Assistant devices carry no battery: not listed here
+        readings = [r for r in connectors.batteries(report=source_ok) if not r.get("presence")]
         for rd in sorted(readings, key=lambda r: (r["pct"] if r["pct"] is not None else 999)):
             pct = f"{rd['pct']}%" if rd["pct"] is not None else "?"
             print(f"  {pct:>5}  {rd['provider']:6} {rd['name'][:34]:34} {str(rd['level'])[:8]:8} "
@@ -4904,7 +4949,8 @@ def cmd_monitor(args):
         import home
         master = load_master()
         print("  asking the clouds for battery levels…")
-        rows = monitor.suggest(master, connectors.batteries(report=source_ok), mons,
+        rows = monitor.suggest(master, [r for r in connectors.batteries(report=source_ok)
+                                        if not r.get("presence")], mons,
                                home.load_home(HOME_CSV), local_macs())
         if not rows:
             print("  nothing new to suggest")
@@ -7778,7 +7824,8 @@ function seenAt(s){if(!s)return '';
 
 # The device dialog (details + online history), shared by the Devices and
 # Rooms pages: needs <dialog id=hv><div id=hvb></div></dialog>, esc() and seenAt().
-_HISTORY_CSS = r"""dialog#hv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
+_HISTORY_CSS = r"""#hv .haoff{color:var(--weak);font-weight:600}
+dialog#hv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
 #hv .hd{display:flex;gap:10px;align-items:flex-start;padding:14px 16px 10px;border-bottom:1px solid var(--line);
  position:sticky;top:0;background:var(--surface);z-index:1}
 #hv .hd .t{flex:1;min-width:0}
@@ -7870,16 +7917,19 @@ async function showHistory(info,mac){
   `<span class="mc${m==mac?' on':''}" data-mac="${esc(m)}">${esc(m)}</span>`).join('')}</div>`:'';
  hvb.innerHTML=head+`<div class=bd>${facts?`<dl class=facts>${facts}</dl>`:''}`+
   (info.board?`<dl class=facts id=hved><dt>Room</dt><dd><span class=dim>…</span></dd></dl>`:'')+
-  (info.device?`<dl class=facts><dt>Owner</dt><dd id=hvown><span class=dim>…</span></dd></dl>`:'')+`${pick}`+
+  (info.device?`<dl class=facts><dt>Owner</dt><dd id=hvown><span class=dim>…</span></dd></dl>`:'')+
+  `<div id=hvha></div>${pick}`+
   `<div id=hvh><div class=none>${mac?'loading…':esc(info.nomac||'No network address of its own, so no online history.')}</div></div></div>`;
  if(!hv.open)hv.showModal();hvx.onclick=()=>hv.close();
  hvb.querySelectorAll('.macs .mc').forEach(c=>c.onclick=()=>showHistory(info,c.dataset.mac));
  if(info.board)deviceEditor(info);
  if(info.device)ownerPicker(info);
- if(!mac)return;
+ if(!mac){if(info.title)fetch('api/ha-device?name='+encodeURIComponent(info.device||info.title))
+  .then(r=>r.ok?r.json():{}).then(j=>haBlock(j.ha)).catch(()=>{});return}
  const box=document.getElementById('hvh');
  let h;try{const r=await fetch('api/history?mac='+encodeURIComponent(mac));if(!r.ok)throw r.status;h=await r.json()}
  catch(e){box.innerHTML='<div class=none>History is kept on the home dashboard; it isn’t in this copy.</div>';return}
+ haBlock(h.ha);
  const st=h.stats;
  const tiles=[['Online, '+h.days+' days',st.online_pct+'%'],['Visits',st.visits],
   ['Typical visit',dur(st.median_visit_s==null?null:st.median_visit_s*1000)],
@@ -7890,6 +7940,16 @@ async function showHistory(info,mac){
   `<h3>Online, last ${h.days} days</h3>${timeline(h)}`+
   (h.signal&&h.signal.length>1?`<h3>Wi-Fi signal, last ${h.days} days</h3>${signalChart(h)}`:'')+
   `<h3>Events</h3>${eventsTable(h)}`}
+// What Home Assistant knows about it: maker, model, firmware, the hub it is
+// reached through, and whether HA can reach it now (the only online signal
+// for a Zigbee, Bluetooth or cloud device with no network address).
+function haBlock(d){const box=document.getElementById('hvha');if(!box||!d)return;
+ const reach=d.available?'reachable':`<span class=haoff>unavailable</span>${d.changed?' since '+esc(seenAt(d.changed)||d.changed.slice(0,16)):''}`;
+ const rows=[['Maker / model',[d.manufacturer,d.model].filter(Boolean).map(esc).join(' · ')],
+  ['Firmware',esc([d.firmware,d.hardware&&'hw '+d.hardware].filter(Boolean).join(' · '))],
+  ['Connected via',esc(d.via)],
+  ['Home Assistant',`${reach} · ${esc(d.integration)}`+(d.unavailable&&d.available?` · ${d.unavailable} of ${d.entities} entities unavailable`:'')]];
+ box.innerHTML=`<dl class=facts>${rows.filter(r=>r[1]).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>`}
 // Its name, room, type and app (the Rooms board's own calls): editors change them here.
 async function deviceEditor(info){const box=document.getElementById('hved');if(!box)return;
  let G;try{const r=await fetch('api/board');if(!r.ok)throw r.status;G=await r.json()}catch(e){box.remove();return}
@@ -8696,6 +8756,13 @@ def make_server(args):
                 from urllib.parse import parse_qs, urlparse
                 dev = (parse_qs(urlparse(self.path).query).get("device") or [""])[0]
                 _send(self, 200, _json.dumps(api_battery(dev)).encode(), "application/json")
+                return
+            if path == "/api/ha-device":
+                from urllib.parse import parse_qs, urlparse
+                q = parse_qs(urlparse(self.path).query)
+                d = ha_device_info(norm_mac((q.get("mac") or [""])[0]) if q.get("mac") else "",
+                                   (q.get("name") or [""])[0])
+                _send(self, 200, _json.dumps({"ha": d}).encode(), "application/json")
                 return
             if path == "/api/history":
                 from urllib.parse import parse_qs, urlparse
@@ -9516,7 +9583,7 @@ def cmd_source(args):
             if st == "paused":
                 st = "paused until " + rows[s]["PausedUntil"].replace("T", " ")[:16]
             h = hl.get(s) or {}
-            print(f"  {health.LABELS.get(s, s)[:26]:26} {s:12} {st:24} "
+            print(f"  {health.label(s)[:26]:26} {s:12} {st:24} "
                   f"{sources.runner(s, rows.get(s)):8} {h.get('state', '-'):8} "
                   + (rows.get(s, {}).get("Note") or ""))
         return
