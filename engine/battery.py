@@ -38,6 +38,8 @@ EDITABLE = ("Date", "Device", "Event", "Battery", "Level", "Notes")
 # A jump this big, from this low or lower, means fresh batteries.
 JUMP, FROM_AT_MOST = 40, 50
 LABEL_FROM_AT_MOST = 10        # a word label counts only from 'low' / 'critical' / 'empty'
+LABEL_TO_AT_LEAST = 90         # ... and only up to the top one ('high' / 'full')
+BOUNCE_DAYS = 14               # back to a level it showed this recently: a wobble
 
 
 def now_iso():
@@ -136,14 +138,30 @@ def _numeric(r):
 def _replaced(old, new):
     """A rise big enough to mean new batteries. Only within one provider (a
     switch from HA's 30% to Tuya's 'high' is not a replacement), and from a
-    word label (Flume high/medium/low, Blink ok/low) only when it climbs from
-    the bottom one: those labels wobble across a boundary, and medium -> high
-    is a 50-point 'rise' that nobody made."""
+    word label (Flume high/medium/low, Tuya low/middle/high, Blink ok/low)
+    only when it climbs from the bottom one to the top one: those labels
+    wobble across a boundary, so medium -> high, or a door sensor flipping
+    low -> middle and back, is a 40-50 point 'rise' that nobody made. Fresh
+    batteries read 'high'."""
     if old.get("provider", "") != new.get("provider", ""):
         return False
     if old["pct"] > FROM_AT_MOST or new["pct"] - old["pct"] < JUMP:
         return False
-    return (_numeric(old) and _numeric(new)) or old["pct"] <= LABEL_FROM_AT_MOST
+    return (_numeric(old) and _numeric(new)) or (
+        old["pct"] <= LABEL_FROM_AT_MOST and new["pct"] >= LABEL_TO_AT_LEAST)
+
+
+def _bounce(history_rows, dev, new, now):
+    """The device read this level (or higher) within BOUNCE_DAYS: the drop
+    in between was a wobble of the reading, not a battery that ran down and
+    was replaced (batteries don't go from full to flat in two weeks)."""
+    try:
+        since = (dt.datetime.fromisoformat(now) - dt.timedelta(days=BOUNCE_DAYS)).isoformat()
+    except ValueError:
+        return False
+    return any(h["Device"] == dev and h.get("Provider", "") == new.get("provider", "")
+               and since <= h["Time"] < now and str(h.get("Pct", "")).isdigit()
+               and int(h["Pct"]) >= new["pct"] for h in history_rows)
 
 
 def record_levels(log_rows, history_rows, before, after, now=None):
@@ -161,11 +179,12 @@ def record_levels(log_rows, history_rows, before, after, now=None):
         old = (before.get(dev) or {}).get("pct")
         if old == b["pct"] and dev in known:
             continue
+        bounce = _bounce(history_rows, dev, b, now)
         h = {"Time": now, "Device": dev, "Provider": b.get("provider", ""),
              "Level": str(b.get("label") or b["pct"]), "Pct": str(b["pct"])}
         history_rows.append(h)
         new_hist.append(h)
-        if old is not None and _replaced(before.get(dev) or {}, b):
+        if old is not None and not bounce and _replaced(before.get(dev) or {}, b):
             new_log.append(add_entry(
                 log_rows, dev, "replaced", now[:10], level=str(b["pct"]),
                 notes=f"detected: {b.get('provider', '')} level rose from {old}% to {b['pct']}%",
