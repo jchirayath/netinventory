@@ -2987,6 +2987,7 @@ def cmd_watch(args):
         if n % 30 == 1:                      # about hourly: forecasts move slowly
             try:
                 forecast_alerts(do_email=args.email, do_notify=args.notify)
+                battery_reminders(do_email=args.email, do_notify=args.notify)
             except (OSError, ValueError) as e:
                 warn(f"battery forecast: {e}")
         if PEOPLE_NOTIFY and not blind and not merge.partial:
@@ -4509,6 +4510,32 @@ def forecast_alerts(do_email=False, do_notify=False, ahead_days=7):
             notify(title, msg)
         if do_email:
             send_email(title, msg)
+    return due
+
+
+def battery_reminders(do_email=False, do_notify=False, today=None):
+    """Battery reminders (battery.reminders): a change coming due for a
+    device with no level forecast, and a nudge to log a level for one whose
+    levels are typed in. Each occasion is sent once: what was last sent per
+    device and kind is kept in the monitors' state."""
+    import battery
+    import monitor
+    today = today or dt.date.today().isoformat()
+    state = monitor.load_state(MONITOR_STATE)
+    told = state.setdefault("_meta", {}).setdefault("reminders_told", {})
+    due = [r for r in battery.reminders(api_batteries()["devices"], today)
+           if told.get(f"{r['kind']}:{r['device']}") != r["key"]]
+    if not due:
+        return []
+    for r in due:
+        told[f"{r['kind']}:{r['device']}"] = r["key"]
+    monitor.save_state(MONITOR_STATE, state)
+    for r in due:
+        log(f"alert {r['title']}")
+        if do_notify:
+            notify(r["title"], r["message"])
+        if do_email:
+            send_email(r["title"], r["message"])
     return due
 
 
