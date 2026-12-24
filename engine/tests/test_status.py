@@ -205,6 +205,75 @@ class _Files(_Tmp):
             self.addCleanup(m.stop)
 
 
+class TestHaRooms(_Files):
+    """ha_rooms_pass: netinventory's rooms -> Home Assistant's areas."""
+    def run_pass(self, refuse=False):
+        import home
+        master = {"1": {"MAC": "AA:00:00:00:00:01", "Device": "Desk Lamp", "Hostname": ""},
+                  "2": {"MAC": "AA:00:00:00:00:02", "Device": "Fridge Plug", "Hostname": ""},
+                  "3": {"MAC": "AA:00:00:00:00:03", "Device": "Phone", "Hostname": ""},
+                  "4": {"MAC": "AA:00:00:00:00:04", "Device": "Hall Light", "Hostname": ""}}
+
+        def h(dev, room, name=""):
+            r = {k: "" for k in home.HOME_FIELDS}
+            r.update(Device=dev, Room=room, Name=name)
+            return r
+        rows = [h("Desk Lamp", "Den", name="Den Desk Lamp"), h("Fridge Plug", "Kitchen"),
+                h("Phone", "Roaming"), h("Hall Light", "TODO")]
+        devices = [{"id": "d1", "name": "Desk Lamp", "mac": "AA:00:00:00:00:01", "area_id": ""},
+                   {"id": "d2", "name": "Fridge Plug", "mac": "AA:00:00:00:00:02", "area_id": "lr"},
+                   {"id": "d3", "name": "Phone", "mac": "AA:00:00:00:00:03", "area_id": ""},
+                   {"id": "d4", "name": "Hall Light", "mac": "AA:00:00:00:00:04", "area_id": "lr"},
+                   {"id": "d5", "name": "Zigbee Bulb", "mac": "", "area_id": "lr"}]
+        areas = {"k1": "kitchen", "lr": "Living Room"}           # case differs: still Kitchen
+        calls = []
+
+        def ha_call(c, msgs, **kw):
+            calls.extend(msgs)
+            if msgs[0]["type"] == "config/area_registry/create":
+                return [{"name": m["name"], "area_id": m["name"].lower()} for m in msgs]
+            if refuse:
+                raise RuntimeError("Unauthorized")
+            return [{}]
+        with mock.patch("connectors.creds", return_value={"url": "x", "token": "t"}), \
+                mock.patch("connectors.ha_registry", return_value=(devices, areas)), \
+                mock.patch("connectors.ha_call", side_effect=ha_call), \
+                mock.patch.object(netinv, "load_master", return_value=master), \
+                mock.patch("home.load_home", return_value=rows), \
+                mock.patch("home.load_rooms", return_value=[]), \
+                mock.patch.object(netinv, "log"):
+            moved = netinv.ha_rooms_pass()
+        return moved, calls, health.load(netinv.SOURCE_HEALTH)["ha-rooms"]
+
+    def test_moves_matched_devices_creates_areas_never_renames(self):
+        moved, calls, h = self.run_pass()
+        self.assertEqual(moved, 2)
+        self.assertEqual([m for m in calls if m["type"] == "config/area_registry/create"],
+                         [{"type": "config/area_registry/create", "name": "Den"}])
+        updates = {m["device_id"]: m for m in calls
+                   if m["type"] == "config/device_registry/update"}
+        # Den created for d1, d2 to the existing Kitchen; no Name ever pushed;
+        # Roaming, TODO and the unmatched Zigbee bulb are left alone
+        self.assertEqual(updates, {
+            "d1": {"type": "config/device_registry/update", "device_id": "d1", "area_id": "den"},
+            "d2": {"type": "config/device_registry/update", "device_id": "d2", "area_id": "k1"}})
+        self.assertEqual(h["state"], "ok")
+        self.assertIn("moved 2 device(s)", h["message"])
+        self.assertIn("created area(s) Den", h["message"])
+
+    def test_refused_change_is_a_failing_source(self):
+        moved, _, h = self.run_pass(refuse=True)
+        self.assertEqual(moved, 0)
+        self.assertEqual(h["state"], "failing")
+        self.assertIn("admin", h["message"])
+
+    def test_no_ha_setup_is_none_and_reads_nothing(self):
+        with mock.patch("connectors.creds", return_value=None), \
+                mock.patch("connectors.ha_registry") as reg:
+            self.assertIsNone(netinv.ha_rooms_pass())
+        reg.assert_not_called()
+
+
 class TestRefresh(_Files):
     def test_requests_are_run_once_and_star_reads_everything(self):
         netinv.request_refresh("tuya", "alex@example.com")

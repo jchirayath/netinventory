@@ -47,6 +47,8 @@ VOICE_APPS = {"google", "alexa", "apple"}
 APPS = {"ha", "smartthings"} | VOICE_APPS
 
 TODO = "TODO"
+# Rooms that say a device has no fixed place: never pushed to an app's rooms.
+UNPLACED = ("roaming",)
 MAX_NAME = 30
 RESERVED = {"alexa", "google", "echo", "group", "scene", "all", "everything"}
 # Brands that must not appear in a canonical Name (they belong in Description).
@@ -884,7 +886,8 @@ def ha_push_plan(devices, areas, master_rows, home, rooms=()):
     devices ha_match() links. Only chosen values are pushed: no Name, no
     rename; no Room, no area change. An HA area named after one of the room's
     rooms.csv Aliases counts as that room ('Study' for Office). area_id is
-    None when HA has no area for the room yet.
+    None when HA has no area for the room yet. A room in UNPLACED (Roaming:
+    phones, laptops) is no place in the house, so it is never pushed.
     devices: [{id, name, mac, area_id}]; areas: {id: name}."""
     match = ha_match(devices, master_rows)
     rows = {h["Device"]: h for h in home if h["Device"]}
@@ -896,7 +899,8 @@ def ha_push_plan(devices, areas, master_rows, home, rooms=()):
         if not h:
             continue
         name = h["Name"] if h["Name"] and h["Name"] != d["name"] else None
-        room = h["Room"] if h["Room"] and h["Room"] != TODO else ""
+        room = h["Room"] if h["Room"] and h["Room"] != TODO \
+            and h["Room"].lower() not in UNPLACED else ""
         known = [room.lower()] + aliases.get(room.lower(), []) if room else []
         area = room if room and areas.get(d["area_id"], "").lower() not in known else None
         area_id = next((area_ids[k] for k in known if k in area_ids), None) if area else None

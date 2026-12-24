@@ -848,7 +848,7 @@ monitors and `battery_history.csv`.
 
 | Provider | Credentials | Yields | Batteries | Match |
 |---|---|---|---|---|
-| **ha** (Home Assistant) | URL + long-lived access token | device names; MAC where HA's device registry has one. `home push --to ha` sets names and areas | every battery entity, whatever integration feeds it (SmartThings, Zigbee, Z-Wave…), + online | direct / name |
+| **ha** (Home Assistant) | URL + long-lived access token | device names; MAC where HA's device registry has one. `home push --to ha` sets names and areas, and the **ha-rooms** source keeps every matched device in its netinventory room (below) | every battery entity, whatever integration feeds it (SmartThings, Zigbee, Z-Wave…), + online | direct / name |
 | **tuya** / SmartLife | Tuya IoT Cloud project → Access ID/Secret + region | name + MAC + IP. `home push --to tuya --rooms-only` | level or low/ok + online | direct |
 | **blink** | account email/password (+ 2FA) | camera and doorbell names, model, MAC + IP where Blink reports them; `blink-locate` learns the rest | ok/low, signal bars, online (camera and its sync module), last check-in | by MAC / IP / reference |
 | **flume** | API client id + secret (portal.flumewater.com) + login | bridge and sensor | sensor battery + connected | reference |
@@ -860,6 +860,17 @@ monitors and `battery_history.csv`.
 | **kasa** | none: local protocol on port 9999, always on | app name + MAC + IP | — | direct |
 | **apple** | Apple ID + app-specific password | device roster (name + model) | — | reference¹ |
 | Bluetooth | none: this Mac's passive scan (`pip install bleak`) | — | Govee thermometers' battery; presence for `ble` monitors | `Match ble=` |
+
+**Home Assistant rooms (ha-rooms).** netinventory decides each device's room
+(home.csv's Room, edited on net.aspl.net) and Home Assistant follows. Every
+`ha_rooms_every` (default 10m) the copy the Sources page runs it on (the Pi)
+puts each HA device it can match (MAC, or a unique name) in that room's area,
+creating the area if HA has none; an area named after one of the room's
+rooms.csv Aliases counts as the room. Rooms only, never names: renames stay
+`home push --to ha`. A matched device moved to another area in HA is moved
+back at the next pass, so change its room in netinventory instead. Devices
+netinventory can't match, and rooms that are blank, TODO or Roaming, are
+left as they are in HA. Writing areas needs an admin user's token.
 
 ² Govee devices answer a LAN scan (UDP 4001/4002) only with **LAN Control** switched
 on per device in the Govee app; others are matched by a MAC guessed from the device id,

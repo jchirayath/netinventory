@@ -219,6 +219,14 @@ class TestHaPushPlan(unittest.TestCase):
                            "old_area": "", "area": "Garage", "area_id": None}])
 
 
+class TestHaPushRoaming(unittest.TestCase):
+    def test_roaming_is_no_place_so_never_pushed(self):
+        master = [{"MAC": "AA:00:00:00:00:01", "Device": "Phone"}]
+        rows = [row(Device="Phone", Name="", Room="Roaming")]
+        devices = [{"id": "p", "name": "Phone", "mac": "AA:00:00:00:00:01", "area_id": ""}]
+        self.assertEqual(home.ha_push_plan(devices, {}, master, rows), [])
+
+
 class TestHaAreaAliases(unittest.TestCase):
     def test_alias_named_area_counts_as_the_room(self):
         master = [{"MAC": "AA:00:00:00:00:01", "Device": "Desk Lamp"},

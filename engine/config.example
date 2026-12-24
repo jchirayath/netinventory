@@ -51,3 +51,5 @@ monitor_cloud_every = 1h
 # public_url = https://net.example.org
 # How often watch reads Home Assistant's companion-app phone trackers
 # ha_presence_every = 5m
+# How often netinventory's rooms are pushed to Home Assistant's areas (ha-rooms)
+# ha_rooms_every = 10m

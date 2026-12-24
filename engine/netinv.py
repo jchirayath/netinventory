@@ -166,6 +166,9 @@ CODE_CHECK = _on(_cfg("code_check", "NETINV_CODE_CHECK", "yes"))
 PUBLIC_URL = _cfg("public_url", "NETINV_PUBLIC_URL", "").rstrip("/")
 # Home Assistant's phone trackers (companion app) help say who's home.
 HA_PRESENCE_EVERY = _cfg("ha_presence_every", "NETINV_HA_PRESENCE_EVERY", "5m")
+# netinventory rooms -> Home Assistant areas (the ha-rooms source); a pass
+# with nothing to change is two registry reads and no writes.
+HA_ROOMS_EVERY = _cfg("ha_rooms_every", "NETINV_HA_ROOMS_EVERY", "10m")
 # ssh identity for the sync target (e.g. ~/.ssh/homehub_ed25519), and whether
 # this copy is the scanner whose scan data and monitor state the target shows.
 SYNC_KEY = _cfg("sync_key", "NETINV_SYNC_KEY", "")
@@ -2230,6 +2233,47 @@ def ha_presence_pass():
     return trackers
 
 
+def ha_rooms_pass():
+    """netinventory's rooms -> Home Assistant's areas (the ha-rooms source).
+
+    netinventory is where a device's room is decided (home.csv, edited on
+    net.aspl.net), and Home Assistant follows: every device HA has that
+    ha_match() links to a home.csv row with a Room is put in that room's
+    area, creating the area if HA has none (an area named after one of the
+    room's rooms.csv Aliases counts). Rooms only, never names. A device
+    netinventory can't match, or whose Room is blank, TODO or Roaming, is
+    left as it is in HA, so a room set by hand in HA stays for those; for a
+    matched device, a different area set in HA is moved back at the next
+    pass. Returns the number of devices moved, None when HA isn't set up
+    or can't be read."""
+    import connectors
+    import home
+    c = connectors.creds("ha")
+    if c is None:
+        return None
+    try:
+        devices, areas = connectors.ha_registry(c)
+    except Exception as e:  # noqa: BLE001
+        source_ok("ha-rooms", False, message=str(e)[:300])
+        return None
+    master = load_master().values()
+    plan = home.ha_push_plan(devices, areas, master,
+                             home.load_home(HOME_CSV), home.load_rooms(ROOMS_CSV))
+    plan = [{**p, "name": None} for p in plan if p["area"]]
+    done = failed = 0
+    made = []
+    if plan:
+        done, failed, made = ha_apply_plan(c, plan, create_areas=True,
+                                           say=lambda s: log("ha rooms:" + s[1:]))
+    matched = len(home.ha_match(devices, master))
+    source_ok("ha-rooms", not failed, count=matched, message="; ".join(
+        ([f"moved {done} device(s) to their netinventory room"] if done else [])
+        + ([f"created area(s) {', '.join(made)}"] if made else [])
+        + ([f"{failed} change(s) refused by Home Assistant (does this copy's token "
+            "belong to an admin?)"] if failed else [])))
+    return done
+
+
 # Home Assistant integrations whose devices netinventory also reads by
 # itself: while that source works, HA losing them is not an outage.
 HA_READ_DIRECTLY = {"govee_ble": "ble"}
@@ -3206,6 +3250,9 @@ def housekeeping(clocks, *, blind=False, do_email=False, do_notify=False, once=F
                 warn(f"battery backfill: {e}")
     if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0) and src_here("ha-presence"):
         ha_presence_pass()
+    if not blind and due("ha-rooms", monitor.parse_duration(HA_ROOMS_EVERY) or 0) \
+            and src_here("ha-rooms"):
+        ha_rooms_pass()
     outbox_pass()                        # mail waiting for this copy to send
     if not once:
         push_requests_pass()             # previews and pushes asked of this copy
@@ -3265,6 +3312,10 @@ def node_pass(clocks, on_change=None):
             elif src == "ha-presence":
                 if due("ha", monitor.parse_duration(HA_PRESENCE_EVERY) or 0):
                     ha_presence_pass()
+                    wrote = True
+            elif src == "ha-rooms":
+                if due("ha-rooms", monitor.parse_duration(HA_ROOMS_EVERY) or 0):
+                    ha_rooms_pass()
                     wrote = True
             elif src == "traffic":
                 if due("traffic", monitor.parse_duration(TRAFFIC_EVERY) or 0) \
@@ -3490,7 +3541,8 @@ def remote_gateway_pass(master, applied):
 # poll anyway.
 def refreshable(src):
     import connectors
-    return src in ("gateway", "sync", "code", "internet", "backup", "ha-presence", "ble",
+    return src in ("gateway", "sync", "code", "internet", "backup", "ha-presence", "ha-rooms",
+                   "ble",
                    "traffic", "kasa", "email") \
         or src in connectors.BATTERY_READERS or src in connectors.DISCOVERERS
 
@@ -3542,6 +3594,10 @@ def refresh_source(src, master=None):
         if ha_presence_pass() is None and connectors.creds("ha") is None:
             source_ok("ha-presence", False,
                       message=f"Home Assistant isn't set up on {node_label(NODE)}")
+    elif src == "ha-rooms":
+        if ha_rooms_pass() is None and connectors.creds("ha") is None:
+            source_ok("ha-rooms", False,
+                      message=f"Home Assistant isn't set up on {node_label(NODE)}")
     elif NODE != "scanner":
         collect_source(src)            # on the website: checked there (check_public_url)
     elif src == "gateway":
@@ -3576,7 +3632,8 @@ def refresh_source(src, master=None):
 GATEWAY_FIELDS = [("user", False, "Gateway admin user (usually admin)"),
                   ("password", True, "Gateway admin password")]
 # The sources that need no account, in the page's order.
-BUILTIN_ORDER = ("gateway", "mdns", "ssdp", "ble", "internet", "ha-presence", "kasa", "traffic")
+BUILTIN_ORDER = ("gateway", "mdns", "ssdp", "ble", "internet", "ha-presence", "ha-rooms",
+                 "kasa", "traffic")
 # Login tokens a provider caches next to its credentials (copied with them).
 # Login tokens a provider caches next to its credentials (connectors.token_path),
 # copied with them under these (older) names.
@@ -5645,6 +5702,49 @@ def _push_smartthings_rooms(args, master, rows):
         sys.exit(1)
 
 
+def ha_apply_plan(c, plan, create_areas=False, dry_run=False, say=print):
+    """Carry out a home.ha_push_plan() in Home Assistant: each device's
+    name_by_user and area_id. With create_areas, an area HA lacks is created
+    first (not in a dry run); without it, that area change is skipped.
+    Returns (done, failed, created area names)."""
+    import connectors
+    missing = sorted({p["area"] for p in plan if p["area"] and not p["area_id"]})
+    made = []
+    if missing and create_areas and not dry_run:
+        res = connectors.ha_call(c, [{"type": "config/area_registry/create", "name": a}
+                                     for a in missing])
+        new_ids = {m["name"].lower(): m["area_id"] for m in res}
+        for p in plan:
+            if p["area"] and not p["area_id"]:
+                p["area_id"] = new_ids.get(p["area"].lower())
+        made = [m["name"] for m in res]
+    done = failed = 0
+    for p in plan:
+        change = {}
+        if p["name"]:
+            change["name_by_user"] = p["name"]
+        if p["area"] and (p["area_id"] or (create_areas and dry_run)):
+            change["area_id"] = p["area_id"]
+        if not change:
+            continue
+        what = f"'{p['old']}': " + ", ".join(
+            ([f"name -> '{p['name']}'"] if "name_by_user" in change else [])
+            + ([f"area '{p['old_area'] or '-'}' -> '{p['area']}'"] if "area_id" in change else []))
+        if dry_run:
+            say(f"  would set {what}")
+            done += 1
+            continue
+        try:
+            connectors.ha_call(c, [{"type": "config/device_registry/update",
+                                    "device_id": p["id"], **change}])
+            say(f"  ok   {what}")
+            done += 1
+        except Exception as e:  # noqa: BLE001
+            say(f"  FAIL {what}: {e}")
+            failed += 1
+    return done, failed, made
+
+
 def _push_ha(args, master, rows):
     """`home push --to ha`: set each matched device's name and area in Home
     Assistant (and so in Google/Alexa/Apple Home through HA's integrations)."""
@@ -5668,38 +5768,10 @@ def _push_ha(args, master, rows):
     if missing and not args.create_areas:
         print(f"  no HA area yet for: {', '.join(missing)} "
               "(add --create-areas to create them; those area changes are skipped)")
-    if missing and args.create_areas and not args.dry_run:
-        made = connectors.ha_call(c, [{"type": "config/area_registry/create", "name": a}
-                                      for a in missing])
-        new_ids = {m["name"].lower(): m["area_id"] for m in made}
-        for p in plan:
-            if p["area"] and not p["area_id"]:
-                p["area_id"] = new_ids.get(p["area"].lower())
-        print(f"  created {len(made)} HA area(s): {', '.join(missing)}")
-    done = failed = 0
-    for p in plan:
-        change = {}
-        if p["name"]:
-            change["name_by_user"] = p["name"]
-        if p["area"] and (p["area_id"] or (args.create_areas and args.dry_run)):
-            change["area_id"] = p["area_id"]
-        if not change:
-            continue
-        what = f"'{p['old']}': " + ", ".join(
-            ([f"name -> '{p['name']}'"] if "name_by_user" in change else [])
-            + ([f"area '{p['old_area'] or '-'}' -> '{p['area']}'"] if "area_id" in change else []))
-        if args.dry_run:
-            print(f"  would set {what}")
-            done += 1
-            continue
-        try:
-            connectors.ha_call(c, [{"type": "config/device_registry/update",
-                                    "device_id": p["id"], **change}])
-            print(f"  ok   {what}")
-            done += 1
-        except Exception as e:  # noqa: BLE001
-            print(f"  FAIL {what}: {e}")
-            failed += 1
+    done, failed, made = ha_apply_plan(c, plan, create_areas=args.create_areas,
+                                       dry_run=args.dry_run, say=print)
+    if made:
+        print(f"  created {len(made)} HA area(s): {', '.join(made)}")
     matched = home.ha_match(devices, master.values())
     by_mac = sum(1 for d in devices if d["id"] in matched and d["mac"])
     print(f"  ha: {done} {'to change' if args.dry_run else 'changed'}, {failed} failed; "
