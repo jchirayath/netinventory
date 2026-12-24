@@ -2263,8 +2263,12 @@ def ha_rooms_pass():
     done = failed = 0
     made = []
     if plan:
-        done, failed, made = ha_apply_plan(c, plan, create_areas=True,
-                                           say=lambda s: log("ha rooms:" + s[1:]))
+        try:          # creating an area can fail as a whole: record it, never raise
+            done, failed, made = ha_apply_plan(c, plan, create_areas=True,
+                                               say=lambda s: log("ha rooms:" + s[1:]))
+        except Exception as e:  # noqa: BLE001
+            source_ok("ha-rooms", False, message=f"creating an area: {e}"[:300])
+            return None
     matched = len(home.ha_match(devices, master))
     source_ok("ha-rooms", not failed, count=matched, message="; ".join(
         ([f"moved {done} device(s) to their netinventory room"] if done else [])

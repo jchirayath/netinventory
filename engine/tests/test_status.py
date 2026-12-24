@@ -267,6 +267,22 @@ class TestHaRooms(_Files):
         self.assertEqual(h["state"], "failing")
         self.assertIn("admin", h["message"])
 
+    def test_failed_area_create_is_recorded_not_raised(self):
+        with mock.patch("connectors.creds", return_value={"url": "x", "token": "t"}), \
+                mock.patch("connectors.ha_registry", return_value=(
+                    [{"id": "d1", "name": "Lamp", "mac": "AA:00:00:00:00:01", "area_id": ""}], {})), \
+                mock.patch("connectors.ha_call", side_effect=RuntimeError("Unauthorized")), \
+                mock.patch.object(netinv, "load_master", return_value={
+                    "1": {"MAC": "AA:00:00:00:00:01", "Device": "Lamp", "Hostname": ""}}), \
+                mock.patch("home.load_home", return_value=[
+                    {**{k: "" for k in __import__("home").HOME_FIELDS}, "Device": "Lamp",
+                     "Room": "Den"}]), \
+                mock.patch("home.load_rooms", return_value=[]):
+            self.assertIsNone(netinv.ha_rooms_pass())
+        h = health.load(netinv.SOURCE_HEALTH)["ha-rooms"]
+        self.assertEqual(h["state"], "failing")
+        self.assertIn("Unauthorized", h["message"])
+
     def test_no_ha_setup_is_none_and_reads_nothing(self):
         with mock.patch("connectors.creds", return_value=None), \
                 mock.patch("connectors.ha_registry") as reg:
