@@ -45,17 +45,19 @@ NODE_LABELS = {"scanner": "the Mac", "hub": "the Pi", "web": "the website"}
 FIXED = ("scan", "mdns", "ssdp")
 # Read from the home network (a LAN address, multicast, the radio, the
 # gateway's admin page, or the home connection itself).
-LAN_ONLY = ("gateway", "kasa", "ble", "internet", "ha", "ha-presence", "traffic")
+LAN_ONLY = ("gateway", "kasa", "ble", "internet", "ha", "ha-presence", "ha-rooms", "traffic")
 # Python libraries a source needs beyond the standard library.
 REQUIRES = {"tuya": ["tinytuya"], "wyze": ["wyze_sdk"], "blink": ["blinkpy", "aiohttp"],
-            "ha": ["aiohttp"], "ha-presence": ["aiohttp"], "ble": ["bleak"]}
+            "ha": ["aiohttp"], "ha-presence": ["aiohttp"], "ha-rooms": ["aiohttp"],
+            "ble": ["bleak"]}
 LIBS = sorted({m for v in REQUIRES.values() for m in v})
 # A reading from another node older than this is ignored (hours): a source
 # that stopped there shouldn't keep feeding old levels to the monitors.
 RESULT_MAX_AGE_H = 6
 
 # Sources that run without an account: they can be turned off, not set up.
-BUILTIN = ("gateway", "mdns", "ssdp", "ble", "internet", "ha-presence", "kasa", "traffic")
+BUILTIN = ("gateway", "mdns", "ssdp", "ble", "internet", "ha-presence", "ha-rooms", "kasa",
+           "traffic")
 # What each one is, for the page.
 ABOUT = {
     "gateway": "Signal strength and band per device, read from the Xfinity gateway's admin page.",
@@ -64,6 +66,8 @@ ABOUT = {
     "ble": "Battery levels this Mac hears over Bluetooth (Govee sensors).",
     "internet": "A connection check every scan and a download speed test every few hours.",
     "ha-presence": "Who is home, from the Home Assistant app's location on each phone.",
+    "ha-rooms": "Puts each device in its netinventory room in Home Assistant (areas), "
+                "every 10 minutes. Rooms only, never names.",
     "kasa": "TP-Link Kasa plugs found on the LAN (names and renames); no account.",
     "traffic": "A packet capture every hour or so: who talks to whom, and what looks wrong.",
     "email": "Sends the alerts. Runs on picks one copy to send them all (the others hand "

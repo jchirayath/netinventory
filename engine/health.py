@@ -18,7 +18,7 @@ IDLE_AFTER_H = 48
 # Sources read every poll go quiet much sooner when something upstream
 # breaks: on net.aspl.net a scan with no news for 20 minutes means the Mac,
 # its sync to the Pi or the Pi's agent has stopped.
-IDLE_AFTER = {"scan": 1 / 3, "internet": 1 / 3, "sync": 1, "ha-presence": 1,
+IDLE_AFTER = {"scan": 1 / 3, "internet": 1 / 3, "sync": 1, "ha-presence": 1, "ha-rooms": 1,
               "code": 3, "backup": 30}
 # Some failures matter within the hour, not the day.
 ALERT_AFTER = {"sync": 1, "backup": 48}
@@ -31,11 +31,12 @@ LABELS = {"gateway": "Xfinity gateway", "scan": "Network scan", "mdns": "mDNS",
           "waterguru": "WaterGuru", "wyze": "Wyze", "apple": "Apple (iCloud)",
           "sync": "Sync to the Pi", "code": "Code version", "backup": "Backups",
           "internet": "Internet", "ha-presence": "Home Assistant phones",
+          "ha-rooms": "Home Assistant rooms",
           "email": "Email alerts"}
 # What each source is for, on the Status page.
 KINDS = {"gateway": "network", "scan": "network", "mdns": "network", "ssdp": "network",
          "sync": "system", "code": "system", "backup": "system", "internet": "system",
-         "ha-presence": "people", "email": "system"}
+         "ha-presence": "people", "ha-rooms": "system", "email": "system"}
 
 
 def parent(src):
