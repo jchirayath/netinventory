@@ -2020,11 +2020,31 @@ def board_last_seen(board, master):
     return board
 
 
+def home_by_mac(master):
+    """{MAC: (home name, room)} from the Rooms board (home.board), so every
+    page calls a device what the Rooms and Batteries pages call it."""
+    import home
+    out = {}
+    try:
+        b = home.board(list(master.values()), home.load_rooms(ROOMS_CSV), home.load_home(HOME_CSV),
+                       home.load_types(TYPES_CSV), home.load_apps(APPS_CSV))
+    except Exception as e:  # noqa: BLE001  (a bad home.csv must not take Devices down)
+        warn(f"home names for devices: {e}")
+        return out
+    for d in b.get("devices", []):
+        room = "" if d.get("room") in ("", home.TODO) else d.get("room", "")
+        for mac in d.get("macs") or []:
+            out[mac.upper()] = (d.get("name") or "", room)
+    return out
+
+
 def api_devices(master):
-    """Inventory as a list of JSON-ready dicts (sorted by IP)."""
+    """Inventory as a list of JSON-ready dicts (sorted by IP). home_name and
+    room: what the Rooms board calls the device and where it is."""
     out = []
     events = last_event_times()
     drops = drops_7d()
+    homes = home_by_mac(master)
     for r in sorted(master.values(), key=lambda x: ip_key(x["IP"])):
         d = {k: r.get(k, "") for k in FIELDS}
         d["last_seen_at"] = last_seen_at(r, events)
@@ -2036,6 +2056,7 @@ def api_devices(master):
         d["rssi"] = rssi
         d["signal"] = signal_class(rssi)
         d["guest"] = is_guest(r)
+        d["home_name"], d["room"] = homes.get(r["MAC"].upper(), ("", ""))
         out.append(d)
     return out
 
@@ -4635,8 +4656,9 @@ def api_batteries():
     # even when nothing reports the level, like the U-Bolt; log its changes by hand).
     devices = [d for d, m in mons.items()
                if m["BatteryBelow"] or d in levels or details[d]["type"] == "lock"]
+    limits = battery_thresholds(mons)
     summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels,
-                                  thresholds=battery_thresholds(mons))
+                                  thresholds=limits)
     state = monitor.load_state(MONITOR_STATE)
     added = (state.get("_meta") or {}).get("auto_tracked") or {}
     week_ago = (dt.datetime.now() - dt.timedelta(days=7)).isoformat(timespec="seconds")
@@ -4647,6 +4669,7 @@ def api_batteries():
         s.update(battery_status(s["device"], mons.get(s["device"]), state))
         # tracked by itself this week (auto_track_batteries): the page marks it new
         s["new"] = added.get(s["device"], "") if added.get(s["device"], "") >= week_ago else ""
+        s["threshold"] = limits.get(s["device"]) or monitor.DEFAULT_BATTERY
     return {"devices": summaries,
             "log": sorted(log, key=lambda r: (r["Date"], r["Updated"]), reverse=True),
             "events": list(battery.EVENTS),
@@ -6371,6 +6394,7 @@ header.top .thm{background:none;border:1px solid var(--line);border-radius:6px;c
  font:12px system-ui;padding:1px 7px}
 header.top .thm:hover{color:var(--accent);border-color:var(--accent)}
 nav.tabs a{color:var(--muted);text-decoration:none;padding:6px 11px;border-radius:7px}
+nav.tabs .sep{width:1px;align-self:stretch;margin:5px 6px;background:var(--line)}
 nav.tabs a:hover{color:var(--text);background:var(--surface)}
 nav.tabs a.on{color:var(--accent);background:rgba(45,212,191,.12)}
 nav.tabs .nb{display:inline-block;min-width:16px;margin-left:5px;padding:0 5px;border-radius:8px;background:var(--weak);color:#fff;font-size:11px;line-height:16px;text-align:center;font-weight:600}
@@ -6408,10 +6432,14 @@ code{background:var(--surface-2);color:var(--accent-soft)}
 ::selection{background:rgba(45,212,191,.3)}
 """
 
-_PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"), ("people", "people", "People"),
-              ("batteries", "batteries", "Batteries"), ("traffic", "traffic", "Traffic"),
-              ("sources", "sources", "Sources"), ("status", "status", "Status"),
-              ("help", "help", "Help"))
+# The everyday pages first, then (after a divider) how the data is gathered.
+# The app's bottom bar keeps the same order.
+_PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"),
+              ("batteries", "batteries", "Batteries"), ("people", "people", "People"),
+              ("traffic", "traffic", "Traffic"), ("sources", "sources", "Sources"),
+              ("status", "status", "Status"), ("help", "help", "Help"))
+_TABS_DIVIDER_BEFORE = "traffic"
+_TAB_BADGES = {"status": "navbad", "batteries": "navbat"}
 
 
 def render_page(page, active, writable=False, ro_note=None):
@@ -6421,14 +6449,19 @@ def render_page(page, active, writable=False, ro_note=None):
     from urllib.parse import quote
     icon = ('<link rel=icon href="data:image/svg+xml,'
             + quote(_logo(32), safe=" =:/") + '">')
-    tabs = "".join(f'<a href="{href}"' + (' class=on aria-current=page' if key == active else '')
-                   + f'>{label}' + ('<span class=nb id=navbad hidden></span>' if key == "status" else '')
+    tabs = "".join(('<span class=sep aria-hidden=true></span>' if key == _TABS_DIVIDER_BEFORE else '')
+                   + f'<a href="{href}"' + (' class=on aria-current=page' if key == active else '')
+                   + f'>{label}'
+                   + (f'<span class=nb id={_TAB_BADGES[key]} hidden></span>' if key in _TAB_BADGES else '')
                    + '</a>' for key, href, label in _PAGE_TABS)
-    # The Status tab counts the sources failing or out of date, on every page.
-    badge = ("<script>(async()=>{try{const H=await (await fetch('api/health')).json();"
-             "const n=H.filter(h=>h.state=='failing'||h.state=='idle').length,b=document.getElementById('navbad');"
-             "if(n&&b){b.textContent=n;b.title=n+' data source'+(n>1?'s':'')+' failing or out of date';"
-             "b.hidden=false}}catch(e){}})()</script>")
+    # On every page: Status counts the sources failing or out of date,
+    # Batteries the tracked devices at or below their low level.
+    badge = ("<script>(()=>{const put=(id,n,t)=>{const b=document.getElementById(id);"
+             "if(n&&b){b.textContent=n;b.title=t;b.hidden=false}};"
+             "fetch('api/health').then(r=>r.json()).then(H=>{const n=H.filter(h=>h.state=='failing'||h.state=='idle').length;"
+             "put('navbad',n,n+' data source'+(n>1?'s':'')+' failing or out of date')}).catch(()=>{});"
+             "fetch('api/batteries').then(r=>r.json()).then(B=>{const n=(B.devices||[]).filter(s=>s.tracked&&s.pct!=null&&s.pct<=(s.threshold||20)).length;"
+             "put('navbat',n,n+' batter'+(n>1?'ies':'y')+' low')}).catch(()=>{})})()</script>")
     # which code this copy runs, on every page (Status explains the rest)
     import html as _h
     ver = _h.escape(running_version() or "")
@@ -6491,8 +6524,9 @@ tr.grp{cursor:pointer;font-weight:600;background:var(--surface-2)!important}
 tr.grp:hover td{background:var(--hover)}
 tr.grp .roll{font-weight:400;color:var(--muted);margin-left:10px}
 .caret{display:inline-block;width:12px}
-tr.weak td{box-shadow:inset 3px 0 var(--weak)}
+tr.weak td:first-child{box-shadow:inset 3px 0 var(--weak)}
 tr.dim td{color:var(--faint)}
+.nn{color:var(--faint);font-size:11.5px;margin-left:4px}
 .pill{background:var(--surface-2);border-radius:8px;padding:1px 6px;font-size:12px}
 .edit{cursor:pointer;opacity:.35;margin-left:6px}.edit:hover{opacity:1}
 .forget{cursor:pointer;margin-left:8px;font-size:.85em;color:var(--faint);text-decoration:underline dotted}.forget:hover{color:inherit}
@@ -6536,7 +6570,7 @@ __THEME__</style>
 <div class=amt id=amt aria-live=polite>Point at an address, or tab to the map and use the arrow keys.</div>
 </details>
 <div class=bar>
- <input id=q placeholder="search all fields…">
+ <input id=q type=search placeholder="Search devices…" aria-label="Search devices">
  <label>Group <select id=gb>
   <option value="">(none)</option><option value="band">Band</option>
   <option value="category">Category</option><option value="Status">Status</option>
@@ -6557,7 +6591,8 @@ __AUTHJS__
 const COLS=[
  {k:'Status',l:'Status',t:'status'},
  {k:'IP',l:'IP',t:'ip'},
- {k:'Device',l:'Device',t:'text',g:d=>d.Device||d.Hostname||''},
+ {k:'Device',l:'Device',t:'text',g:d=>d.home_name||d.Device||d.Hostname||''},
+ {k:'room',l:'Room',t:'enum'},
  {k:'category',l:'Category',t:'enum'},
  {k:'band',l:'Band',t:'enum'},
  {k:'signal',l:'Signal',t:'sig'},
@@ -6581,11 +6616,13 @@ function sig(d){if(d.rssi==null)return '<span class=dim>—</span>';
 function dot(s){const c=s=='online'?'#34d399':(s=='defunct'?'#64748b':'#fbbf24');
  return `<span class=dot style=background:${c}></span>`}
 function cmp1(a,b,c){
- if(c.t=='ip')return ipn(a.IP)-ipn(b.IP);
+ if(c.t=='ip')return (!a.IP)-(!b.IP)||ipn(a.IP)-ipn(b.IP);
  if(c.t=='num')return (+val(a,c)||0)-(+val(b,c)||0);
  const x=(''+ (val(a,c)||'')).toLowerCase(),y=(''+ (val(b,c)||'')).toLowerCase();
  return x<y?-1:x>y?1:0}
 function cmp(a,b){
+ // gone devices sink below the live ones, unless sorting by status itself
+ if(!ST.sorts.some(s=>s.k=='Status')){const z=(a.Status=='defunct')-(b.Status=='defunct');if(z)return z}
  for(const s of ST.sorts){const c=COLS.find(x=>x.k==s.k);
   if(c.t=='sig'){const x=a.rssi,y=b.rssi;
    if(x==null&&y==null){}else if(x==null)return 1;else if(y==null)return -1;
@@ -6616,8 +6653,13 @@ function cell(d,c){
  if(c.t=='sig')return sig(d);
  if(c.t=='mac')return `<span class=pill>${esc(d.MAC)}</span>`;
  if(c.k=='LastSeen')return `<span title="${esc(d.last_seen_at||d.LastSeen||'')}">${esc(seen(d))}</span>`;
- if(c.k=='Device'){const base=d.Device?esc(d.Device):`<i>${esc(d.Hostname||'—')}</i>`;
-  return base+(WRITABLE?` <span class=edit title="rename" data-mac="${esc(d.MAC)}">&#9998;</span>`:'')}
+ if(c.k=='Device'){
+  // the Rooms board's name first (what every page calls it), the network's after it
+  const nm=d.home_name||d.Device,base=nm?esc(nm):`<i>${esc(d.Hostname||'—')}</i>`,
+   net=d.home_name&&d.Device&&d.home_name.toLowerCase()!=d.Device.toLowerCase()?
+    ` <span class=nn title="its name on the network">${esc(d.Device)}</span>`:'';
+  return base+net+(WRITABLE?` <span class=edit title="rename" data-mac="${esc(d.MAC)}">&#9998;</span>`:'')}
+ if(c.k=='room')return d.room?esc(d.room):'<span class=dim>—</span>';
  return esc(val(d,c))}
 function rowHtml(d,ev){
  const cls=[d.signal=='weak'?'weak':'',d.Status!='online'?'dim':'',ev?'ev':''].filter(Boolean).join(' ');
@@ -6753,8 +6795,8 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Link failed: '+(e.error||r.status));b.disabled=false;return}
     await load();loadPairs()}catch(e){alert('Link failed: '+e);b.disabled=false}}})}
 function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
- showHistory({title:d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',board:d.Device||'mac:'+mac,
-  meta:[d.MAC,d.IP,d.Vendor,d.category],macs:[mac]})}
+ showHistory({title:d.home_name||d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',board:d.Device||'mac:'+mac,
+  meta:[d.home_name&&d.Device&&d.home_name!=d.Device?'on the network: '+d.Device:'',d.room,d.MAC,d.IP,d.Vendor,d.category].filter(Boolean),macs:[mac]})}
 const onDeviceChange=()=>load();
 // ---- the address map: the home /24 at a glance ----
 let ALERTS=new Set();
@@ -6833,7 +6875,7 @@ __THEME__</style>
 <h1>People</h1><div id=sum>loading…</div>
 <p class=ro id=ro hidden>Read-only: start with <code>netinv serve --allow-write</code> to assign devices.</p>
 <form class=newp id=newp hidden><input id=np placeholder="person's name" maxlength=40>
- <select id=nd></select><button class=btn type=submit>Add person</button></form>
+ <select id=nd></select><button class="btn pri" type=submit>Add person</button></form>
 <div class=people id=pp></div>
 <dialog id=hv><div id=hvb></div></dialog>
 <script>
@@ -6923,7 +6965,7 @@ const WRITABLE=__WRITABLE__;
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 __AUTHJS__
 let S=null,busy={};
-const GROUPS=[['network','Home network'],['cloud','Integrations'],['people','People'],['system','System']];
+const GROUPS=[['network','Home network'],['cloud','Integrations'],['people','Presence (for People)'],['system','System']];
 const when=s=>s?seenAt(s):'never';
 function line(h){
  if(h.state=='off')return 'Turned off on the Sources page';
@@ -6945,7 +6987,7 @@ function internet(I){
   `<div class=mut>since ${esc(when(I.since))} · checked ${esc(when(I.checked))}</div>`+
   `<p>${I.uptime_pct}% up over ${I.days} days`+(I.down_minutes?` · down ${I.down_minutes} min in all`:'')+`</p>`+
   (I.outages.length?'<table><tr><th>Outage</th><th>Lasted</th></tr>'+I.outages.slice(0,12).map(o=>
-   `<tr><td>${esc(o.start.replace('T',' ').slice(0,16))}</td><td>${o.end?o.minutes+' min':'still down'}</td></tr>`).join('')+'</table>'
+   `<tr><td title="${esc(o.start)}">${esc(seenAt(o.start.slice(0,19)))}</td><td>${o.end?o.minutes+' min':'still down'}</td></tr>`).join('')+'</table>'
    :'<div class=mut>No outages in that time.</div>')+
   (sp.length?`<p style="margin:10px 0 0">Download speed: <b>${I.speed_last[1]} Mbit/s</b> <span class=mut>(${esc(when(I.speed_last[0]))})</span></p>`+
    `<div class=sp title="each bar is one test">${sp.slice(-60).map(s=>`<i style="height:${Math.round(s[1]*100/mx)}%" title="${esc(s[0].replace('T',' ').slice(0,16))}: ${s[1]} Mbit/s"></i>`).join('')}</div>`
@@ -7050,7 +7092,7 @@ __THEME__</style>
 <li><b>Turn off / Pause</b> stops a source for everyone; <b>Check now</b> reads it at once on the copy that runs it.</li>
 <li>What a source finds on any copy reaches all of them within minutes, so this page, Status and the phone app show the same thing wherever you look.</li></ul></details>
 <h2>Where sources run</h2><div class=nodes id=nodes></div>
-<div class=bar style="margin-top:12px"><input id=q type=search placeholder="Filter sources" aria-label="Filter sources">
+<div class=bar style="margin-top:12px"><input id=q type=search placeholder="Search sources…" aria-label="Search sources">
 <span class=seg id=show><button class="btn on" data-show=all>All</button><button class=btn data-show=on>On</button>
 <button class=btn data-show=off>Off or paused</button><button class=btn data-show=new>Not set up</button></span></div>
 <div id=list></div>
@@ -7459,7 +7501,7 @@ __THEME__</style>
 <div id=ro class=ro style=display:none>Read-only: start with
  <code>netinv serve --allow-write</code> to move devices.</div>
 <div class=bar>
- <input id=q placeholder="filter devices…">
+ <input id=q type=search placeholder="Search devices…" aria-label="Search devices">
  <span class=seg><a class=btn id=byroom href="#room">By room</a><a class=btn id=bytype href="#type">By type</a><a class=btn id=byapp href="#app">By app</a></span>
  <select id=froom title="filter by room"></select><select id=ftype title="filter by type"></select><select id=fapp title="filter by app"></select>
  <button class=btn id=fclear type=button style=display:none>Clear filters</button>
@@ -7467,7 +7509,7 @@ __THEME__</style>
  <a class=btn href="sync" title="push these names and rooms to Tuya, Kasa, Home Assistant or SmartThings">Sync to apps…</a>
  <form id=addf style="display:flex;gap:6px;margin:0">
   <input id=newroom placeholder="new room name" maxlength=40>
-  <button class=btn id=add type=submit>+ Room</button>
+  <button class="btn pri" id=add type=submit>+ Room</button>
  </form>
 </div>
 <div id=msg class=ro style=display:none></div>
@@ -7486,7 +7528,7 @@ let B={rooms:[],types:[],apps:[],devices:[]},Q='';
 // list it (Home Assistant, SmartThings) show it too, so one device can sit
 // in several app columns. Dragging to an app column sets its app.
 const mode=()=>({'#type':'type','#app':'app'})[location.hash]||'room';
-const tyLabel=t=>t=='TODO'?'TODO (no type)':t.replace('_',' ');
+const tyLabel=t=>t=='TODO'?'No type':t.replace('_',' ');
 const appOf=k=>B.apps.find(a=>a.key==k);
 const appLabel=k=>k?(appOf(k)||{label:k}).label:'No app';
 const colsOf=d=>mode()=='room'?[B.rooms.includes(d.room)?d.room:'']
@@ -7517,7 +7559,7 @@ function fillSelect(sel,key,opts){
  sel.value=F[key];sel.classList.toggle('on',F[key]!='*')}
 function syncFilters(){
  fillSelect(froom,'room',[['*','All rooms'],['','Unassigned'],...B.rooms.map(r=>[r,r])]);
- fillSelect(ftype,'type',[['*','All types'],['TODO','TODO (no type)'],...B.types.map(t=>[t,tyLabel(t)])]);
+ fillSelect(ftype,'type',[['*','All types'],['TODO','No type'],...B.types.map(t=>[t,tyLabel(t)])]);
  fillSelect(fapp,'app',[['*','All apps'],['','No app'],...B.apps.map(a=>[a.key,a.label])]);
  fclear.style.display=filtering()?'':'none'}
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
@@ -7526,7 +7568,7 @@ const color=s=>s=='online'?'#34d399':(s=='offline'?'#fbbf24':'#64748b');
 function card(d,col){
  const todo=!d.type||d.type=='TODO';
  // The type badge is the type picker: click it to set the type.
- const ty=`<span class="ty${todo?' todo':''}"${WRITABLE?' title="set type"':''}>${todo?'TODO':esc(d.type.replace('_',' '))}</span>`;
+ const ty=`<span class="ty${todo?' todo':''}"${WRITABLE?' title="set type"':''}>${todo?'set type':esc(d.type.replace('_',' '))}</span>`;
  const ls=d.status!='online'&&d.last_seen_at?'last seen '+seenAt(d.last_seen_at):'';
  const tip=[d.unnamed?'unnamed: right-click to name':'',d.name&&d.device&&d.name!=d.device?d.device:'',
   d.seen_as,d.vendor,d.ip,...d.macs,ls].filter(Boolean).join(' · ');
@@ -8045,6 +8087,13 @@ function seenAt(s){if(!s)return '';
  if(dd==0)return 'today'+hm;if(dd==1)return 'yesterday'+hm;
  return t.toLocaleDateString(undefined,{month:'short',day:'numeric'})+
   (t.getFullYear()!=n.getFullYear()?' '+t.getFullYear():'')+hm+(dd<60?` (${dd}d ago)`:'')}
+// A day, past or coming ('2027-09-19' -> 'Sep 19 2027', 'today', 'tomorrow'),
+// for dates with no time of day: battery changes and when one is due.
+function dayAt(s){if(!s)return '';s=String(s).slice(0,10);
+ const t=new Date(s+'T00:00:00'),n=new Date();if(isNaN(t))return s;
+ const dd=Math.round((new Date(n.getFullYear(),n.getMonth(),n.getDate())-t)/864e5);
+ if(dd==0)return 'today';if(dd==1)return 'yesterday';if(dd==-1)return 'tomorrow';
+ return t.toLocaleDateString(undefined,{month:'short',day:'numeric'})+(t.getFullYear()!=n.getFullYear()?' '+t.getFullYear():'')}
 """
 
 # The device dialog (details + online history), shared by the Devices and
@@ -8288,10 +8337,16 @@ svg.spark{vertical-align:middle}
 tr.grp td{background:var(--surface-2);font-weight:600;cursor:pointer}
 tr.grp .roll{font-weight:400;color:var(--muted);margin-left:10px}
 tr[data-dev]{cursor:pointer}
-dialog#dv{border:1px solid var(--line);border-radius:10px;padding:14px 16px;width:min(46rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
-dialog#dv::backdrop{background:rgba(0,0,0,.25)}
-#dv .hd{display:flex;gap:8px;align-items:flex-start}
+/* the same dialog as a device's on Devices and Rooms (_HISTORY_CSS #hv) */
+dialog#dv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-height:calc(100vh - 48px)}
+#dv .hd{display:flex;gap:8px;align-items:flex-start;padding:14px 16px 10px;border-bottom:1px solid var(--line);
+ position:sticky;top:0;background:var(--surface);z-index:1}
 #dv .hd b{font-size:1.05rem}
+#dv .x{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:2px 6px}
+#dv .x:hover{color:var(--text)}#dv .x:focus-visible{outline:2px solid var(--accent);border-radius:6px}
+#dv .bd{padding:12px 16px 16px}
+.new{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent);border-radius:8px;padding:0 6px;font-size:11px;font-weight:600;margin-left:6px}
+.cta{color:var(--accent-soft);cursor:pointer;text-decoration:underline dotted}
 #dv dl{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:.6rem 0}
 #dv dt{color:var(--muted)}#dv dd{margin:0}
 #dv svg.chart{width:100%;height:130px;display:block}
@@ -8299,9 +8354,8 @@ dialog#dv::backdrop{background:rgba(0,0,0,.25)}
 @media (max-width:600px){body{margin:.6rem}th,td{padding:4px 5px}}
 __THEME__</style>
 <h1>Batteries</h1><div id=sum>loading…</div>
-<p class=ro style="margin:0 0 .5rem">Click a device for its level history and every battery change.</p>
 <div class=bar>
- <input id=q placeholder="search devices, rooms, notes…" style="width:16rem">
+ <input id=q type=search placeholder="Search batteries…" aria-label="Search batteries" style="width:16rem">
  <label>Group <select id=gb><option value="">(none)</option><option value=room>Room</option>
   <option value=type>Type</option><option value=app_label>App</option></select></label>
  <span class=spacer></span>
@@ -8351,28 +8405,29 @@ __AUTHJS__
 let B={devices:[],log:[],events:[]};
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
-function color(p){return p==null?'#64748b':p<=20?'#f87171':p<=50?'#fbbf24':'#34d399'}
+function color(p,lim){return p==null?'#64748b':p<=(lim||20)?'#f87171':p<=50?'#fbbf24':'#34d399'}
+const isLow=s=>s.pct!=null&&s.pct<=(s.threshold||20);
 const cap=w=>w?w[0].toUpperCase()+w.slice(1):'';
 // '09:20' today, else the date
-const when=t=>!t?'':t.slice(0,10)==today()?t.slice(11,16):t.slice(0,10);
+const when=t=>seenAt(t);
 // A battery can read OK while the device is offline (a Blink camera), so say both.
 function offline(s){return s.online===false?`<div class="sub low" title="did not answer the last check">offline`+
  (s.offline_since?' since '+esc(when(s.offline_since)):'')+'</div>':''}
-function lvl(s){if(s.pct==null)return '<span class=ro>no reading</span>'+offline(s);
+function lvl(s){if(s.pct==null)return '<span class=ro>no reading yet</span>'+offline(s);
  // Blink and Flume give a word, not a number: show the word, not a made-up 100%.
- if(s.coarse)return `<span class="${s.pct<=20?'low':''}" style="color:${color(s.pct)}" `+
+ if(s.coarse)return `<span class="${isLow(s)?'low':''}" style="color:${color(s.pct,s.threshold)}" `+
   `title="${esc(s.app_label||'This app')} reports only ${esc(s.label)}, not a percentage">${esc(cap(s.label))}</span>`+offline(s);
- const lab=s.label&&s.label!=String(s.pct)?` <span class=ro>${esc(s.label)}</span>`:'';
- return `<span class=lvl><i style="width:${s.pct}%;background:${color(s.pct)}"></i></span>`+
-  `<span class="${s.pct<=20?'low':''}">${s.pct}%</span>${lab}`+offline(s)}
+ const lab=s.label&&isNaN(+s.label)&&s.label!=String(s.pct)?` <span class=ro>${esc(s.label)}</span>`:'';
+ return `<span class=lvl><i style="width:${s.pct}%;background:${color(s.pct,s.threshold)}"></i></span>`+
+  `<span class="${isLow(s)?'low':''}">${s.pct}%</span>${lab}`+offline(s)}
 function spark(tr){if(!tr||tr.length<2)return '';const w=80,h=18;
  const pts=tr.map((p,i)=>`${(i/(tr.length-1)*w).toFixed(1)},${(h-p.pct/100*h).toFixed(1)}`).join(' ');
  return `<svg class=spark width=${w} height=${h} aria-label="level trend"><polyline fill=none stroke="${color(tr[tr.length-1].pct)}" stroke-width=1.5 points="${pts}"/></svg>`}
 // The level trend's forecast (when it reaches its low %) beats the average gap between changes.
 function due(s){const f=s.forecast;
- if(f)return `<span class="${f.days<=7?'due':''}" title="falling about ${f.per_month} points a month; reaches ${f.at}% around ${esc(f.date)}">~${esc(f.date)}</span>`;
- if(!s.next_due)return '-';const late=s.next_due<=today();
- return `<span class="${late?'due':''}">${esc(s.next_due)}</span>`}
+ if(f)return `<span class="${f.days<=7?'due':''}" title="falling about ${f.per_month} points a month; reaches ${f.at}% around ${esc(f.date)}">~${esc(dayAt(f.date))}</span>`;
+ if(!s.next_due)return '<span class=ro>-</span>';const late=s.next_due<=today();
+ return `<span class="${late?'due':''}" title="${esc(s.next_due)}">${esc(dayAt(s.next_due))}</span>`}
 function pass(txt){const q=document.getElementById('q').value.toLowerCase();return !q||txt.toLowerCase().includes(q)}
 const GLBL={room:'(no room)',type:'(no type)',app_label:'(no app)'};
 const collapsed={};
@@ -8380,7 +8435,9 @@ function store(k,v){try{localStorage.setItem(k,v)}catch(e){}}
 try{gb.value=localStorage.getItem('netinvBattGroup')||''}catch(e){}
 // friendly name, then what it is: 'Smart Life DY QSLOCK · Garage door' (the monitor's own name)
 function devCell(s){const sub=[s.model,s.name!=s.device?s.device:''].filter(Boolean).join(' · ');
- return `<b>${esc(s.name||s.device)}</b>`+
+ const raw=!s.room&&(s.name||s.device)==s.device&&/^H\d{4}_|_[0-9A-F]{4}$/.test(s.device);
+ return `<b>${esc(s.name||s.device)}</b>`+(s.new?`<span class=new title="tracked automatically ${esc(seenAt(s.new))}">new</span>`:'')+
+  (raw&&WRITABLE?` <span class=cta data-details="${esc(s.device)}">name it</span>`:'')+
   (WRITABLE?` <span class=edit title="edit name, room, type" data-details="${esc(s.device)}">&#9998;</span>`:'')+
   (sub?`<div class=sub>${esc(sub)}</div>`:'')}
 function opt(v,cur,label){return `<option value="${esc(v)}"${v==cur?' selected':''}>${esc(label||v)}</option>`}
@@ -8409,7 +8466,7 @@ function chart(hist,log){if(hist.length<1)return '<p class=ro>No level readings 
  g+=`<text x=${L} y=${H-4} font-size=9 fill="#94a3b8">${d(t0)}</text><text x=${W-R} y=${H-4} font-size=9 fill="#94a3b8" text-anchor=end>${d(t1)}</text>`;
  return `<svg class=chart viewBox="0 0 ${W} ${H}" preserveAspectRatio=none role=img aria-label="battery level over time">${g}</svg>`}
 function logRows(log){return log.length?`<div class=wrap><table><thead><tr><th>Date</th><th>Event</th><th>Battery</th><th>Level</th><th>Notes</th><th></th></tr></thead><tbody>`+
- log.map(e=>`<tr class="${e.Source=='auto'?'auto':''}"><td>${esc(e.Date)}</td><td><span class=pill>${esc(e.Event)}</span>${e.Source=='auto'?' <span class=ro>detected</span>':''}</td>`+
+ log.map(e=>`<tr class="${e.Source=='auto'?'auto':''}"><td title="${esc(e.Date)}">${esc(dayAt(e.Date))}</td><td><span class=pill>${esc(e.Event)}</span>${e.Source=='auto'?' <span class=ro>detected</span>':''}</td>`+
   `<td>${esc(e.Battery)}</td><td>${e.Level?esc(e.Level)+'%':''}</td><td class=notes>${esc(e.Notes)}</td><td>`+
   (WRITABLE?`<span class=edit title=edit data-edit="${esc(e.Id)}">&#9998;</span><span class=edit title=delete data-del="${esc(e.Id)}">&#10005;</span>`:'')+
   `</td></tr>`).join('')+'</tbody></table></div>':'<p class=ro>No battery changes logged yet.</p>'}
@@ -8420,43 +8477,47 @@ function readRows(hist){if(!hist.length)return '';const r=[...hist].reverse();
 // one to the next is a pack wearing out.
 function cycleRows(c){if(c.length<1)return'';
  return `<h3>Each battery</h3><div class=wrap><table><thead><tr><th>Fitted</th><th>Until</th><th>Lasted</th><th>Drain</th><th>Battery</th></tr></thead><tbody>`+
-  c.slice().reverse().map(x=>`<tr><td>${esc(x.from)} <span class=ro>${esc(x.event)}</span></td><td>${x.ongoing?'<span class=ro>in use</span>':esc(x.to)}</td>`+
+  c.slice().reverse().map(x=>`<tr><td>${esc(dayAt(x.from))} <span class=ro>${esc(x.event)}</span></td><td>${x.ongoing?'<span class=ro>in use</span>':esc(dayAt(x.to))}</td>`+
    `<td>${x.days} day${x.days!=1?'s':''}${x.ongoing?' so far':''}</td><td>${x.per_month!=null?'~'+x.per_month+' pts/month':'<span class=ro>-</span>'}</td><td>${esc(x.battery)}</td></tr>`).join('')+
   `</tbody></table></div>`}
 async function openDevice(dev){const s=B.devices.find(x=>x.device==dev);if(!s)return;dvDev=dev;
  let log=B.log.filter(e=>e.Device==dev),hist=(s.trend||[]).map(p=>({t:p.t,pct:p.pct})),full=false;
  const draw=()=>{if(dvDev!=dev)return;const kv=(k,v)=>v||v===0?`<dt>${k}</dt><dd>${esc(v)}</dd>`:'';
   const sub=[s.model,s.name!=s.device?s.device:''].filter(Boolean).join(' · ');
-  dvb.innerHTML=`<div class=hd><div style=flex:1><b>${esc(s.name||s.device)}</b>${sub?`<div class=sub>${esc(sub)}</div>`:''}</div>`+
-   (WRITABLE?`<button class="btn pri" data-log="${esc(dev)}">Log change</button>`:'')+`<button class=btn id=dvx>Close</button></div>`+
-   `<div style=margin-top:.5rem>${lvl(s)}</div><dl>`+kv('Room',s.room)+kv('Type',s.type)+kv('App',s.app_label)+
-   kv('Battery',s.battery)+kv('Last changed',s.last_changed)+kv('Days since',s.days_since)+
-   kv('Lasts about',s.avg_days?s.avg_days+' days':'')+kv('Next due',s.next_due)+(s.forecast?kv('Forecast',`reaches ${s.forecast.at}% around ${s.forecast.date} (falling ~${s.forecast.per_month} points a month)`):'')+kv('Reported by',s.provider)+`</dl>`+
+  dvb.innerHTML=`<div class=hd><div style=flex:1;min-width:0><b>${esc(s.name||s.device)}</b>${sub?`<div class=sub>${esc(sub)}</div>`:''}</div>`+
+   (WRITABLE?`<button class=btn data-details="${esc(dev)}">Edit details</button><button class="btn pri" data-log="${esc(dev)}">Log change</button>`:'')+
+   `<button class=x id=dvx aria-label=Close title=Close>&times;</button></div><div class=bd>`+
+   `<div>${lvl(s)}</div><dl>`+kv('Room',s.room)+kv('Type',s.type)+kv('App',s.app_label)+
+   kv('Battery',s.battery)+kv('Last changed',dayAt(s.last_changed))+kv('Days since',s.days_since)+
+   kv('Lasts about',s.avg_days?s.avg_days+' days':'')+kv('Next due',dayAt(s.next_due))+(s.forecast?kv('Forecast',`reaches ${s.forecast.at}% around ${dayAt(s.forecast.date)} (falling ~${s.forecast.per_month} points a month)`):'')+
+   kv('Alerts at',s.tracked?(s.threshold||20)+'%':'not tracked')+kv('Reported by',s.provider)+`</dl>`+
    cycleRows(s.cycles||[])+
    `<h3>Level over time</h3>`+chart(hist,log)+(full||hist.length<2?'':'<p class=ro>Showing the latest readings.</p>')+readRows(hist)+
-   `<h3>Battery changes (${log.length})</h3>`+logRows(log);
+   `<h3>Battery changes (${log.length})</h3>`+logRows(log)+`</div>`;
   dvx.onclick=()=>dv.close()};
  draw();if(!dv.open)dv.showModal();
  try{const r=await fetch('api/battery?device='+encodeURIComponent(dev));if(!r.ok)return;const j=await r.json();
   log=j.log||log;hist=(j.history||[]).map(h=>({t:h.Time,pct:+h.Pct,label:h.Level,by:h.Provider}));full=true;draw()}catch(e){}}
 dv.addEventListener('close',()=>{dvDev=null});
 function rowHtml(s){
- return `<tr data-dev="${esc(s.device)}"><td>${devCell(s)}</td><td>${esc(s.room)||'<span class=ro>-</span>'}</td>`+
+ const room=s.room?esc(s.room):WRITABLE?`<span class=cta data-details="${esc(s.device)}">set room</span>`:'<span class=ro>-</span>';
+ return `<tr data-dev="${esc(s.device)}"><td>${devCell(s)}</td><td>${room}</td>`+
   `<td>${esc(s.type)||'<span class=ro>-</span>'}</td><td>${esc(s.app_label)||'<span class=ro>-</span>'}</td>`+
   `<td>${lvl(s)}</td><td>${spark(s.trend)}</td>`+
-  `<td>${esc(s.battery)||'<span class=ro>-</span>'}</td><td>${esc(s.last_changed)||'-'}</td>`+
+  `<td>${esc(s.battery)||'<span class=ro>-</span>'}</td><td title="${esc(s.last_changed)}">${esc(dayAt(s.last_changed))||'<span class=ro>-</span>'}</td>`+
   `<td>${s.days_since??'-'}</td><td>${s.avg_days?s.avg_days+'d':'-'}</td><td>${due(s)}</td>`+
   `<td>${WRITABLE?`<button class=btn data-log="${esc(s.device)}">Log change</button>`:''}</td></tr>`}
 function render(){
- const lowN=B.devices.filter(s=>s.pct!=null&&s.pct<=20).length,offN=B.devices.filter(s=>s.online===false).length;
- sum.innerHTML=`<b>${B.devices.length}</b> battery devices · <span class=${lowN?'low':''}>${lowN} at or below 20%</span>`+
-  (offN?` · <span class=low>${offN} offline</span>`:'')+` · ${B.log.length} logged changes`;
+ const lowN=B.devices.filter(isLow).length,offN=B.devices.filter(s=>s.online===false).length,
+  newN=B.devices.filter(s=>s.new).length;
+ sum.innerHTML=`<b>${B.devices.length}</b> battery devices · <span class=${lowN?'low':''}>${lowN} low</span>`+
+  (offN?` · <span class=low>${offN} offline</span>`:'')+(newN?` · ${newN} new this week`:'')+` · ${B.log.length} logged changes`;
  const rows=B.devices.filter(s=>pass([s.device,s.name,s.room,s.type,s.app_label,s.model,s.battery].join(' ')));
  const g=gb.value;let html='';
  if(!g)html=rows.map(rowHtml).join('');
  else{const groups={};rows.forEach(s=>{const k=s[g]||GLBL[g];(groups[k]=groups[k]||[]).push(s)});
   const keys=Object.keys(groups).sort((a,b)=>(a.startsWith('(')-b.startsWith('('))||a.localeCompare(b));
-  for(const k of keys){const items=groups[k],low=items.filter(s=>s.pct!=null&&s.pct<=20).length,id=g+':'+k;
+  for(const k of keys){const items=groups[k],low=items.filter(isLow).length,id=g+':'+k;
    html+=`<tr class=grp data-grp="${esc(id)}"><td colspan=12>${collapsed[id]?'▸':'▾'} ${esc(k)}`+
     `<span class=roll>${items.length} device${items.length!=1?'s':''}${low?` · <span class=low>${low} low</span>`:''}</span></td></tr>`;
    if(!collapsed[id])html+=items.map(rowHtml).join('')}}
@@ -8466,7 +8527,7 @@ function render(){
  const lname=e=>{const s=byId[e.Device];return s&&s.name&&s.name!=e.Device?
   `${esc(s.name)}<div class=sub>${esc(e.Device)}</div>`:esc(e.Device)};
  const lrows=B.log.filter(e=>pass([e.Device,(byId[e.Device]||{}).name,e.Notes,e.Battery].join(' ')));
- lg.innerHTML=lrows.map(e=>`<tr class="${e.Source=='auto'?'auto':''}"><td>${esc(e.Date)}</td><td>${lname(e)}</td>`+
+ lg.innerHTML=lrows.map(e=>`<tr class="${e.Source=='auto'?'auto':''}"><td title="${esc(e.Date)}">${esc(dayAt(e.Date))}</td><td>${lname(e)}</td>`+
   `<td><span class=pill>${esc(e.Event)}</span></td><td>${esc(e.Battery)}</td><td>${e.Level?esc(e.Level)+'%':''}</td>`+
   `<td class=notes>${esc(e.Notes)}</td><td>${esc(e.Source)}</td><td>`+
   (WRITABLE?`<span class=edit title=edit data-edit="${esc(e.Id)}">&#9998;</span><span class=edit title=delete data-del="${esc(e.Id)}">&#10005;</span>`:'')+
@@ -8687,8 +8748,8 @@ load();setInterval(load,60000)</script>"""
 
 # The Help page's docs: id -> title and path from the engine folder. A copy
 # that has only the engine (the website) shows the ones it has.
-HELP_DOCS = (("engine", "Setup, commands and pages", "README.md"),
-             ("readme", "Overview", os.path.join("..", "README.md")),
+HELP_DOCS = (("readme", "Overview", os.path.join("..", "README.md")),
+             ("engine", "Setup, commands and pages", "README.md"),
              ("app", "The phone app", os.path.join("..", "app", "README.md")))
 
 
