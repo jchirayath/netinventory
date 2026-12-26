@@ -287,6 +287,19 @@ class TestBluetooth(unittest.TestCase):
         # a name a monitor already watches stays, whatever it looks like
         self.assertTrue(connectors.ble_smart_home("Pool Float", keep={"Pool Float"}))
 
+    def test_scan_that_heard_only_phones_still_counts(self):
+        # The filter drops everything heard: the scan still ran, so a watched
+        # sensor it missed goes offline instead of 'not asked' (fail closed).
+        mons = [mon("H5074_0447", Check="ble", OfflineAfter="1h", Match="ble=H5074_0447")]
+        state = {}
+        monitor.run(mons, {}, state, [reading("ble", "H5074_0447", 90)], now=T0)
+        ran = [connectors.ble_scan_ran()]
+        a = monitor.run(mons, {}, state, ran, now=T0 + dt.timedelta(hours=2))
+        self.assertEqual([k for _, k, _ in a], ["offline"])
+        # and the marker is nobody's reading, not even a wildcard match's
+        self.assertIsNone(monitor.match_reading(mon("Any", Match="ble=*"), [], ran))
+        self.assertEqual(monitor.suggest({}, ran, []), [])
+
 
 class TestAutoTrack(unittest.TestCase):
     def test_new_smart_home_batteries_are_tracked(self):
@@ -302,6 +315,15 @@ class TestAutoTrack(unittest.TestCase):
         self.assertEqual(got["Drain-Valve Controller"]["BatteryBelow"], "20")
         self.assertEqual(got["H5101_4670"]["Check"], "ble")
         self.assertNotIn("QNAP NAS", got)                       # always-on: not a battery
+
+    def test_bluetooth_auto_track_needs_a_govee_name_and_level(self):
+        rds = [reading("ble", "H5043_7038", None),          # no level: suggest only
+               reading("ble", "H5101", 50),                 # not the full pattern
+               reading("ble", "MyQ-D5E", 80)] + \
+              [reading("ble", f"H5101_{i:04X}", 60) for i in range(15)]   # a flood
+        got = [m["Device"] for m, _ in monitor.auto_track({}, rds, [])]
+        self.assertEqual(len(got), monitor.AUTO_TRACK_MAX)
+        self.assertTrue(all(monitor.GOVEE_BLE.fullmatch(d) for d in got))
 
     def test_phone_on_the_network_is_not_tracked(self):
         master = {"AA:BB:CC:00:00:01": row("iPhone JC", "AA:BB:CC:00:00:01")}

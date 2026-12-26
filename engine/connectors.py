@@ -1754,8 +1754,18 @@ def battery_ble(_c=None, seconds=30, keep=()):
         return None
     if not heard:
         return None
-    return [_reading("ble", n, pct, True, model="bluetooth") for n, pct in heard.items()
+    kept = [_reading("ble", n, pct, True, model="bluetooth") for n, pct in heard.items()
             if ble_smart_home(n, keep)]
+    return kept or [ble_scan_ran()]
+
+
+def ble_scan_ran():
+    """The reading that says the Bluetooth scan ran and heard only what isn't
+    kept: nameless, so it matches no monitor, but a ble monitor's device that
+    was not heard is then judged gone rather than not asked."""
+    rd = _reading("ble", "", None, True, model="bluetooth scan")
+    rd["presence"] = True
+    return rd
 
 
 BATTERY_READERS = {"ha": battery_ha, "tuya": battery_tuya, "blink": battery_blink,

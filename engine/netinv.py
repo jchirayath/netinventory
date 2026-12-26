@@ -3378,7 +3378,7 @@ def collect_source(src):
         data["rows"] = router_scan(user, pw)
     elif src == "ble":
         got = connectors.battery_ble(keep=ble_watched())
-        source_ok("ble", got is not None, count=len(got) if got else None,
+        source_ok("ble", got is not None, count=sum(1 for r in got if r["name"]) if got is not None else None,
                   message="" if got is not None else "Bluetooth scan unavailable here")
         data["readings"] = got or []
     elif src == "kasa":
@@ -3619,7 +3619,7 @@ def refresh_source(src, master=None):
             save_master(master, base)
     elif src == "ble":
         got = connectors.battery_ble(keep=ble_watched())
-        source_ok("ble", got is not None, count=len(got) if got else None,
+        source_ok("ble", got is not None, count=sum(1 for r in got if r["name"]) if got is not None else None,
                   message="" if got is not None else "Bluetooth scan unavailable")
     elif src == "kasa":
         connectors.discover(["kasa"], report=source_ok)

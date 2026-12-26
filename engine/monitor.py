@@ -149,7 +149,10 @@ ALIASES = {"ble": "govee", "govee-app": "govee"}
 
 def match_reading(m, rows, readings, home_rows=()):
     """The cloud reading for monitor m, or None. An explicit Match wins; then
-    a MAC; then the provider's own name for the device; then any name."""
+    a MAC; then the provider's own name for the device; then any name.
+    A nameless reading (connectors.ble_scan_ran: the Bluetooth scan ran) is
+    no device's, so never matches, not even 'ble=*'."""
+    readings = [rd for rd in readings if rd.get("name")]
     if m["Match"]:
         p, _, n = m["Match"].partition("=")
         for rd in readings:
@@ -390,7 +393,8 @@ def run(monitors, master, state, readings=None, *, home_rows=(), now=None,
                                         home_rows)
             present = None
             if check == "ble":
-                # Readings exist only when the scan ran and heard something,
+                # Readings exist only when the scan ran and heard something
+                # (if only phones and earbuds, a nameless 'scan ran' marker),
                 # so silence means gone; no readings means it wasn't asked.
                 present = (reading is not None) if pool_rd else None
             elif check == "cloud":
@@ -434,6 +438,10 @@ PERSONAL = re.compile(r"iphone|ipad|android|galaxy|pixel|\bphone\b|macbook|lapto
                       r"\bwatch\b|airpods|\bbuds\b|headphone|earbud|kindle|tablet", re.I)
 
 
+GOVEE_BLE = re.compile(r"H\d{4}_[0-9A-F]{4}")
+AUTO_TRACK_MAX = 10        # rows one pass may add: a flood of new names is not a home's kit
+
+
 def personal(*names):
     """True when any of these names is a phone, laptop, watch or earbuds."""
     return any(PERSONAL.search(n or "") for n in names)
@@ -445,8 +453,16 @@ def auto_track(master, readings, existing, home_rows=(), self_macs=()):
     that no monitor names yet. Never always-on suggestions (a NAS, a Mac),
     and never anything personal. Untracking a device keeps its row with the
     threshold off, so it is not added again."""
-    return [(m, why) for m, why in suggest(master, readings, existing, home_rows, self_macs)
-            if m["BatteryBelow"]]
+    out = []
+    for m, why in suggest(master, readings, existing, home_rows, self_macs):
+        if not m["BatteryBelow"]:
+            continue
+        # Bluetooth names are unauthenticated: only Govee's own full pattern
+        # that carried a level, so a neighbour's broadcast can't add rows.
+        if m["Check"] == "ble" and not (GOVEE_BLE.fullmatch(m["Device"]) and "%" in why):
+            continue
+        out.append((m, why))
+    return out[:AUTO_TRACK_MAX]
 
 
 def suggest(master, readings, existing, home_rows=(), self_macs=()):
