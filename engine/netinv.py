@@ -8345,6 +8345,14 @@ dialog#dv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-h
 #dv .x{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:2px 6px}
 #dv .x:hover{color:var(--text)}#dv .x:focus-visible{outline:2px solid var(--accent);border-radius:6px}
 #dv .bd{padding:12px 16px 16px}
+/* the log-a-change and edit-details forms open in the same kind of dialog */
+dialog#fdlg{border-radius:12px;padding:0;width:min(40rem,calc(100vw - 32px))}
+#fdlg .hd{display:flex;gap:8px;align-items:center;padding:14px 16px 10px;border-bottom:1px solid var(--line)}
+#fdlg .hd b{flex:1;font-size:1.05rem}
+#fdlg .x{background:none;border:0;color:var(--muted);font-size:20px;line-height:1;cursor:pointer;padding:2px 6px}
+#fdlg .x:hover{color:var(--text)}
+#fdlg .bd{padding:12px 16px 16px}
+#fdlg #form,#fdlg .dform{border:0;margin:0;padding:0;max-width:none;background:none}
 .new{background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--accent);border-radius:8px;padding:0 6px;font-size:11px;font-weight:600;margin-left:6px}
 .cta{color:var(--accent-soft);cursor:pointer;text-decoration:underline dotted}
 #dv dl{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:.6rem 0}
@@ -8362,6 +8370,8 @@ __THEME__</style>
  <button class="btn pri" id=newb>+ Log battery change</button>
 </div>
 <div id=msg></div>
+<dialog id=fdlg><div class=hd><b id=fdt></b><button class=x id=fdx type=button aria-label=Close title=Close>&times;</button></div><div class=bd>
+<div id=fmsg role=alert style="margin:0 0 .5rem"></div>
 <form id=form>
  <div class=row>
   <label>Device<input id=f_dev list=devs required maxlength=80></label>
@@ -8378,18 +8388,19 @@ __THEME__</style>
  <input type=hidden id=f_id>
 </form>
 <form id=dform style="display:none" class=dform>
- <div class=row><b id=d_title style="flex:1 1 100%"></b></div>
+ <div class=row><span id=d_title class=ro style="flex:1 1 100%"></span></div>
  <div class=row>
   <label>Name<input id=d_name maxlength=60 placeholder="e.g. Office Humidor Thermometer"></label>
   <label>Room<select id=d_room></select></label>
   <label>Type<select id=d_type></select></label>
  </div>
  <div class=row><label style="flex-direction:row;align-items:center;gap:6px">
-  <input type=checkbox id=d_track> Track its battery (alert at 20%)</label></div>
+  <input type=checkbox id=d_track> <span id=d_trk>Track its battery (alert at 20%)</span></label></div>
  <button class="btn pri" type=submit>Save details</button>
  <button class=btn type=button id=d_cancel>Cancel</button>
  <input type=hidden id=d_dev>
 </form>
+</div></dialog>
 <datalist id=devs></datalist>
 <div class=wrap><table><thead><tr><th>Device</th><th>Room</th><th>Type</th><th>App</th><th>Level</th>
  <th>Trend</th><th>Battery</th><th>Last changed</th><th>Days</th><th>Every</th><th>Next due</th><th></th></tr></thead>
@@ -8443,11 +8454,12 @@ function devCell(s){const sub=[s.model,s.name!=s.device?s.device:''].filter(Bool
 function opt(v,cur,label){return `<option value="${esc(v)}"${v==cur?' selected':''}>${esc(label||v)}</option>`}
 function openDetails(dev){const s=B.devices.find(x=>x.device==dev);if(!s)return;
  form.style.display='none';dform.style.display='block';d_dev.value=dev;
- d_title.textContent='Edit details: '+(s.name||dev)+(s.name!=dev?' ('+dev+')':'');
+ d_title.textContent=(s.name||dev)+(s.name!=dev?' ('+dev+')':'');
  d_name.value=s.name||dev;
  d_room.innerHTML=opt('',s.room,'(none)')+(B.rooms||[]).map(r=>opt(r,s.room)).join('');
  d_type.innerHTML=opt('',s.type,'(none)')+(B.types||[]).map(t=>opt(t,s.type)).join('');
- d_track.checked=!!s.tracked;d_name.focus();dform.scrollIntoView({block:'nearest'})}
+ d_track.checked=!!s.tracked;d_trk.textContent=`Track its battery (alert at ${s.threshold||20}%)`;
+ fdt.textContent='Edit details';if(!fdlg.open)fdlg.showModal();d_name.focus()}
 // One device's history: the change log and every level reading. A live server
 // answers api/battery?device= with the full history; a static snapshot can't,
 // so it falls back to the list's own data (the last 60 readings).
@@ -8537,27 +8549,32 @@ function render(){
  f_ev.innerHTML=B.events.map(v=>`<option>${esc(v)}</option>`).join('');
  ro.hidden=WRITABLE;   // the note is HTML (it may hold a sign-in link), never a JS string
  newb.style.display=WRITABLE?'':'none'}
-function openForm(dev,e){form.style.display='block';f_id.value=e?e.Id:'';
+function openForm(dev,e){form.style.display='block';dform.style.display='none';f_id.value=e?e.Id:'';
  f_dev.value=e?e.Device:(dev||'');f_ev.value=e?e.Event:'replaced';f_date.value=e?e.Date:today();
  const s=B.devices.find(x=>x.device==f_dev.value);
  f_bat.value=e?e.Battery:(s&&s.battery)||'';f_lvl.value=e?e.Level:'';f_note.value=e?e.Notes:'';
- f_save.textContent=e?'Save changes':'Save';f_dev.focus();form.scrollIntoView({block:'nearest'})}
-function say(m,bad){msg.textContent=m;msg.style.color=bad?'#f87171':'#34d399'}
+ f_save.textContent=e?'Save changes':'Save';
+ fdt.textContent=e?'Edit battery change':'Log a battery change';if(!fdlg.open)fdlg.showModal();f_dev.focus()}
+// a failed save is said in the open dialog (the page's line is behind it)
+function say(m,bad){const t=fdlg.open?fmsg:msg;t.textContent=m;t.style.color=bad?'var(--weak)':'var(--good)'}
 async function send(path,body){const r=await apiPost(path,body);const j=await r.json().catch(()=>({}));
  if(!r.ok)throw new Error(j.error||r.status);return j}
 form.addEventListener('submit',async ev=>{ev.preventDefault();
  const body={device:f_dev.value,event:f_ev.value,date:f_date.value,battery:f_bat.value,level:f_lvl.value,notes:f_note.value};
  try{if(f_id.value)await send('/api/battery-edit',{id:f_id.value,...body});else await send('/api/battery-log',body);
-  form.style.display='none';say((f_id.value?'Updated ':'Logged ')+body.event+' for '+body.device+'.');await load()}
+  form.style.display='none';fdlg.close();say((f_id.value?'Updated ':'Logged ')+body.event+' for '+body.device+'.');await load()}
  catch(e){say('Not saved: '+e.message,true)}});
-f_cancel.onclick=()=>{form.style.display='none'};
+f_cancel.onclick=()=>fdlg.close();
+fdx.onclick=()=>fdlg.close();
+fdlg.addEventListener('close',()=>{form.style.display='none';dform.style.display='none';fmsg.textContent=''});
+fdlg.addEventListener('click',ev=>{if(ev.target===fdlg)fdlg.close()});
 dform.addEventListener('submit',async ev=>{ev.preventDefault();
  const body={device:d_dev.value,name:d_name.value,room:d_room.value,type:d_type.value,tracked:d_track.checked};
- try{const j=await send('/api/battery-device',body);dform.style.display='none';
+ try{const j=await send('/api/battery-device',body);fdlg.close();
   say((j.details&&j.details.linked?'Linked '+body.device+' to '+body.name:'Saved details for '+(body.name||body.device))+
    (body.tracked?'':' (battery no longer tracked)')+'.');await load()}
  catch(e){say('Not saved: '+e.message,true)}});
-d_cancel.onclick=()=>{dform.style.display='none'};
+d_cancel.onclick=()=>fdlg.close();
 newb.onclick=()=>openForm('');
 document.addEventListener('click',async ev=>{const el=ev.target;
  const grp=el.closest&&el.closest('tr.grp');
