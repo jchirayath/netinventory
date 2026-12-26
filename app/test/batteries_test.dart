@@ -37,8 +37,8 @@ void main() {
 
   test('offline text: time today, date before, nothing when online or unchecked', () {
     final cam = {'online': false, 'offline_since': '2026-11-29T09:20:56'};
-    expect(batteryOfflineText(cam, '2026-11-29'), 'offline since 09:20');
-    expect(batteryOfflineText(cam, '2026-11-30'), 'offline since 2026-11-29');
+    expect(batteryOfflineText(cam, '2026-11-29'), 'offline since today 09:20');
+    expect(batteryOfflineText(cam, '2026-11-30'), 'offline since yesterday 09:20');
     expect(batteryOfflineText({'online': false, 'offline_since': ''}, '2026-11-29'), 'offline');
     expect(batteryOfflineText({'online': true}, '2026-11-29'), '');
     expect(batteryOfflineText({'online': null}, '2026-11-29'), '');
@@ -107,6 +107,9 @@ void main() {
     await tester.pump();
     await tester.tap(find.text('Flume Sensor'));
     await tester.pumpAndSettle();
+    expect(find.text('Alerts at'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('Change log'), 80,
+        scrollable: find.byType(Scrollable).last);
     expect(find.text('Change log'), findsOneWidget);
     // the sheet's list builds lazily: bring the entry into view first
     await tester.scrollUntilVisible(find.textContaining('Energizer'), 80,
@@ -211,10 +214,10 @@ void main() {
         {'from': '2026-03-01', 'to': '', 'days': 1, 'event': 'charged',
          'battery': '', 'ongoing': true, 'per_month': null},
       ]
-    });
+    }, now: DateTime(2026, 6, 1));
     expect(lines, [
-      '2026-03-01 charged · 1 day so far',
-      '2026-01-01 charged · lasted 59 days · ~45.8 pts/month · Li-ion pack',
+      'Mar 1 charged · 1 day so far',
+      'Jan 1 charged · lasted 59 days · ~45.8 pts/month · Li-ion pack',
     ]);
     expect(batteryCycleLines({}), isEmpty);
   });

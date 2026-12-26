@@ -82,6 +82,26 @@ String? accountTarget(Map s, Map meta) {
 
 // --- Tab -----------------------------------------------------------------------
 
+
+/// The Status page's sections, in the web's order and wording.
+const statusGroups = [
+  ('network', 'Home network'),
+  ('cloud', 'Integrations'),
+  ('people', 'Presence (for People)'),
+  ('system', 'System'),
+];
+
+/// [sources] split into [statusGroups] (each keeping the agent's order);
+/// a kind the app doesn't know goes under System. Empty groups are left out.
+List<(String, List<Map>)> groupSources(List<Map> sources) {
+  final known = {for (final g in statusGroups) g.$1};
+  return [
+    for (final (k, title) in statusGroups)
+      if (sources.any((s) => (known.contains(s['kind']) ? s['kind'] : 'system') == k))
+        (title, sources.where((s) => (known.contains(s['kind']) ? s['kind'] : 'system') == k).toList()),
+  ];
+}
+
 class StatusTab extends StatefulWidget {
   final Api api;
   final bool canEdit;
@@ -192,7 +212,13 @@ class _StatusTabState extends State<StatusTab> {
         Text('${nodeName('${st['node'] ?? ''}').replaceFirst('the ', 'The ')} runs version ${st['version']}',
             style: TextStyle(fontSize: 11.5, color: Brand.offline)),
       const SizedBox(height: 6),
-      for (final s in sources) _healthRow(s, now),
+      for (final (title, list) in groupSources(sources)) ...[
+        Padding(
+          padding: const EdgeInsets.only(top: 12, bottom: 2),
+          child: Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+        ),
+        for (final s in list) _healthRow(s, now),
+      ],
       const SizedBox(height: 10),
       _internetCard(Map<String, dynamic>.from(st['internet'] as Map? ?? {}), now),
     ];

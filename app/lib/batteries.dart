@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'edit.dart';
+import 'history.dart';
 import 'theme.dart';
 
 // --- Pure view logic (unit-tested without a running app) -------------------
@@ -17,6 +18,21 @@ Color batteryColor(int? pct) => pct == null
             : Brand.good;
 
 int? batteryPct(Map s) => s['pct'] is int ? s['pct'] as int : null;
+
+/// The device's own low level ([s]['threshold'], default 20%).
+int batteryThreshold(Map s) => s['threshold'] is int ? s['threshold'] as int : 20;
+
+/// At or below its own low level.
+bool batteryLow(Map s) => batteryPct(s) != null && batteryPct(s)! <= batteryThreshold(s);
+
+/// Tracked by itself this week (the agent's auto-tracking): shown as new.
+bool batteryNew(Map s) => '${s['new'] ?? ''}'.isNotEmpty;
+
+/// A raw cloud or Bluetooth id with no room ('H5101_4670'): worth naming.
+bool batteryNeedsName(Map s) =>
+    '${s['room'] ?? ''}'.isEmpty &&
+    batteryName(s) == '${s['device']}' &&
+    RegExp(r'^H\d{4}_|_[0-9A-F]{4}$').hasMatch('${s['device']}');
 
 /// One level reading from battery_history.csv.
 class LevelReading {
@@ -141,20 +157,22 @@ String batteryLevelText(Map s) {
   if (s['coarse'] == true && label.isNotEmpty) {
     return label.length <= 2 ? label.toUpperCase() : label[0].toUpperCase() + label.substring(1);
   }
-  return label.isNotEmpty && label != '$p' ? '$p% ($label)' : '$p%';
+  // a number that only repeats the percent ('22.0') adds nothing
+  return label.isNotEmpty && double.tryParse(label) == null ? '$p% ($label)' : '$p%';
 }
 
 /// True when the level is only a word, so a bar would mislead.
 bool batteryCoarse(Map s) => s['coarse'] == true && batteryPct(s) != null;
 
-/// "offline since 09:20" (today) / "offline since 2026-11-24", "offline",
-/// or '' when online or not checked. A camera can read OK and be offline.
+/// "offline since today 09:20" / "offline since Nov 24 08:00 (2d ago)" (as
+/// the web says it), "offline", or '' when online or not checked. A camera
+/// can read OK and be offline.
 String batteryOfflineText(Map s, String today) {
   if (s['online'] != false) return '';
   final t = '${s['offline_since'] ?? ''}';
   if (t.length < 10) return 'offline';
-  final day = t.substring(0, 10);
-  return 'offline since ${day == today && t.length >= 16 ? t.substring(11, 16) : day}';
+  final now = DateTime.tryParse('${today}T12:00:00') ?? DateTime.now();
+  return 'offline since ${seenText(t, now)}';
 }
 
 /// True when the expected next change ([s]['next_due'], YYYY-MM-DD) is
@@ -168,10 +186,10 @@ bool batteryDue(Map s, String today) {
 
 /// "reaches 20% around 2027-05-24 (falling ~12.9 points a month)" from the
 /// level trend's [s]['forecast'] ({date, days, per_month, at}), or ''.
-String batteryForecastText(Map s) {
+String batteryForecastText(Map s, {DateTime? now}) {
   final f = s['forecast'];
   if (f is! Map || f['date'] == null) return '';
-  return 'reaches ${f['at'] ?? 20}% around ${f['date']}'
+  return 'reaches ${f['at'] ?? 20}% around ${dayText('${f['date']}', now ?? DateTime.now())}'
       '${f['per_month'] != null ? ' (falling ~${f['per_month']} points a month)' : ''}';
 }
 
@@ -179,13 +197,13 @@ String batteryForecastText(Map s) {
 /// event, battery, ongoing, per_month}): "2026-12-21 charged · 30 days so
 /// far · ~12.5 pts/month". Shrinking days or a faster drain from one to the
 /// next is a pack wearing out.
-List<String> batteryCycleLines(Map s) {
+List<String> batteryCycleLines(Map s, {DateTime? now}) {
   final c = s['cycles'];
   if (c is! List) return const [];
   return [
     for (final x in c.reversed.whereType<Map>())
       [
-        '${x['from'] ?? ''} ${x['event'] ?? ''}',
+        '${dayText('${x['from'] ?? ''}', now ?? DateTime.now())} ${x['event'] ?? ''}',
         x['ongoing'] == true
             ? '${x['days']} day${x['days'] == 1 ? '' : 's'} so far'
             : 'lasted ${x['days']} day${x['days'] == 1 ? '' : 's'}',
@@ -197,16 +215,16 @@ List<String> batteryCycleLines(Map s) {
 
 /// When to expect the next change: the forecast date ("~2027-05-24"), else
 /// the average gap's next_due, else ''.
-String batteryNextText(Map s) {
+String batteryNextText(Map s, {DateTime? now}) {
+  final n = now ?? DateTime.now();
   final f = s['forecast'];
-  if (f is Map && f['date'] != null) return '~${f['date']}';
+  if (f is Map && f['date'] != null) return '~${dayText('${f['date']}', n)}';
   final due = '${s['next_due'] ?? ''}';
-  return due.isEmpty ? '' : 'next ~$due';
+  return due.isEmpty ? '' : 'next ~${dayText(due, n)}';
 }
 
-int lowBatteryCount(List devices) => devices
-    .where((d) => batteryPct(d as Map) != null && batteryPct(d)! <= 20)
-    .length;
+/// Devices at or below their own low level (the tab's badge, as the web's).
+int lowBatteryCount(List devices) => devices.where((d) => batteryLow(d as Map)).length;
 
 String isoDate(DateTime d) =>
     '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
@@ -507,13 +525,15 @@ class _BatteriesTabState extends State<BatteriesTab> {
             _kv('App', '${s['app_label'] ?? ''}'),
             if (batteryName(s) != name) _kv('Monitor', name),
             _kv('Battery', '${s['battery'] ?? ''}'),
-            _kv('Last changed', '${s['last_changed'] ?? ''}'),
+            _kv('Last changed', dayText('${s['last_changed'] ?? ''}', DateTime.now())),
             _kv('Days since', s['days_since'] == null ? '' : '${s['days_since']}'),
             _kv('Lasts about',
                 s['avg_days'] == null ? '' : '${s['avg_days']} days'),
-            _kv('Next due', '${s['next_due'] ?? ''}'),
+            _kv('Next due', dayText('${s['next_due'] ?? ''}', DateTime.now())),
             if (batteryForecastText(s).isNotEmpty)
               _kv('Forecast', batteryForecastText(s)),
+            _kv('Alerts at',
+                s['tracked'] == true ? '${batteryThreshold(s)}%' : 'not tracked'),
             _kv('Reported by', '${s['provider'] ?? ''}'),
             if (batteryCycleLines(s).isNotEmpty) ...[
               const SizedBox(height: 12),
@@ -668,7 +688,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
           style: TextStyle(
               fontSize: 12.5,
               color: p == null ? Brand.offline : color,
-              fontWeight: p != null && p <= 20 ? FontWeight.w700 : FontWeight.w500)),
+              fontWeight: batteryLow(s) ? FontWeight.w700 : FontWeight.w500)),
     ]);
   }
 
@@ -714,7 +734,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
               decoration: const InputDecoration(
                   isDense: true,
                   prefixIcon: Icon(Icons.search_rounded, size: 18),
-                  hintText: 'Search name, room, app'),
+                  hintText: 'Search batteries…'),
               onChanged: (v) => setState(() => _q = v),
             ),
           ),
@@ -775,13 +795,14 @@ class _BatteriesTabState extends State<BatteriesTab> {
                     }
                     final s = row;
                     final due = batteryDue(s, today);
-                    final last = '${s['last_changed'] ?? ''}';
+                    final last = dayText('${s['last_changed'] ?? ''}', DateTime.now());
                     final off = batteryOfflineText(s, today);
                     // Offline first (an OK battery can hide it), then where and
                     // what, so two 'Garage door' locks read differently.
                     final sub = [
                       if (off.isNotEmpty) off,
                       if ('${s['room'] ?? ''}'.isNotEmpty && _groupBy != 'room') '${s['room']}',
+                      if ('${s['room'] ?? ''}'.isEmpty && _groupBy != 'room') 'no room',
                       if ('${s['app_label'] ?? ''}'.isNotEmpty && _groupBy != 'app_label')
                         '${s['app_label']}',
                       if ('${s['battery'] ?? ''}'.isNotEmpty) '${s['battery']}',
@@ -804,11 +825,18 @@ class _BatteriesTabState extends State<BatteriesTab> {
                               mainAxisAlignment: MainAxisAlignment.center,
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(batteryName(s),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        fontSize: 13.5, fontWeight: FontWeight.w600)),
+                                Row(children: [
+                                  Flexible(
+                                    child: Text(batteryName(s),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            fontSize: 13.5, fontWeight: FontWeight.w600)),
+                                  ),
+                                  if (batteryNew(s)) const _Tag('new'),
+                                  if (batteryNeedsName(s) && widget.canEdit)
+                                    const _Tag('name it', muted: true),
+                                ]),
                                 const SizedBox(height: 2),
                                 Text(sub,
                                     maxLines: 1,
@@ -834,5 +862,25 @@ class _BatteriesTabState extends State<BatteriesTab> {
               ),
       ),
     ]);
+  }
+}
+
+
+/// A small mark after a battery's name: 'new' (tracked by itself this week),
+/// 'name it' (a raw id with no room), as on the web page.
+class _Tag extends StatelessWidget {
+  final String text;
+  final bool muted;
+  const _Tag(this.text, {this.muted = false});
+  @override
+  Widget build(BuildContext context) {
+    final c = muted ? Brand.offline : Brand.teal;
+    return Container(
+      margin: const EdgeInsets.only(left: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+          color: c.withValues(alpha: .15), borderRadius: BorderRadius.circular(8)),
+      child: Text(text, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c)),
+    );
   }
 }

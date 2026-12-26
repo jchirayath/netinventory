@@ -13,7 +13,7 @@ const unassigned = 'No room';
 
 /// "smart-plug" -> "Smart plug".
 String typeLabel(String t) {
-  if (t.isEmpty) return 'No type';
+  if (t.isEmpty || t == 'TODO') return 'No type'; // the agent's placeholder, as the web says it
   if (t.length <= 2) return t.toUpperCase(); // tv, ap
   final s = t.replaceAll(RegExp(r'[-_]'), ' ');
   return s[0].toUpperCase() + s.substring(1);
@@ -291,7 +291,7 @@ class _RoomsTabState extends State<RoomsTab> {
                     minWidth: 34,
                     minHeight: 30,
                   ),
-                  hintText: 'Search rooms and devices…',
+                  hintText: 'Search devices…',
                 ),
                 onChanged: (v) => setState(() => _q = v),
               ),

@@ -26,17 +26,33 @@ void main() {
     dev('192.168.1.9', 'defunct', '2.4 GHz', 'weak', -85, device: 'OldCam'),
   ];
 
-  test('IP sort is numeric, not lexical', () {
+  test('IP sort is numeric, not lexical; defunct devices sink (as the web)', () {
     final ips =
         viewRows(sample, sortKey: 'IP').map((d) => d['IP']).toList();
-    expect(ips, ['192.168.1.2', '192.168.1.5', '192.168.1.9', '192.168.1.10',
-        '192.168.1.100']);
+    expect(ips, ['192.168.1.2', '192.168.1.5', '192.168.1.10', '192.168.1.100',
+        '192.168.1.9']); // .9 is defunct
+  });
+
+  test('a device with no address sorts after those with one', () {
+    final rows = [
+      {'IP': '', 'MAC': '00:00:00:00:00:AA', 'Device': 'Zigbee', 'Status': 'online'},
+      ...sample
+    ];
+    expect(viewRows(rows, sortKey: 'IP').where((d) => d['Status'] != 'defunct').last['Device'],
+        'Zigbee');
+  });
+
+  test('the Rooms board name leads, the network name follows', () {
+    final d = {'Device': 'Ecobee Thermostat (Upstairs)', 'home_name': 'Loft Thermostat'};
+    expect(deviceName(d), 'Loft Thermostat');
+    expect(networkName(d), 'Ecobee Thermostat (Upstairs)');
+    expect(networkName({'Device': 'Plug', 'home_name': 'plug'}), '');
   });
 
   test('signal sort puts weakest first and wired (null rssi) last', () {
     final rows = viewRows(sample, sortKey: 'signal', sortAsc: true);
-    expect(rows.first['rssi'], -85); // weakest
-    expect(rows.last['rssi'], isNull); // wired sorts last regardless
+    expect(rows.first['rssi'], -80); // weakest live one (the -85 is defunct, last)
+    expect(rows.where((d) => d['Status'] != 'defunct').last['rssi'], isNull); // wired last
   });
 
   test('onlyWeak keeps just weak-signal devices', () {

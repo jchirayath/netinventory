@@ -149,7 +149,10 @@ ALIASES = {"ble": "govee", "govee-app": "govee"}
 
 def match_reading(m, rows, readings, home_rows=()):
     """The cloud reading for monitor m, or None. An explicit Match wins; then
-    a MAC; then the provider's own name for the device; then any name."""
+    a MAC; then the provider's own name for the device; then any name.
+    A nameless reading (connectors.ble_scan_ran: the Bluetooth scan ran) is
+    no device's, so never matches, not even 'ble=*'."""
+    readings = [rd for rd in readings if rd.get("name")]
     if m["Match"]:
         p, _, n = m["Match"].partition("=")
         for rd in readings:
@@ -390,7 +393,8 @@ def run(monitors, master, state, readings=None, *, home_rows=(), now=None,
                                         home_rows)
             present = None
             if check == "ble":
-                # Readings exist only when the scan ran and heard something,
+                # Readings exist only when the scan ran and heard something
+                # (if only phones and earbuds, a nameless 'scan ran' marker),
                 # so silence means gone; no readings means it wasn't asked.
                 present = (reading is not None) if pool_rd else None
             elif check == "cloud":
@@ -428,6 +432,43 @@ ALWAYS_ON = [
     (re.compile(r"camera|\bcam\b|blink.mini|doorbell|\bdvr\b|\bnvr\b", re.I), "2h", "camera"),
 ]
 DEFAULT_BATTERY = 20
+# What people carry: their batteries are charged, not changed, so they are
+# never battery-tracked here (a phone's HA app reports one).
+PERSONAL = re.compile(r"iphone|ipad|android|galaxy|pixel|\bphone\b|macbook|laptop|"
+                      r"\bwatch\b|airpods|\bbuds\b|headphone|earbud|kindle|tablet", re.I)
+
+
+GOVEE_BLE = re.compile(r"H\d{4}_[0-9A-F]{4}")
+AUTO_TRACK_MAX = 10        # rows one pass may add: a flood of new names is not a home's kit
+
+
+def personal(*names):
+    """True when any of these names is a phone, laptop, watch or earbuds."""
+    return any(PERSONAL.search(n or "") for n in names)
+
+
+def auto_track(master, readings, existing, home_rows=(), self_macs=()):
+    """The battery suggestions a cloud pass adds by itself: smart-home
+    devices whose cloud reports a battery (or a Govee Bluetooth sensor) and
+    that no monitor names yet. Never always-on suggestions (a NAS, a Mac),
+    and never anything personal. Untracking a device keeps its row with the
+    threshold off, so it is not added again."""
+    # Bluetooth names are unauthenticated (anything nearby can broadcast
+    # 'H5101_ABCD'), so a ble device is added by itself only when something
+    # trusted already knows that name: a cloud reading, or a home.csv app
+    # name ('govee=H5101_4670'). Otherwise it waits for `monitor suggest`.
+    known = {norm(rd["name"]) for rd in readings or [] if rd["provider"] != "ble" and rd.get("name")}
+    for h in home_rows:
+        known |= {norm(n) for n in home.parse_app_names(h.get("AppNames", "")).values()}
+    out = []
+    for m, why in suggest(master, readings, existing, home_rows, self_macs):
+        if not m["BatteryBelow"]:
+            continue
+        if m["Check"] == "ble" and not (GOVEE_BLE.fullmatch(m["Device"]) and "%" in why
+                                        and norm(m["Device"]) in known):
+            continue
+        out.append((m, why))
+    return out[:AUTO_TRACK_MAX]
 
 
 def suggest(master, readings, existing, home_rows=(), self_macs=()):
@@ -446,6 +487,23 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     # doesn't add 'Garbage Door' beside 'Outside Garbage Door Camera'.
     used = {id(rd) for rd in (match_reading(m, rows_for(m, master), readings, home_rows)
                               for m in existing) if rd is not None}
+    # Every name an existing monitor already goes by: its own, its Match's,
+    # and the home.csv row it is (that row's Name and app names). A device
+    # one cloud reports by its home name ('WashRoom Washer Leak Sensor', via
+    # HA) and another by its own ('govee-app=H5054_A00A_Washer') is one
+    # device: never a second monitor.
+    covered = set()
+    for m in existing:
+        own = {norm(m["Device"])}
+        if m.get("Match"):
+            own.add(norm(m["Match"].partition("=")[2]))
+        for h in home_rows:
+            names = {norm(n) for n in home.parse_app_names(h.get("AppNames", "")).values()}
+            hn = norm(h.get("Name") or h.get("Device") or "")
+            if (hn and hn in own) or names & own:
+                own |= names | ({hn} if hn else set())
+        covered |= own
+    covered.discard("")
 
     def add(row, why):
         have.add(norm(row["Device"]))
@@ -461,6 +519,9 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
         m = {"Device": name, "Enabled": "yes", "OfflineAfter": "", "BatteryBelow": "",
              "Check": "", "Match": "", "Notes": ""}
         rd = match_reading(m, rows, readings, home_rows)
+        if rd and rd.get("pct") is not None and personal(hay, rd["name"]):
+            used.add(id(rd))                  # a phone's battery: charged, not changed
+            continue
         if rd and rd.get("pct") is not None:
             # A battery device sleeps off Wi-Fi between check-ins (so it can
             # look defunct here); only its cloud knows whether it is gone.
@@ -485,7 +546,8 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     # battery in their advertisement; never tags, phones or cars.
     for rd in readings:
         ble = rd["provider"] == "ble"
-        if id(rd) in used or norm(rd["name"]) in have:
+        if id(rd) in used or norm(rd["name"]) in have or norm(rd["name"]) in covered \
+                or personal(rd["name"], rd.get("model", "")):
             continue
         sensor = (ble and re.match(r"H\d{4}", rd["name"])) or rd["provider"] == "govee-app"
         if rd.get("pct") is None and not sensor:

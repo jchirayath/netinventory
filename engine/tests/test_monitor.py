@@ -277,6 +277,83 @@ class TestBluetooth(unittest.TestCase):
         self.assertEqual(got["H5043_7038"]["BatteryBelow"], "20")
         self.assertNotIn("Jacob's Keys", got)
 
+    def test_ble_keeps_only_smart_home(self):
+        for name in ("H5101_4670", "MyQ-D5E", "bhyve_419648", "WaterGuru:92DECB", "TY",
+                     "WoSensorTH", "LYWSD03MMC", "Yale Lock"):
+            self.assertTrue(connectors.ble_smart_home(name), name)
+        for name in ("Jacob's AirPods Pro", "iPhone", "[TV] Samsung", "Tile", "Model Y",
+                     "TYPE-C hub"):
+            self.assertFalse(connectors.ble_smart_home(name), name)
+        # a name a monitor already watches stays, whatever it looks like
+        self.assertTrue(connectors.ble_smart_home("Pool Float", keep={"Pool Float"}))
+
+    def test_scan_that_heard_only_phones_still_counts(self):
+        # The filter drops everything heard: the scan still ran, so a watched
+        # sensor it missed goes offline instead of 'not asked' (fail closed).
+        mons = [mon("H5074_0447", Check="ble", OfflineAfter="1h", Match="ble=H5074_0447")]
+        state = {}
+        monitor.run(mons, {}, state, [reading("ble", "H5074_0447", 90)], now=T0)
+        ran = [connectors.ble_scan_ran()]
+        a = monitor.run(mons, {}, state, ran, now=T0 + dt.timedelta(hours=2))
+        self.assertEqual([k for _, k, _ in a], ["offline"])
+        # and the marker is nobody's reading, not even a wildcard match's
+        self.assertIsNone(monitor.match_reading(mon("Any", Match="ble=*"), [], ran))
+        self.assertEqual(monitor.suggest({}, ran, []), [])
+
+
+class TestAutoTrack(unittest.TestCase):
+    def test_new_smart_home_batteries_are_tracked(self):
+        rds = [reading("ha", "Guest Room Ecobee Sensor", 100),
+               reading("tuya", "Drain-Valve Controller", 28),
+               reading("ble", "H5101_4670", 71),
+               reading("ha", "iPhone JC", 70),                  # charged, not changed
+               reading("ha", "Kitchen Speaker", None)]          # online only, no battery
+        master = {"AA:BB:CC:00:00:01": row("QNAP NAS", "AA:BB:CC:00:00:01")}
+        got = {m["Device"]: m for m, _ in monitor.auto_track(master, rds, [])}
+        self.assertEqual(set(got), {"Guest Room Ecobee Sensor", "Drain-Valve Controller"})
+        self.assertEqual(got["Drain-Valve Controller"]["BatteryBelow"], "20")
+        self.assertNotIn("QNAP NAS", got)                       # always-on: not a battery
+
+    def test_bluetooth_auto_track_needs_a_trusted_name(self):
+        known = [{"Device": "Humidor", "AppNames": "govee=H5101_4670"}]
+        rds = [reading("ble", "H5101_4670", 60),           # home.csv knows it: added
+               reading("ble", "H5043_7038", None),          # no level: suggest only
+               reading("ble", "H5101", 50),                 # not the full pattern
+               reading("ble", "MyQ-D5E", 80)] + \
+              [reading("ble", f"H5101_{i:04X}", 60) for i in range(15)]   # a neighbour's flood
+        got = [m["Device"] for m, _ in monitor.auto_track({}, rds, [], known)]
+        self.assertEqual(got, ["H5101_4670"])
+        # the flood is still there for a person to review
+        self.assertGreater(len(monitor.suggest({}, rds, [], known)), 10)
+
+    def test_phone_on_the_network_is_not_tracked(self):
+        master = {"AA:BB:CC:00:00:01": row("iPhone JC", "AA:BB:CC:00:00:01")}
+        got = monitor.auto_track(master, [reading("ha", "iPhone JC", 70)], [])
+        self.assertEqual(got, [])
+
+    def test_same_sensor_under_its_home_name_is_not_added_twice(self):
+        # Govee's cloud names it H5054_A00A_Washer (monitored), HA's Govee
+        # integration names it by its home.csv name: one device, one monitor.
+        existing = [mon("H5054_A00A_Washer", Check="cloud", BatteryBelow="20",
+                        Match="govee-app=H5054_A00A_Washer")]
+        home_rows = [{"Name": "WashRoom Washer Leak Sensor",
+                      "AppNames": "govee=H5054_A00A_Washer"}]
+        rds = [reading("govee-app", "H5054_A00A_Washer", 85),
+               reading("ha", "WashRoom Washer Leak Sensor", 85),
+               reading("ha", "Guest Room Ecobee Sensor", 100)]
+        got = [m["Device"] for m, _ in monitor.auto_track({}, rds, existing, home_rows)]
+        self.assertEqual(got, ["Guest Room Ecobee Sensor"])
+        # and through the home row's own name, when the monitor carries it
+        existing = [mon("WashRoom Washer Leak Sensor", BatteryBelow="20")]
+        rds = [reading("govee-app", "H5054_A00A_Washer", 85)]
+        self.assertEqual(monitor.auto_track({}, rds, existing, home_rows), [])
+
+    def test_untracked_stays_untracked(self):
+        # turned off on the Batteries page: its row stays, threshold blank
+        off = mon("Guest Room Ecobee Sensor", BatteryBelow="", Check="cloud")
+        got = monitor.auto_track({}, [reading("ha", "Guest Room Ecobee Sensor", 100)], [off])
+        self.assertEqual(got, [])
+
 
 def govee_dev(name, sku, settings=None, data=None):
     import json

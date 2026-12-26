@@ -73,8 +73,14 @@ refresh and, when editing isn't allowed, hides the edit controls and shows
 editable, and a write it refuses shows its reason. A refused write (403
 `{"error", "view_only": true}`) shows the agent's message.
 
+The tabs follow the web pages' order (Devices, Rooms, Batteries, People, then
+Activity and Status), and the strip under the header is the tab's own
+summary, as each web page has one.
+
 The **Batteries** tab lists battery devices worst first, with level, battery
-type, last change and next expected change. Each shows its name, room, type,
+type, last change and next expected change. Devices the agent began tracking
+on its own this week are marked *new*; a raw Bluetooth id with no room says
+*name it*. Each shows its name, room, type,
 app and model ("Garage Door Lock · Garage · lock · Smart Life"). The list
 groups by room, type or app, and filters as you type. Tap one for its history:
 a chart of its level over time, every level reading, and its change log

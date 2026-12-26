@@ -299,6 +299,16 @@ limit or its battery drops to a threshold, and one more when it recovers:
 ./netinv.py monitor check --email       # one pass on its own, no network sweep
 ```
 
+**Every smart-home battery is tracked.** Each cloud pass adds a monitor (at
+20%) for any battery device a cloud reports that no monitor names yet: a new
+Zigbee sensor in Home Assistant, an ecobee room sensor, a Tuya valve. Phones,
+laptops and watches are never added (they're charged, not changed). The
+Batteries page marks these *new* for a week; untick *Track its battery* to
+stop one, and it stays untracked. Bluetooth names can't be trusted (anything
+nearby can broadcast one), so a Bluetooth device is added by itself only when
+a cloud or `home.csv` already knows its name; others wait for `monitor
+suggest`. Set `auto_track_batteries = no` to add them only by hand.
+
 `monitors.csv` is one row per device, editable by hand:
 
 | Column | Meaning |
@@ -328,6 +338,9 @@ bleak`; macOS asks once to allow Bluetooth). It only listens, so it uses no
 network. A sensor counts as online when the scan hears it, and Govee
 H5074 / H507x / H510x / H517x broadcasts carry the battery. One scan can
 miss a sensor, so give `ble` monitors a limit of hours, not minutes.
+Only smart-home kit is kept from a scan (Govee, MyQ, B-hyve, WaterGuru,
+Tuya, SwitchBot, Xiaomi/Aqara, Inkbird, smart locks, and any name a `ble=`
+monitor watches); phones, earbuds, cars and TVs heard nearby are dropped.
 macOS hides Bluetooth MACs, so a monitor is named after what the sensor
 broadcasts (`H5101_4670`). Rename the `Device` and keep
 `Match ble=H5101_4670`.
@@ -895,6 +908,7 @@ non-`192.168.1.x` networks work by setting it.
 | `NETINV_ROUTER_COOLDOWN_MIN` | `router_cooldown_min` | `30` | Lockout back-off minutes |
 | `NETINV_HOME_SSIDS` | `home_ssids` | — | Comma-separated home SSIDs for `wifi-scan` |
 | `NETINV_MONITOR_CLOUD_EVERY` | `monitor_cloud_every` | `1h` | How often monitors ask the clouds for batteries |
+| `NETINV_AUTO_TRACK_BATTERIES` | `auto_track_batteries` | `yes` | Add a monitor for each new smart-home battery device a cloud reports (never phones or laptops) |
 | `NETINV_HEARTBEAT_URL` | `heartbeat_url` | — | Dead-man URL fetched after each watch poll / monitor check |
 | `NETINV_SYNC_TARGET` | `sync_target` | — | Copy the watch syncs with (`user@host[:path]` or a directory) |
 | `NETINV_SYNC_EVERY` | `sync_every` | `15m` | How often the watch syncs |

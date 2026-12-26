@@ -137,10 +137,15 @@ void main() {
 
   test('battery forecast text and due', () {
     final s = {'forecast': {'date': '2027-05-24', 'days': 175, 'per_month': 12.9, 'at': 20}, 'next_due': '2027-01-01'};
-    expect(batteryForecastText(s), 'reaches 20% around 2027-05-24 (falling ~12.9 points a month)');
-    expect(batteryNextText(s), '~2027-05-24');
-    expect(batteryNextText({'next_due': '2027-01-01'}), 'next ~2027-01-01');
+    final now = DateTime(2026, 11, 30);
+    expect(batteryForecastText(s, now: now), 'reaches 20% around May 24 2027 (falling ~12.9 points a month)');
+    expect(batteryNextText(s, now: now), '~May 24 2027');
+    expect(batteryNextText({'next_due': '2026-12-01'}, now: now), 'next ~tomorrow');
     expect(batteryNextText({}), '');
+    // the web's dayAt wording
+    expect(dayText('2026-11-21', now), 'Nov 21');
+    expect(dayText('2026-11-29', now), 'yesterday');
+    expect(dayText('', now), '');
     expect(batteryDue(s, '2026-11-30'), isFalse);
     expect(batteryDue({'forecast': {'date': '2026-12-05', 'days': 5}}, '2026-11-30'), isTrue);
   });
