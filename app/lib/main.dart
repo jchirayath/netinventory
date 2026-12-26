@@ -28,11 +28,21 @@ void main() => runApp(const NetInvApp());
 // Extracted as top-level functions so they can be unit-tested without a
 // running app or network. The Devices tab delegates to these.
 
-String deviceName(Map d) => (d['Device'] as String?)?.isNotEmpty == true
-    ? d['Device']
-    : (d['Hostname'] as String?)?.isNotEmpty == true
-        ? d['Hostname']
-        : '(unnamed)';
+/// What every page calls a device: the Rooms board's name (home_name), else
+/// its network name, else its hostname.
+String deviceName(Map d) => (d['home_name'] as String?)?.isNotEmpty == true
+    ? d['home_name']
+    : (d['Device'] as String?)?.isNotEmpty == true
+        ? d['Device']
+        : (d['Hostname'] as String?)?.isNotEmpty == true
+            ? d['Hostname']
+            : '(unnamed)';
+
+/// Its network name when that differs from [deviceName], else ''.
+String networkName(Map d) {
+  final net = '${d['Device'] ?? ''}';
+  return net.isNotEmpty && net.toLowerCase() != deviceName(d).toLowerCase() ? net : '';
+}
 
 int ipNum(String ip) =>
     ip.split('.').fold(0, (a, p) => a * 256 + (int.tryParse(p) ?? 0));
@@ -55,6 +65,11 @@ bool passDevice(Map d,
 }
 
 int cmpDevice(Map a, Map b, String sortKey, bool sortAsc) {
+  // gone devices sink below the live ones, unless sorting by status (as the web)
+  if (sortKey != 'Status') {
+    final z = (a['Status'] == 'defunct' ? 1 : 0) - (b['Status'] == 'defunct' ? 1 : 0);
+    if (z != 0) return z;
+  }
   int r;
   switch (sortKey) {
     case 'Name':
@@ -75,7 +90,9 @@ int cmpDevice(Map a, Map b, String sortKey, bool sortAsc) {
     case 'Status':
       r = '${a['Status']}'.compareTo('${b['Status']}');
       break;
-    default: // IP
+    default: // IP; no address last
+      final na = '${a['IP'] ?? ''}'.isEmpty, nb = '${b['IP'] ?? ''}'.isEmpty;
+      if (na != nb) return na ? 1 : -1;
       r = ipNum('${a['IP']}').compareTo(ipNum('${b['IP']}'));
   }
   return sortAsc ? r : -r;
@@ -470,7 +487,7 @@ class _HomePageState extends State<HomePage> {
       body: SafeArea(
         child: Column(children: [
           _header(),
-          if (_error == null) _statStrip(),
+          if (_error == null) _statStrip(),  // this tab's summary, like the web's
           const Divider(),
           Expanded(
             child: _needSignIn
@@ -594,7 +611,11 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  /// The tab's summary line, as each web page has one under its title: the
+  /// device counts on Devices, battery counts on Batteries, none elsewhere.
   Widget _statStrip() {
+    if (_tab == 2) return _batteryStrip();
+    if (_tab != 0) return const SizedBox(height: 4);
     final s = _summary;
     if (s.isEmpty) return const SizedBox(height: 4);
     // scrolls sideways where four pills don't fit (a phone)
@@ -625,6 +646,33 @@ class _HomePageState extends State<HomePage> {
             label: 'unnamed',
             color: Brand.fair,
             icon: Icons.help_outline_rounded),
+      ]),
+    );
+  }
+
+  Widget _batteryStrip() {
+    final all = ((_batteries['devices'] as List?) ?? const []).cast<Map>();
+    if (all.isEmpty) return const SizedBox(height: 4);
+    final low = all.where((d) => d['tracked'] == true && batteryLow(d)).length;
+    final off = all.where((d) => d['online'] == false).length;
+    final fresh = all.where(batteryNew).length;
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+      child: Row(children: [
+        StatPill(
+            value: '${all.length}',
+            label: 'batteries',
+            color: Brand.teal,
+            icon: Icons.battery_std_rounded),
+        const SizedBox(width: 8),
+        StatPill(value: '$low', label: 'low', color: Brand.weak, icon: Icons.battery_alert_rounded),
+        const SizedBox(width: 8),
+        StatPill(value: '$off', label: 'offline', color: Brand.fair, icon: Icons.cloud_off_rounded),
+        if (fresh > 0) ...[
+          const SizedBox(width: 8),
+          StatPill(value: '$fresh', label: 'new', color: Brand.good, icon: Icons.fiber_new_rounded),
+        ],
       ]),
     );
   }
@@ -682,11 +730,14 @@ class _HomePageState extends State<HomePage> {
       child: SafeArea(
         top: false,
         child: Row(children: [
+          // the web's order: Devices, Rooms, Batteries, People, then the rest
           item(0, Icons.lan_rounded, 'Devices'),
           item(1, Icons.meeting_room_rounded, 'Rooms'),
-          item(4, Icons.people_alt_rounded, 'People'),
           item(2, Icons.battery_std_rounded, 'Batteries',
-              badge: lowBatteryCount((_batteries['devices'] as List?) ?? const [])),
+              badge: lowBatteryCount(((_batteries['devices'] as List?) ?? const [])
+                  .where((d) => (d as Map)['tracked'] == true)
+                  .toList())),
+          item(4, Icons.people_alt_rounded, 'People'),
           item(3, Icons.notifications_rounded, 'Activity', badge: attention),
           item(5, Icons.monitor_heart_rounded, 'Status', badge: troubledCount(_health)),
         ]),
@@ -985,6 +1036,8 @@ class _HomePageState extends State<HomePage> {
                     [
                       if (offline && deviceSeen(d, DateTime.now()).isNotEmpty)
                         'seen ${deviceSeen(d, DateTime.now())}',
+                      if ('${d['room'] ?? ''}'.isNotEmpty) '${d['room']}',
+                      if (networkName(d).isNotEmpty) networkName(d),
                       '${d['IP']}'.isEmpty ? '—' : '${d['IP']}',
                       '${d['MAC']}',
                       if ('${d['Vendor']}'.isNotEmpty) '${d['Vendor']}',
@@ -1083,7 +1136,7 @@ class _HomePageState extends State<HomePage> {
       decoration: const InputDecoration(
         prefixIcon: Icon(Icons.search_rounded, size: 17),
         prefixIconConstraints: BoxConstraints(minWidth: 34, minHeight: 30),
-        hintText: 'Search all fields…',
+        hintText: 'Search devices…',
       ),
       onChanged: (v) => setState(() => _filter = v),
     );

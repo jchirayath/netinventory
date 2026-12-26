@@ -32,6 +32,20 @@ String seenText(String? s, DateTime now) {
       '${dd >= 0 && dd < 60 ? ' (${dd}d ago)' : ''}';
 }
 
+/// A day with no time of day, past or coming, as the web's dayAt says it:
+/// "today", "yesterday", "tomorrow", "Nov 21", "Sep 19 2027" (the year when
+/// it isn't this one). For battery changes and when one is due. '' for none.
+String dayText(String? s, DateTime now) {
+  if (s == null || s.length < 10) return s ?? '';
+  final t = DateTime.tryParse(s.substring(0, 10));
+  if (t == null) return s;
+  final dd = (DateTime(now.year, now.month, now.day).difference(t).inHours / 24).round();
+  if (dd == 0) return 'today';
+  if (dd == 1) return 'yesterday';
+  if (dd == -1) return 'tomorrow';
+  return '${_months[t.month - 1]} ${t.day}${t.year != now.year ? ' ${t.year}' : ''}';
+}
+
 /// A device row's last seen: "now" when online, else [seenText] of its
 /// last_seen_at (or LastSeen's date from an older agent).
 String deviceSeen(Map d, DateTime now) => d['Status'] == 'online'

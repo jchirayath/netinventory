@@ -53,4 +53,18 @@ void main() {
         home: Scaffold(body: Text(statusSummary([{'label': 'Scan', 'state': 'ok'}])))));
     expect(find.text('All 1 sources working'), findsOneWidget);
   });
+
+  test('sources group as the web Status page does', () {
+    final g = groupSources([
+      {'name': 'Backups', 'kind': 'system'},
+      {'name': 'Blink', 'kind': 'cloud'},
+      {'name': 'Network scan', 'kind': 'network'},
+      {'name': 'HA: cast', 'kind': 'people'},
+      {'name': 'Odd', 'kind': 'new-kind'},
+    ]);
+    expect(g.map((x) => x.$1).toList(),
+        ['Home network', 'Integrations', 'Presence (for People)', 'System']);
+    expect(g.last.$2.map((s) => s['name']).toList(), ['Backups', 'Odd']);
+    expect(groupSources([]), isEmpty);
+  });
 }
