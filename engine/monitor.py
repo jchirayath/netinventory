@@ -453,13 +453,19 @@ def auto_track(master, readings, existing, home_rows=(), self_macs=()):
     that no monitor names yet. Never always-on suggestions (a NAS, a Mac),
     and never anything personal. Untracking a device keeps its row with the
     threshold off, so it is not added again."""
+    # Bluetooth names are unauthenticated (anything nearby can broadcast
+    # 'H5101_ABCD'), so a ble device is added by itself only when something
+    # trusted already knows that name: a cloud reading, or a home.csv app
+    # name ('govee=H5101_4670'). Otherwise it waits for `monitor suggest`.
+    known = {norm(rd["name"]) for rd in readings or [] if rd["provider"] != "ble" and rd.get("name")}
+    for h in home_rows:
+        known |= {norm(n) for n in home.parse_app_names(h.get("AppNames", "")).values()}
     out = []
     for m, why in suggest(master, readings, existing, home_rows, self_macs):
         if not m["BatteryBelow"]:
             continue
-        # Bluetooth names are unauthenticated: only Govee's own full pattern
-        # that carried a level, so a neighbour's broadcast can't add rows.
-        if m["Check"] == "ble" and not (GOVEE_BLE.fullmatch(m["Device"]) and "%" in why):
+        if m["Check"] == "ble" and not (GOVEE_BLE.fullmatch(m["Device"]) and "%" in why
+                                        and norm(m["Device"]) in known):
             continue
         out.append((m, why))
     return out[:AUTO_TRACK_MAX]
