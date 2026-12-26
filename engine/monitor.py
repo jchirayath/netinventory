@@ -487,6 +487,23 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     # doesn't add 'Garbage Door' beside 'Outside Garbage Door Camera'.
     used = {id(rd) for rd in (match_reading(m, rows_for(m, master), readings, home_rows)
                               for m in existing) if rd is not None}
+    # Every name an existing monitor already goes by: its own, its Match's,
+    # and the home.csv row it is (that row's Name and app names). A device
+    # one cloud reports by its home name ('WashRoom Washer Leak Sensor', via
+    # HA) and another by its own ('govee-app=H5054_A00A_Washer') is one
+    # device: never a second monitor.
+    covered = set()
+    for m in existing:
+        own = {norm(m["Device"])}
+        if m.get("Match"):
+            own.add(norm(m["Match"].partition("=")[2]))
+        for h in home_rows:
+            names = {norm(n) for n in home.parse_app_names(h.get("AppNames", "")).values()}
+            hn = norm(h.get("Name") or h.get("Device") or "")
+            if (hn and hn in own) or names & own:
+                own |= names | ({hn} if hn else set())
+        covered |= own
+    covered.discard("")
 
     def add(row, why):
         have.add(norm(row["Device"]))
@@ -529,7 +546,8 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     # battery in their advertisement; never tags, phones or cars.
     for rd in readings:
         ble = rd["provider"] == "ble"
-        if id(rd) in used or norm(rd["name"]) in have or personal(rd["name"], rd.get("model", "")):
+        if id(rd) in used or norm(rd["name"]) in have or norm(rd["name"]) in covered \
+                or personal(rd["name"], rd.get("model", "")):
             continue
         sensor = (ble and re.match(r"H\d{4}", rd["name"])) or rd["provider"] == "govee-app"
         if rd.get("pct") is None and not sensor:

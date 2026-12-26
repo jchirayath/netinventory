@@ -331,6 +331,23 @@ class TestAutoTrack(unittest.TestCase):
         got = monitor.auto_track(master, [reading("ha", "iPhone JC", 70)], [])
         self.assertEqual(got, [])
 
+    def test_same_sensor_under_its_home_name_is_not_added_twice(self):
+        # Govee's cloud names it H5054_A00A_Washer (monitored), HA's Govee
+        # integration names it by its home.csv name: one device, one monitor.
+        existing = [mon("H5054_A00A_Washer", Check="cloud", BatteryBelow="20",
+                        Match="govee-app=H5054_A00A_Washer")]
+        home_rows = [{"Name": "WashRoom Washer Leak Sensor",
+                      "AppNames": "govee=H5054_A00A_Washer"}]
+        rds = [reading("govee-app", "H5054_A00A_Washer", 85),
+               reading("ha", "WashRoom Washer Leak Sensor", 85),
+               reading("ha", "Guest Room Ecobee Sensor", 100)]
+        got = [m["Device"] for m, _ in monitor.auto_track({}, rds, existing, home_rows)]
+        self.assertEqual(got, ["Guest Room Ecobee Sensor"])
+        # and through the home row's own name, when the monitor carries it
+        existing = [mon("WashRoom Washer Leak Sensor", BatteryBelow="20")]
+        rds = [reading("govee-app", "H5054_A00A_Washer", 85)]
+        self.assertEqual(monitor.auto_track({}, rds, existing, home_rows), [])
+
     def test_untracked_stays_untracked(self):
         # turned off on the Batteries page: its row stays, threshold blank
         off = mon("Guest Room Ecobee Sensor", BatteryBelow="", Check="cloud")
