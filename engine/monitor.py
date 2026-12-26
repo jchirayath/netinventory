@@ -428,6 +428,25 @@ ALWAYS_ON = [
     (re.compile(r"camera|\bcam\b|blink.mini|doorbell|\bdvr\b|\bnvr\b", re.I), "2h", "camera"),
 ]
 DEFAULT_BATTERY = 20
+# What people carry: their batteries are charged, not changed, so they are
+# never battery-tracked here (a phone's HA app reports one).
+PERSONAL = re.compile(r"iphone|ipad|android|galaxy|pixel|\bphone\b|macbook|laptop|"
+                      r"\bwatch\b|airpods|\bbuds\b|headphone|earbud|kindle|tablet", re.I)
+
+
+def personal(*names):
+    """True when any of these names is a phone, laptop, watch or earbuds."""
+    return any(PERSONAL.search(n or "") for n in names)
+
+
+def auto_track(master, readings, existing, home_rows=(), self_macs=()):
+    """The battery suggestions a cloud pass adds by itself: smart-home
+    devices whose cloud reports a battery (or a Govee Bluetooth sensor) and
+    that no monitor names yet. Never always-on suggestions (a NAS, a Mac),
+    and never anything personal. Untracking a device keeps its row with the
+    threshold off, so it is not added again."""
+    return [(m, why) for m, why in suggest(master, readings, existing, home_rows, self_macs)
+            if m["BatteryBelow"]]
 
 
 def suggest(master, readings, existing, home_rows=(), self_macs=()):
@@ -461,6 +480,9 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
         m = {"Device": name, "Enabled": "yes", "OfflineAfter": "", "BatteryBelow": "",
              "Check": "", "Match": "", "Notes": ""}
         rd = match_reading(m, rows, readings, home_rows)
+        if rd and rd.get("pct") is not None and personal(hay, rd["name"]):
+            used.add(id(rd))                  # a phone's battery: charged, not changed
+            continue
         if rd and rd.get("pct") is not None:
             # A battery device sleeps off Wi-Fi between check-ins (so it can
             # look defunct here); only its cloud knows whether it is gone.
@@ -485,7 +507,7 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     # battery in their advertisement; never tags, phones or cars.
     for rd in readings:
         ble = rd["provider"] == "ble"
-        if id(rd) in used or norm(rd["name"]) in have:
+        if id(rd) in used or norm(rd["name"]) in have or personal(rd["name"], rd.get("model", "")):
             continue
         sensor = (ble and re.match(r"H\d{4}", rd["name"])) or rd["provider"] == "govee-app"
         if rd.get("pct") is None and not sensor:

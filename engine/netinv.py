@@ -137,6 +137,10 @@ EVENTS_RETENTION_DAYS = int(_cfg("events_retention_days",
 # which mails you itself if this Mac or the watch stops checking in.
 MONITOR_CLOUD_EVERY = _cfg("monitor_cloud_every", "NETINV_MONITOR_CLOUD_EVERY", "1h")
 HEARTBEAT_URL = _cfg("heartbeat_url", "NETINV_HEARTBEAT_URL", "")
+# Track every smart-home battery a cloud reports (auto_track_batteries): 'no'
+# leaves new ones to `netinv monitor suggest --apply`.
+AUTO_TRACK_BATTERIES = _cfg("auto_track_batteries", "NETINV_AUTO_TRACK_BATTERIES",
+                            "yes").lower() in ("yes", "1", "true", "on")
 # Another copy to keep in step (sync.py): 'user@pi[:path]' or a directory.
 # watch syncs with it every SYNC_EVERY.
 SYNC_TARGET = _cfg("sync_target", "NETINV_SYNC_TARGET", "")
@@ -3373,7 +3377,7 @@ def collect_source(src):
             return {}
         data["rows"] = router_scan(user, pw)
     elif src == "ble":
-        got = connectors.battery_ble()
+        got = connectors.battery_ble(keep=ble_watched())
         source_ok("ble", got is not None, count=len(got) if got else None,
                   message="" if got is not None else "Bluetooth scan unavailable here")
         data["readings"] = got or []
@@ -3614,7 +3618,7 @@ def refresh_source(src, master=None):
             gateway_refresh(master, creds)
             save_master(master, base)
     elif src == "ble":
-        got = connectors.battery_ble()
+        got = connectors.battery_ble(keep=ble_watched())
         source_ok("ble", got is not None, count=len(got) if got else None,
                   message="" if got is not None else "Bluetooth scan unavailable")
     elif src == "kasa":
@@ -4333,7 +4337,7 @@ def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
     if wants_cloud and (cloud == "now" or (cloud == "auto" and (
             last is None or (now - last).total_seconds() >= every))):
         import connectors
-        readings = connectors.batteries(report=source_ok)
+        readings = connectors.batteries(report=source_ok, ble_keep=ble_watched())
         meta["cloud_at"] = monitor._iso(now)
         print(f"  monitors: {sum(not r.get('presence') for r in readings)} battery reading(s) "
               f"from the clouds")
@@ -4344,6 +4348,7 @@ def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
     if readings is not None:
         record_battery_levels(before, {k: v.get("battery") for k, v in state.items()
                                        if k != "_meta"})
+        auto_track_batteries(master, readings, home_rows, meta, now)
     # forget devices taken out of monitors.csv
     names = {m["Device"] for m in monitor.load(MONITORS_CSV)}
     for k in [k for k in state if k != "_meta" and k not in names]:
@@ -4358,6 +4363,31 @@ def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
         meta["undelivered"] = failed[-50:]
     monitor.save_state(MONITOR_STATE, state)
     return alerts
+
+
+def auto_track_batteries(master, readings, home_rows, meta, now):
+    """Every smart-home battery device gets tracked: a cloud pass that hears
+    a battery no monitor names (a new Zigbee sensor in Home Assistant, an
+    ecobee room sensor, a Govee Bluetooth sensor) adds its monitor at the
+    default threshold (monitor.auto_track; never phones or laptops).
+    monitors.csv is read right before it is written (it is edited by hand
+    too). meta['auto_tracked'] keeps when each was added, for the Batteries
+    page's 'new' mark. Returns the names added."""
+    import monitor
+    if not AUTO_TRACK_BATTERIES:
+        return []
+    fresh = monitor.load(MONITORS_CSV)
+    rows = monitor.auto_track(master, [r for r in readings if not r.get("presence")], fresh,
+                              home_rows, local_macs())
+    if not rows:
+        return []
+    monitor.save(MONITORS_CSV, fresh + [m for m, _ in rows])
+    added = meta.setdefault("auto_tracked", {})
+    for m, why in rows:
+        added[m["Device"]] = monitor._iso(now)
+        log(f"battery: now tracking {m['Device']} ({why})")
+        print(f"  monitors: now tracking {m['Device']}'s battery ({why})")
+    return [m["Device"] for m, _ in rows]
 
 
 def record_battery_levels(before, after):
@@ -4420,6 +4450,21 @@ def battery_backfill(days=None, dry_run=False, log_fn=print):
            f"{len(want)} Home Assistant battery device(s)"
            + (" (dry run: nothing written)" if dry_run and added else ""))
     return added
+
+
+def ble_watched():
+    """Bluetooth names a monitor watches ('ble=H5043_7038', or a Check=ble
+    row's own name): the scan keeps these even if they don't look like
+    smart-home kit (connectors.ble_smart_home)."""
+    import monitor
+    out = set()
+    for m in monitor.load(MONITORS_CSV):
+        prov, _, name = (m.get("Match") or "").partition("=")
+        if prov.strip() == "ble" and name.strip():
+            out.add(name.strip())
+        elif (m.get("Check") or "").strip() == "ble":
+            out.add(m["Device"])
+    return out
 
 
 def battery_levels():
@@ -4593,11 +4638,15 @@ def api_batteries():
     summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels,
                                   thresholds=battery_thresholds(mons))
     state = monitor.load_state(MONITOR_STATE)
+    added = (state.get("_meta") or {}).get("auto_tracked") or {}
+    week_ago = (dt.datetime.now() - dt.timedelta(days=7)).isoformat(timespec="seconds")
     for s in summaries:
         s.update(details.get(s["device"]) or battery_details(
             s["device"], None, levels.get(s["device"]), master, home_rows, device_rooms, rooms,
             apps))
         s.update(battery_status(s["device"], mons.get(s["device"]), state))
+        # tracked by itself this week (auto_track_batteries): the page marks it new
+        s["new"] = added.get(s["device"], "") if added.get(s["device"], "") >= week_ago else ""
     return {"devices": summaries,
             "log": sorted(log, key=lambda r: (r["Date"], r["Updated"]), reverse=True),
             "events": list(battery.EVENTS),

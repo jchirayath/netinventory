@@ -277,6 +277,43 @@ class TestBluetooth(unittest.TestCase):
         self.assertEqual(got["H5043_7038"]["BatteryBelow"], "20")
         self.assertNotIn("Jacob's Keys", got)
 
+    def test_ble_keeps_only_smart_home(self):
+        for name in ("H5101_4670", "MyQ-D5E", "bhyve_419648", "WaterGuru:92DECB", "TY",
+                     "WoSensorTH", "LYWSD03MMC", "Yale Lock"):
+            self.assertTrue(connectors.ble_smart_home(name), name)
+        for name in ("Jacob's AirPods Pro", "iPhone", "[TV] Samsung", "Tile", "Model Y",
+                     "TYPE-C hub"):
+            self.assertFalse(connectors.ble_smart_home(name), name)
+        # a name a monitor already watches stays, whatever it looks like
+        self.assertTrue(connectors.ble_smart_home("Pool Float", keep={"Pool Float"}))
+
+
+class TestAutoTrack(unittest.TestCase):
+    def test_new_smart_home_batteries_are_tracked(self):
+        rds = [reading("ha", "Guest Room Ecobee Sensor", 100),
+               reading("tuya", "Drain-Valve Controller", 28),
+               reading("ble", "H5101_4670", 71),
+               reading("ha", "iPhone JC", 70),                  # charged, not changed
+               reading("ha", "Kitchen Speaker", None)]          # online only, no battery
+        master = {"AA:BB:CC:00:00:01": row("QNAP NAS", "AA:BB:CC:00:00:01")}
+        got = {m["Device"]: m for m, _ in monitor.auto_track(master, rds, [])}
+        self.assertEqual(set(got), {"Guest Room Ecobee Sensor", "Drain-Valve Controller",
+                                    "H5101_4670"})
+        self.assertEqual(got["Drain-Valve Controller"]["BatteryBelow"], "20")
+        self.assertEqual(got["H5101_4670"]["Check"], "ble")
+        self.assertNotIn("QNAP NAS", got)                       # always-on: not a battery
+
+    def test_phone_on_the_network_is_not_tracked(self):
+        master = {"AA:BB:CC:00:00:01": row("iPhone JC", "AA:BB:CC:00:00:01")}
+        got = monitor.auto_track(master, [reading("ha", "iPhone JC", 70)], [])
+        self.assertEqual(got, [])
+
+    def test_untracked_stays_untracked(self):
+        # turned off on the Batteries page: its row stays, threshold blank
+        off = mon("Guest Room Ecobee Sensor", BatteryBelow="", Check="cloud")
+        got = monitor.auto_track({}, [reading("ha", "Guest Room Ecobee Sensor", 100)], [off])
+        self.assertEqual(got, [])
+
 
 def govee_dev(name, sku, settings=None, data=None):
     import json

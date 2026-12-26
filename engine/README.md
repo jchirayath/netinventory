@@ -895,6 +895,7 @@ non-`192.168.1.x` networks work by setting it.
 | `NETINV_ROUTER_COOLDOWN_MIN` | `router_cooldown_min` | `30` | Lockout back-off minutes |
 | `NETINV_HOME_SSIDS` | `home_ssids` | — | Comma-separated home SSIDs for `wifi-scan` |
 | `NETINV_MONITOR_CLOUD_EVERY` | `monitor_cloud_every` | `1h` | How often monitors ask the clouds for batteries |
+| `NETINV_AUTO_TRACK_BATTERIES` | `auto_track_batteries` | `yes` | Add a monitor for each new smart-home battery device a cloud reports (never phones or laptops) |
 | `NETINV_HEARTBEAT_URL` | `heartbeat_url` | — | Dead-man URL fetched after each watch poll / monitor check |
 | `NETINV_SYNC_TARGET` | `sync_target` | — | Copy the watch syncs with (`user@host[:path]` or a directory) |
 | `NETINV_SYNC_EVERY` | `sync_every` | `15m` | How often the watch syncs |

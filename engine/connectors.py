@@ -1688,6 +1688,25 @@ def ble_name(name):
     return re.sub(r"^(GV(?=H\d)|Govee_|ihoment_)", "", (name or "").strip())
 
 
+# Bluetooth advertisers worth keeping: smart-home sensors, locks and their
+# bridges, by the name they advertise (after ble_name). Everything else a
+# scan hears (phones, earbuds, cars, TVs, tags) is not this home's smart-home
+# kit and is dropped, so it is never counted, matched or tracked.
+BLE_SMART_HOME = re.compile(
+    r"^(H\d{4}|GVH|Govee|ihoment|MyQ|bhyve|WaterGuru|TY$|TY[_-]|"
+    r"Wo(Hand|Sensor|Contact|Motion|Curtain|Lock|IOSensor)|SwitchBot|"
+    r"LUMI|Aqara|LYWSD|MJ_?HT|MHO-|ATC_|"
+    r"sps$|tps$|IBS-|Inkbird|ThermoPro|TP\d{3}|SensorPush|"
+    r"Yale|August|Schlage|Kwikset|Ultraloq|U-Bolt|Nuki|Level|Eve |ecobee|Flume|"
+    r"Mopeka|Ring|Blink|Wyze|Kasa|Tuya|SmartLife|Shelly)", re.I)
+
+
+def ble_smart_home(name, keep=()):
+    """True when a Bluetooth name is a smart-home device, or one a monitor
+    already watches (keep: names from 'ble=...' matches)."""
+    return bool(BLE_SMART_HOME.match(name or "")) or name in keep
+
+
 def govee_ble_battery(mfr):
     """Battery percent from a Govee thermometer's BLE advertisement, or None.
     mfr: {company id: bytes}. Layouts as decoded by Home Assistant's govee-ble."""
@@ -1702,14 +1721,15 @@ def govee_ble_battery(mfr):
     return None
 
 
-def battery_ble(_c=None, seconds=30):
-    """Bluetooth devices this Mac hears in a passive scan (it listens, sends
-    nothing, and uses no network). Sensors that broadcast every few seconds
-    still get missed by a short scan, hence 30s; a monitor's OfflineAfter
-    spans many scans, so one miss never alerts. Every named advertiser counts as online,
-    with a battery for Govee thermometers. None if the scan can't run, or
-    hears nothing at all (Bluetooth off, or no permission), so nobody is
-    called offline because the radio was."""
+def battery_ble(_c=None, seconds=30, keep=()):
+    """Smart-home Bluetooth devices this Mac hears in a passive scan (it
+    listens, sends nothing, and uses no network). Sensors that broadcast every
+    few seconds still get missed by a short scan, hence 30s; a monitor's
+    OfflineAfter spans many scans, so one miss never alerts. Each smart-home
+    advertiser (ble_smart_home; keep: names monitors watch) counts as online,
+    with a battery for Govee thermometers; anything else heard is dropped.
+    None if the scan can't run, or hears nothing at all (Bluetooth off, or no
+    permission), so nobody is called offline because the radio was."""
     try:
         import asyncio
         from bleak import BleakScanner
@@ -1734,7 +1754,8 @@ def battery_ble(_c=None, seconds=30):
         return None
     if not heard:
         return None
-    return [_reading("ble", n, pct, True, model="bluetooth") for n, pct in heard.items()]
+    return [_reading("ble", n, pct, True, model="bluetooth") for n, pct in heard.items()
+            if ble_smart_home(n, keep)]
 
 
 BATTERY_READERS = {"ha": battery_ha, "tuya": battery_tuya, "blink": battery_blink,
@@ -1742,13 +1763,14 @@ BATTERY_READERS = {"ha": battery_ha, "tuya": battery_tuya, "blink": battery_blin
                    "waterguru": battery_waterguru}
 
 
-def batteries(providers=None, log=print, ble=True, report=None):
+def batteries(providers=None, log=print, ble=True, report=None, ble_keep=()):
     """Battery/online readings from every configured cloud that has them,
     plus this Mac's Bluetooth scan. One failing source is reported and
     skipped, never fatal. A scan that heard nothing adds no readings, so any
     'ble' reading means it ran: how a 'ble' monitor tells 'not heard' from
     'not asked'. report(source, ok, count, message), if given, hears how
-    each source went (health.py)."""
+    each source went (health.py). ble_keep: Bluetooth names monitors watch,
+    kept even when they don't look like smart-home kit."""
     import sources
     report = report or (lambda *a: None)
     out = []
@@ -1772,7 +1794,7 @@ def batteries(providers=None, log=print, ble=True, report=None):
         for p, got in sources.remote_results("readings").items():
             out += [r for r in got if isinstance(r, dict)]
     if ble and sources.runs_here("ble"):
-        got = battery_ble()
+        got = battery_ble(keep=ble_keep)
         if got is None:
             log("  ! bluetooth: scan unavailable (pip install bleak; allow Bluetooth "
                 "for this Python in System Settings > Privacy)")
