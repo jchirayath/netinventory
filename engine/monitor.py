@@ -476,7 +476,11 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     hubs) for offline alerts, and every device a cloud reports a battery for.
     Never repeats a Device already in `existing`; skips this machine (it
     cannot report itself offline). Returns [(row, reason)]."""
-    have = {norm(m["Device"]) for m in existing}
+    # One device, one name: Home Assistant writes a Govee sensor "H5101 4670"
+    # where its Bluetooth broadcast says "H5101_4670".
+    def ident(s):
+        return " ".join(norm(s).replace("_", " ").split())
+    have = {ident(m["Device"]) for m in existing}
     out = []
     devices = {}
     for r in master.values():
@@ -494,23 +498,23 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     # device: never a second monitor.
     covered = set()
     for m in existing:
-        own = {norm(m["Device"])}
+        own = {ident(m["Device"])}
         if m.get("Match"):
-            own.add(norm(m["Match"].partition("=")[2]))
+            own.add(ident(m["Match"].partition("=")[2]))
         for h in home_rows:
-            names = {norm(n) for n in home.parse_app_names(h.get("AppNames", "")).values()}
-            hn = norm(h.get("Name") or h.get("Device") or "")
+            names = {ident(n) for n in home.parse_app_names(h.get("AppNames", "")).values()}
+            hn = ident(h.get("Name") or h.get("Device") or "")
             if (hn and hn in own) or names & own:
                 own |= names | ({hn} if hn else set())
         covered |= own
     covered.discard("")
 
     def add(row, why):
-        have.add(norm(row["Device"]))
+        have.add(ident(row["Device"]))
         out.append((row, why))
 
     for key, rows in sorted(devices.items()):
-        if key in have or any(r["MAC"] in self_macs for r in rows):
+        if ident(key) in have or any(r["MAC"] in self_macs for r in rows):
             continue
         name = rows[0]["Device"]
         hay = " ".join([name] + [r["Hostname"] + " " + r["Vendor"] for r in rows])
@@ -546,7 +550,7 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
     # battery in their advertisement; never tags, phones or cars.
     for rd in readings:
         ble = rd["provider"] == "ble"
-        if id(rd) in used or norm(rd["name"]) in have or norm(rd["name"]) in covered \
+        if id(rd) in used or ident(rd["name"]) in have or ident(rd["name"]) in covered \
                 or personal(rd["name"], rd.get("model", "")):
             continue
         sensor = (ble and re.match(r"H\d{4}", rd["name"])) or rd["provider"] == "govee-app"

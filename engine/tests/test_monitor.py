@@ -348,6 +348,12 @@ class TestAutoTrack(unittest.TestCase):
         rds = [reading("govee-app", "H5054_A00A_Washer", 85)]
         self.assertEqual(monitor.auto_track({}, rds, existing, home_rows), [])
 
+    def test_space_and_underscore_name_one_sensor(self):
+        # Bluetooth hears "H5101_4670"; HA's Govee integration says "H5101 4670"
+        existing = [mon("H5101_4670", Check="ble", BatteryBelow="20", Match="ble=H5101_4670")]
+        rds = [reading("ha", "H5101 4670", 77)]
+        self.assertEqual(monitor.auto_track({}, rds, existing), [])
+
     def test_untracked_stays_untracked(self):
         # turned off on the Batteries page: its row stays, threshold blank
         off = mon("Guest Room Ecobee Sensor", BatteryBelow="", Check="cloud")
