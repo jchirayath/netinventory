@@ -503,9 +503,11 @@ def suggest(master, readings, existing, home_rows=(), self_macs=()):
             own.add(ident(m["Match"].partition("=")[2]))
         for h in home_rows:
             names = {ident(n) for n in home.parse_app_names(h.get("AppNames", "")).values()}
-            hn = ident(h.get("Name") or h.get("Device") or "")
-            if (hn and hn in own) or names & own:
-                own |= names | ({hn} if hn else set())
+            # its home name and its network name ('Entry Doorbell' is the
+            # home row whose Device is 'Blink Doorbell Front')
+            hns = {ident(h.get(k) or "") for k in ("Name", "Device")} - {""}
+            if (hns | names) & own:
+                own |= names | hns
         covered |= own
     covered.discard("")
 
