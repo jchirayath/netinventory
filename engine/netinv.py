@@ -4654,8 +4654,8 @@ def api_batteries():
                for d, m in mons.items()}
     # Battery devices: a threshold or a reading, or a lock (locks run on batteries
     # even when nothing reports the level, like the U-Bolt; log its changes by hand).
-    devices = [d for d, m in mons.items()
-               if m["BatteryBelow"] or d in levels or details[d]["type"] == "lock"]
+    devices = [d for d, m in mons.items() if not monitor.no_battery(m)
+               and (m["BatteryBelow"] or d in levels or details[d]["type"] == "lock")]
     limits = battery_thresholds(mons)
     summaries = battery.summarize(devices, log, battery.load_history(BATTERY_HISTORY), levels,
                                   thresholds=limits)

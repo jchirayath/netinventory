@@ -22,7 +22,8 @@ one row each; edit it by hand or with `netinv monitor on|off`:
     Match         optional 'provider=name' for a cloud reading whose name
                   differs from Device ('flume=Flume Sensor'); auto-matched
                   by name, hostname, AppNames or MAC otherwise
-    Notes         free text
+    Notes         free text; "no battery" marks a wired device a cloud still
+                  reports a battery for, left off the Batteries page
 
 State (when each device was last confirmed, what was alerted) lives in
 monitor_state.json. Each alert fires once when a threshold is crossed and
@@ -82,6 +83,13 @@ def fmt_duration(secs):
 def battery_below(m):
     v = m["BatteryBelow"].rstrip("%").strip()
     return int(v) if v.isdigit() else None
+
+
+def no_battery(m):
+    """A row whose Notes say "no battery": a wired device that a cloud
+    still reports a battery for (Blink Minis run on USB, yet Home Assistant
+    calls them 'low'). Its readings are ignored and it isn't a battery device."""
+    return bool(re.search(r"\bno battery\b", m.get("Notes") or "", re.I))
 
 
 def validate(m):

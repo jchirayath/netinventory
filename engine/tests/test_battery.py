@@ -347,6 +347,26 @@ class TestApiBatteries(unittest.TestCase):
                 self.assertIn(k, s)
         self.assertEqual(got["Garage door"]["name"], "Garage Door Lock")
 
+    def test_no_battery_note_keeps_a_wired_device_off(self):
+        """A Blink Mini runs on USB; HA still says its battery is 'low'."""
+        import monitor
+        with tempfile.TemporaryDirectory() as d:
+            paths = {k: os.path.join(d, v) for k, v in {
+                "BATTERY_LOG": "battery_log.csv", "BATTERY_HISTORY": "battery_history.csv",
+                "MONITORS_CSV": "monitors.csv", "MONITOR_STATE": "monitor_state.json",
+                "HOME_CSV": "home.csv", "ROOMS_CSV": "rooms.csv", "APP_ROOMS_CSV": "app_rooms.csv",
+                "APPS_CSV": "apps.csv", "MASTER": "devices.csv"}.items()}
+            m = lambda dev, **kw: {**{k: "" for k in monitor.FIELDS}, "Device": dev,  # noqa: E731
+                                   "Enabled": "yes", "OfflineAfter": "2h", **kw}
+            monitor.save(paths["MONITORS_CSV"], [m("Mini Cam", Notes="wired: no battery"),
+                                                 m("Doorbell")])
+            low = {"pct": 10, "label": "low", "provider": "ha"}
+            with open(paths["MONITOR_STATE"], "w") as f:
+                json.dump({"Mini Cam": {"battery": low}, "Doorbell": {"battery": low}}, f)
+            with mock.patch.multiple(netinv, **paths):
+                got = {s["device"] for s in netinv.api_batteries()["devices"]}
+        self.assertEqual(got, {"Doorbell"})
+
     def test_offline_and_word_only_levels(self):
         """A Blink camera reading 'ok' while offline says both; a word level
         is marked coarse; a numeric one is not; no check means online None."""
