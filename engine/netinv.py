@@ -8446,7 +8446,7 @@ function store(k,v){try{localStorage.setItem(k,v)}catch(e){}}
 try{gb.value=localStorage.getItem('netinvBattGroup')||''}catch(e){}
 // friendly name, then what it is: 'Smart Life DY QSLOCK · Garage door' (the monitor's own name)
 function devCell(s){const sub=[s.model,s.name!=s.device?s.device:''].filter(Boolean).join(' · ');
- const raw=!s.room&&(s.name||s.device)==s.device&&/^H\d{4}_|_[0-9A-F]{4}$/.test(s.device);
+ const raw=!s.room&&(s.name||s.device)==s.device&&/^H\\d{4}_|_[0-9A-F]{4}$/.test(s.device);
  return `<b>${esc(s.name||s.device)}</b>`+(s.new?`<span class=new title="tracked automatically ${esc(seenAt(s.new))}">new</span>`:'')+
   (raw&&WRITABLE?` <span class=cta data-details="${esc(s.device)}">name it</span>`:'')+
   (WRITABLE?` <span class=edit title="edit name, room, type" data-details="${esc(s.device)}">&#9998;</span>`:'')+

@@ -354,6 +354,15 @@ class TestAutoTrack(unittest.TestCase):
         rds = [reading("ha", "H5101 4670", 77)]
         self.assertEqual(monitor.auto_track({}, rds, existing), [])
 
+    def test_home_name_of_a_monitored_network_device_is_not_added(self):
+        # HA reports the Blink doorbell by its home name; its monitor uses
+        # the home row's Device (network) name
+        existing = [mon("Blink Doorbell Front", Check="cloud", BatteryBelow="20")]
+        home_rows = [{"Device": "Blink Doorbell Front", "Name": "Entry Doorbell",
+                      "AppNames": "blink=Doorbell; ha=Entry Doorbell"}]
+        rds = [reading("ha", "Entry Doorbell", 100)]
+        self.assertEqual(monitor.auto_track({}, rds, existing, home_rows), [])
+
     def test_untracked_stays_untracked(self):
         # turned off on the Batteries page: its row stays, threshold blank
         off = mon("Guest Room Ecobee Sensor", BatteryBelow="", Check="cloud")
