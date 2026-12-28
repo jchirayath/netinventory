@@ -268,7 +268,10 @@ def main():
         "elec_points": {p: [[x, y, k] for x, y, k in zip(*ep[p])] for p in ep},
     }
     html = (Path(__file__).resolve().parent / "report_template.html").read_text()
-    (D / "report.html").write_text(html.replace("/*DATA*/null", json.dumps(payload)))
+    # Values come from downloaded files: escape so nothing can close the <script>.
+    blob = (json.dumps(payload).replace("<", "\\u003c").replace(">", "\\u003e")
+            .replace("&", "\\u0026").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+    (D / "report.html").write_text(html.replace("/*DATA*/null", blob))
 
     # ---- console summary -------------------------------------------------
     print(f"balance point {balance} F; normal year {normal_hdd:.0f} HDD{balance}; gas ${gas_price:.2f}/therm (last 12 bills)")
