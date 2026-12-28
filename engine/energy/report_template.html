@@ -79,6 +79,15 @@ ul.find li { margin: 4px 0; }
     <div id="c-ratio"></div>
   </div>
 
+  <div class="card">
+    <h2>Every winter since 2022: furnace gas per degree day</h2>
+    <p class="note">Nov–Feb bills each winter, from Opower (2022–23) and PG&amp;E bills after. The water heater and stove base
+      (<span id="base"></span> therms a day) is taken out, so the bar is only the furnace. Lower is better; the new insulation's first
+      winter joins this chart in March 2027.</p>
+    <div class="legend" id="lg-winter"></div>
+    <div id="c-winter"></div>
+  </div>
+
   <div class="grid2">
     <div class="card">
       <h2>Every day: gas vs cold</h2>
@@ -173,6 +182,7 @@ function roundTopBar(s, x, y0, w, h, fill) { // 4px rounded data end, square at 
     `Updated ${F.generated}. Usage is weather-adjusted with degree days below ${bp} °F.`;
   const li = [
     `<b>Without insulation the furnace needed about ${fmt(pct, 0)}% more gas</b> for the same cold: ${fmt(gn.b, 3)} vs ${fmt(gi.b, 3)} therms per degree day (${fmt(gn.n)} and ${fmt(gi.n)} days).`,
+    (F.bill_fit && F.bill_fit.none ? `The longer record agrees: every bill since ${F.gas_history_from} (Opower before Dec 2023) gives ${fmt(F.bill_fit.none.b, 3)} vs ${fmt(F.bill_fit.insulated.b, 3)} therms per degree day, <b>+${fmt(100 * (F.bill_fit.none.b / F.bill_fit.insulated.b - 1), 0)}%</b> without insulation, and the uninsulated winter of 2025-26 used the most per degree day of any winter since 2022.` : ''),
     `Heating is only part of the gas bill. Water heater and stove take about ${fmt(gi.a * 365)} therms a year, untouched by the attic, so the whole bill moves less: ${fmt(an)} vs ${fmt(ai)} therms in a normal year (+${fmt(100 * (an / ai - 1), 0)}%).`,
     `The winter of 2025-26 was the clearest: the most gas per degree day of any winter on record here. Nov–Dec 2026 looked closer to the insulated winters, likely because the downstairs furnace couldn't keep up during the attic work and so burned less.`,
     `Electricity: no clear attic effect. Summers are mild, the upstairs AC was broken in Jul–Aug 2026 (left out), and EV charging (about ${fmt(MON.reduce((a, m) => a + m.ev_kwh, 0) / MON.length)} kWh a month) swamps it, so it's shown separately.`,
@@ -234,6 +244,28 @@ function roundTopBar(s, x, y0, w, h, fill) { // 4px rounded data end, square at 
     el('line', { x1: m.l + i0 * bw, x2: m.l + (i1 + 1) * bw, y1: y(mean), y2: y(mean), stroke: css('--text-primary'), 'stroke-width': 1.5, 'stroke-dasharray': '2 3' }, s);
     means.push([COL[p], `${NAME[p]}: ${fmt(mean, 3)} average`]); }
   legend('lg-ratio', [...means, ['--text-primary', 'Period average', 1]]);
+})();
+
+// ---- chart: every winter -------------------------------------------------
+(function () {
+  const rows = F.winters || [];
+  if (!rows.length) return;
+  document.getElementById('base').textContent = fmt(F.bill_fit.insulated.a, 2);
+  legend('lg-winter', [['--s-insulated', NAME.insulated], ['--s-none', NAME.none], ['--s-new', NAME.new]]);
+  const W = 1040, H = 220, m = { l: 46, r: 10, t: 16, b: 34 };
+  const s = frame('c-winter', W, H);
+  const max = Math.ceil(Math.max(...rows.map(r => r.heat_per_dd)) * 10 + 1) / 10;
+  const y = v => H - m.b - v / max * (H - m.t - m.b);
+  yAxis(s, m.l, W - m.r, y, max, 4, 'therms / degree day');
+  const slots = Math.max(rows.length, 5), bw = Math.min(140, (W - m.l - m.r) / slots);
+  rows.forEach((r, i) => { const per = r.period.includes('none') ? 'none' : r.period.includes('new') ? 'new' : 'insulated';
+    const xx = m.l + i * bw + 10;
+    roundTopBar(s, xx, y(0), bw - 20, y(0) - y(r.heat_per_dd), css(COL[per]));
+    const v = el('text', { x: xx + (bw - 20) / 2, y: y(r.heat_per_dd) - 6, 'text-anchor': 'middle' }, s); v.textContent = fmt(r.heat_per_dd, 3); v.style.fill = css('--text-primary');
+    const t = el('text', { x: xx + (bw - 20) / 2, y: H - m.b + 16, 'text-anchor': 'middle' }, s); t.textContent = r.winter;
+    const hit = el('rect', { x: xx - 10, y: m.t, width: bw, height: H - m.t - m.b, fill: 'transparent' }, s);
+    hit.addEventListener('mousemove', e => showTip(e, `<b>Winter ${r.winter}</b> · ${NAME[per]}<br>${fmt(r.therms)} therms over ${r.days} days<br>${fmt(r.hddb)} degree days below ${bp} °F<br>furnace: ${fmt(r.heat_per_dd, 3)} therms per degree day<br>source: ${r.source === 'opower' ? 'Opower (Home Assistant)' : r.source === 'pge' ? 'PG&E bills' : 'Opower + PG&E'}`));
+    hit.addEventListener('mouseleave', hideTip); });
 })();
 
 // ---- chart: daily scatter ------------------------------------------------

@@ -21,6 +21,7 @@ elsewhere.
 | `sense/YYYY-MM.json`, `sense_daily.csv`, `sense_devices.csv` | Whole-house use and solar per day since 2022; kWh per Sense device per month (EV, AC, furnace fans) | `sense_history.py` (Sense API) |
 | `pge/raw/` | Green Button CSV exports, unzipped | downloaded by hand, below |
 | `pge_gas_daily.csv`, `pge_elec_daily.csv`, `pge_bills.csv` | Daily therms, daily grid import/export (from 15-minute data), every bill | `pge.py` |
+| `opower_bills.csv` | PG&E gas (therms) and grid kWh per bill from Home Assistant's Opower integration, back to 2022-01, for the bills before Green Button's daily data | `opower.py` (Home Assistant) |
 | `ecobee/raw/` | ecobee "Download Data" CSVs, 5-minute rows | downloaded by hand, below |
 | `ecobee_daily.csv` | Furnace/AC/fan hours per thermostat per day, hours the room missed its setpoint | `ecobee.py` |
 | `location.json` | `{"lat": .., "lon": ..}` of the town center (city level, never the house) | by hand |
@@ -33,6 +34,7 @@ elsewhere.
 cd engine/energy
 python3 sense_history.py      # new months only; current + previous refetched
 python3 weather.py
+python3 opower.py             # older PG&E bills, from Home Assistant
 python3 pge.py                # after dropping new Green Button exports in data/pge/raw/
 python3 ecobee.py             # after dropping new ecobee CSVs in data/ecobee/raw/
 python3 analyze.py            # prints the models, writes report.html
@@ -60,6 +62,10 @@ The Casita's Amazon thermostat has no export. Its electric draw is in Sense
   slope is the furnace's gas per degree day and the headline number; the base
   is water heater and stove, which the attic doesn't touch. "Normal year" uses
   each calendar month's mean degree days over 2022–2026.
+- **Every bill since 2022** gets the same model per day (therms/day vs degree
+  days/day), so the Opower bills from 2022–23 and PG&E's later ones compare
+  whole winters on one footing. HA labels the gas "CCF", but the values are
+  therms (they match PG&E's bills).
 - **Electricity** uses Sense consumption (solar included, so it is what the
   house used, not what the meter saw), minus EV charging. Summers are mild and
   the upstairs AC was broken in Jul–Aug 2026 (`OUTAGES` in `analyze.py`), so

@@ -96,6 +96,12 @@ class EnergyTests(unittest.TestCase):
         self.assertAlmostEqual(f["b"], 2.0)
         self.assertAlmostEqual(f["r2"], 1.0)
 
+    def test_opower_bills_from_single_values(self):
+        import opower
+        days = [("2023-11-28", 124.0), ("2023-11-29", 0), ("2023-12-27", 155.0), ("2024-01-26", 4.1)]
+        self.assertEqual(opower.bills_from(days),
+                         [("2023-11-28", "2023-12-26", 124.0), ("2023-12-27", "2024-01-25", 155.0)])
+
     def test_periods(self):
         import analyze
         self.assertEqual(analyze.period("2025-08-19"), "insulated")

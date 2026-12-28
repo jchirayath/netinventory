@@ -175,6 +175,56 @@ def main():
             m = M[k]
             w.writerow([k, period(k + "-15")] + [round(m[c], 2) for c in cols[2:]])
 
+    # ---- gas per bill: the long record (Opower to 2022, PG&E after) ------
+    # Before 2023-12-26 there is no daily gas, only one total per bill (from
+    # Home Assistant's Opower, opower.py). Treat every bill alike:
+    #   therms/day = base + slope * (degree days below the balance point)/day
+    # and compare whole winters on the same footing.
+    ob = list(csv.DictReader(open(D / "opower_bills.csv"))) if (D / "opower_bills.csv").exists() else []
+    first_pge = min((b["start"] for b in bills if b["service"] == "gas"), default="9999")
+    gas_bills = [b for b in ob if b["service"] == "gas" and b["start"] < first_pge] + \
+                [b for b in bills if b["service"] == "gas"]
+    bill_rows = []
+    for b in sorted(gas_bills, key=lambda b: b["start"]):
+        d0, d1 = dt.date.fromisoformat(b["start"]), dt.date.fromisoformat(b["end"])
+        days = [(d0 + dt.timedelta(n)).isoformat() for n in range((d1 - d0).days + 1)]
+        if not all(d in tmean for d in days):
+            continue
+        p0, p1 = period(days[0]), period(days[-1])
+        hdd = sum(max(0.0, balance - tmean[d]) for d in days)
+        bill_rows.append({"start": b["start"], "end": b["end"], "days": len(days), "therms": float(b["usage"]),
+                          "hddb": round(hdd, 1), "period": p0 if p0 == p1 else "mixed",
+                          "source": "opower" if b in ob else "pge"})
+    bill_fit = {}
+    for p in ("insulated", "none", "new"):
+        rs = [r for r in bill_rows if r["period"] == p]
+        f = fit([r["hddb"] / r["days"] for r in rs], [r["therms"] / r["days"] for r in rs])
+        if f:
+            bill_fit[p] = f
+    # one number per winter (bills starting Nov..Feb): heating therms per degree day,
+    # after taking out the water heater/stove base from the insulated bill fit
+    base_day = bill_fit["insulated"]["a"] if "insulated" in bill_fit else 0
+    winters = defaultdict(lambda: {"therms": 0.0, "hddb": 0.0, "days": 0, "periods": set(), "sources": set()})
+    for r in bill_rows:
+        mo = int(r["start"][5:7])
+        if mo in (11, 12, 1, 2):
+            y = int(r["start"][:4]) - (1 if mo <= 2 else 0)
+            w = winters[f"{y}-{str(y + 1)[2:]}"]
+            w["therms"] += r["therms"]
+            w["hddb"] += r["hddb"]
+            w["days"] += r["days"]
+            w["periods"].add(r["period"])
+            w["sources"].add(r["source"])
+    winter_rows = []
+    for k in sorted(winters):
+        w = winters[k]
+        if w["days"] < 90:   # a winter needs all four bills
+            continue
+        heat = w["therms"] - base_day * w["days"]
+        winter_rows.append({"winter": k, "therms": round(w["therms"]), "hddb": round(w["hddb"]),
+                            "days": w["days"], "heat_per_dd": round(heat / w["hddb"], 3) if w["hddb"] else None,
+                            "period": "/".join(sorted(w["periods"])), "source": "/".join(sorted(w["sources"]))})
+
     # price of gas over the last 12 bills (for "what it is worth")
     gb = [b for b in bills if b["service"] == "gas"][-12:]
     gas_price = sum(float(b["cost"]) for b in gb) / max(1, sum(float(b["usage"]) for b in gb))
@@ -246,6 +296,9 @@ def main():
         "balance_point_f": balance,
         "gas_fit": gas_fit,
         "runtime_fit": runtime_fit,
+        "bill_fit": bill_fit,
+        "winters": winter_rows,
+        "gas_history_from": bill_rows[0]["start"] if bill_rows else None,
         "elec_fit": elec_fit,
         "ac_fit": ac_fit,
         "normal_year_hdd": round(normal_hdd),
@@ -266,6 +319,7 @@ def main():
                      **{c: round(M[k][c], 2) for c in cols[2:]}} for k in chart_months],
         "gas_points": {p: [[x, y, d] for x, y, d in zip(*pts[p])] for p in pts},
         "elec_points": {p: [[x, y, k] for x, y, k in zip(*ep[p])] for p in ep},
+        "gas_bills": bill_rows,
     }
     html = (Path(__file__).resolve().parent / "report_template.html").read_text()
     # Values come from downloaded files: escape so nothing can close the <script>.
@@ -279,6 +333,10 @@ def main():
         if f:
             print(f"gas  {p:9s} n={f['n']:4d}  {f['a']:.2f} + {f['b']:.3f}±{f['b_se']:.3f} therms/HDD{balance}  "
                   f"r2={f['r2']:.2f}  normal-year {annual_gas(f):.0f} therms")
+    for p, f in bill_fit.items():
+        print(f"bill {p:9s} n={f['n']:4d}  {f['a']:.2f} + {f['b']:.3f}±{f['b_se']:.3f} therms/HDD{balance} per day  r2={f['r2']:.2f}")
+    for w in winter_rows:
+        print(f"winter {w['winter']}  {w['therms']:5d} therms  {w['hddb']:5d} HDD{balance}  heating {w['heat_per_dd']} therms/dd  [{w['period']}, {w['source']}]")
     for p, f in elec_fit.items():
         if f:
             print(f"elec {p:9s} n={f['n']:4d}  {f['a']:.1f} + {f['b']:.2f} kWh/CDD (base, no EV, per day) r2={f['r2']:.2f}")
