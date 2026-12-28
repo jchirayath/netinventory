@@ -28,6 +28,8 @@ source_results.json
 nodes.json
 backups/
 audit.csv
+# Sense energy readings and device identities (show when people are home)
+engine/sense/data/
 audit.csv.1
 .sync/
 # what the running engine keeps for itself (job state, connector status, setup)
