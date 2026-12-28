@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attic insulation and energy use</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f6f6f4; --surface-1: #ffffff;
+  --text-primary: #191919; --text-secondary: #666666; --grid: #e6e6e6; --axis: #bdbdbd;
+  --s-insulated: #257de0; --s-none: #f47230; --s-new: #00b894; --s-neutral: #8a8a8a;
+  --band-none: rgba(244,114,48,0.07); --band-new: rgba(0,184,148,0.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #2c2c2c; --axis: #4a4a4a;
+    --s-insulated: #338ced; --s-none: #e76624; --s-new: #00a888; --s-neutral: #8a8a8a;
+    --band-none: rgba(231,102,36,0.10); --band-new: rgba(0,168,136,0.12);
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--surface-0); color: var(--text-primary);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 28px 20px 60px; min-height: 100vh; }
+main { max-width: 1080px; margin: 0 auto; }
+h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+h2 { font-size: 17px; margin: 0 0 2px; }
+.sub { color: var(--text-secondary); margin: 0 0 22px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.tile, .card { background: var(--surface-1); border-radius: 12px; padding: 16px 18px; }
+.tile .k { color: var(--text-secondary); font-size: 13px; }
+.tile .v { font-size: 30px; font-weight: 600; letter-spacing: -0.02em; margin: 2px 0; font-variant-numeric: tabular-nums; }
+.tile .n { color: var(--text-secondary); font-size: 13px; }
+.card { margin-bottom: 16px; }
+.card p.note { color: var(--text-secondary); font-size: 13px; margin: 2px 0 10px; }
+.legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 13px; color: var(--text-secondary); margin: 6px 0 4px; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.legend i.dash { height: 0; border-top: 2px dashed; border-radius: 0; width: 18px; vertical-align: 3px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--text-secondary); font-size: 11px; }
+.tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 18px rgba(0,0,0,.18); display: none; z-index: 9; white-space: nowrap; }
+.tip b { font-weight: 600; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+details { margin-top: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--grid); }
+th:first-child, td:first-child { text-align: left; }
+ul.find { margin: 6px 0 0; padding-left: 20px; }
+ul.find li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+<main>
+  <h1>Attic insulation and energy use</h1>
+  <p class="sub" id="sub"></p>
+
+  <div class="tiles" id="tiles"></div>
+
+  <div class="card">
+    <h2>Gas used each month</h2>
+    <p class="note">Bars are PG&amp;E daily gas summed by month. After the new insulation went in, the dashed lines show what each
+      model expects in normal weather: if the house still behaved as it did without insulation, or as it did with the original
+      insulation. The months ahead fill in as bills arrive.</p>
+    <div class="legend" id="lg-gas"></div>
+    <div id="c-gas"></div>
+  </div>
+
+  <div class="card">
+    <h2>Gas per heating degree day</h2>
+    <p class="note">The same months with the weather taken out: therms divided by heating degree days below the house's
+      balance point (<span class="bp"></span>&nbsp;°F). Only months with real heating (≥ 150 degree days). Lower is better.</p>
+    <div class="legend" id="lg-ratio"></div>
+    <div id="c-ratio"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Every day: gas vs cold</h2>
+      <p class="note">One dot per day. The line's slope is the furnace's gas per degree day; the base is water heater and stove.</p>
+      <div class="legend" id="lg-scatter"></div>
+      <div id="c-scatter"></div>
+    </div>
+    <div class="card">
+      <h2>Furnace hours per month (ecobee)</h2>
+      <p class="note">ecobee keeps about 15 months, so this starts without insulation. Dashed: hours expected next year in normal weather at
+        the uninsulated rate; real hours below it are the insulation working.</p>
+      <div class="legend" id="lg-eco"></div>
+      <div id="c-eco"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Electricity used in the house (Sense)</h2>
+    <p class="note">Everything the house used, solar included, with EV charging shown separately because it swings with driving,
+      not with the attic. Summers are mild here and the upstairs AC was broken in Jul–Aug 2026, so cooling is the weaker test.</p>
+    <div class="legend" id="lg-elec"></div>
+    <div id="c-elec"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Gas price per therm, by bill</h2>
+      <p class="note">Why the comparison uses therms, not dollars: the price moves on its own.</p>
+      <div id="c-price"></div>
+    </div>
+    <div class="card">
+      <h2>What we know so far</h2>
+      <ul class="find" id="findings"></ul>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Monthly data</h2>
+    <details><summary>Show the table</summary><div id="table"></div></details>
+  </div>
+</main>
+<div class="tip" id="tip"></div>
+</div>
+<script>
+const DATA=/*DATA*/null;
+const F = DATA.findings, MON = DATA.monthly;
+const css = n => getComputedStyle(document.querySelector('.viz-root')).getPropertyValue(n).trim();
+const COL = { insulated: '--s-insulated', none: '--s-none', new: '--s-new' };
+const NAME = { insulated: 'Original insulation', none: 'No insulation', new: 'New insulation' };
+const fmt = (v, d = 0) => v == null || isNaN(v) ? '–' : Number(v).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+const MN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const mlabel = k => MN[+k.slice(5) - 1] + ' ' + k.slice(2, 4);
+const bp = F.balance_point_f;
+document.querySelectorAll('.bp').forEach(e => e.textContent = bp);
+
+// ---- tooltip -------------------------------------------------------------
+const tip = document.getElementById('tip');
+function showTip(ev, html) { tip.innerHTML = html; tip.style.display = 'block';
+  const x = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8); tip.style.left = x + 'px'; tip.style.top = (ev.clientY + 14) + 'px'; }
+function hideTip() { tip.style.display = 'none'; }
+
+// ---- tiny svg helpers ----------------------------------------------------
+const NS = 'http://www.w3.org/2000/svg';
+function el(tag, attrs, parent) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+function frame(host, W, H, m) { const s = el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img' }); document.getElementById(host).appendChild(s); return s; }
+function niceMax(v) { const p = Math.pow(10, Math.floor(Math.log10(v || 1))); for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= v) return f * p; return 10 * p; }
+function yAxis(s, x0, x1, y, max, ticks, unit) {
+  for (let i = 0; i <= ticks; i++) { const v = max * i / ticks, yy = y(v);
+    el('line', { x1: x0, x2: x1, y1: yy, y2: yy, stroke: css('--grid'), 'stroke-width': 1 }, s);
+    const t = el('text', { x: x0 - 6, y: yy + 4, 'text-anchor': 'end' }, s); t.textContent = fmt(v, max < 2 ? 2 : 0);
+    if (i === ticks && unit) { const u = el('text', { x: x0 + 4, y: yy - 5 }, s); u.textContent = unit; } }
+}
+function legend(host, items) { document.getElementById(host).innerHTML = items.map(([c, n, dash]) =>
+  `<span><i class="${dash ? 'dash' : ''}" style="${dash ? 'border-color' : 'background'}:var(${c})"></i>${n}</span>`).join(''); }
+function roundTopBar(s, x, y0, w, h, fill) { // 4px rounded data end, square at baseline
+  if (h <= 0) return null; const r = Math.min(4, w / 2, h);
+  return el('path', { d: `M${x},${y0} v${-(h - r)} q0,${-r} ${r},${-r} h${w - 2 * r} q${r},0 ${r},${r} v${h - r} z`, fill }, s); }
+
+// ---- tiles + findings ------------------------------------------------------
+(function () {
+  const gi = F.gas_fit.insulated, gn = F.gas_fit.none, gw = F.gas_fit.new;
+  const pct = F.heating_slope_change_pct, se = Math.sqrt(gi.b_se ** 2 + gn.b_se ** 2) / gi.b * 100;
+  const ai = F.annual_therms_normal_weather.insulated, an = F.annual_therms_normal_weather.none;
+  const tiles = [
+    ['Furnace gas per degree day, no insulation vs original', (pct > 0 ? '+' : '') + fmt(pct, 0) + '%', `± ${fmt(se, 0)}% (one standard error)`],
+    ['Gas in a normal-weather year', `${fmt(an)} vs ${fmt(ai)}`, 'therms: no insulation vs original'],
+    ['What the difference is worth', '$' + fmt(F.annual_gas_dollars_at_stake) + '/yr', `at today's $${fmt(F.gas_price_per_therm, 2)}/therm`],
+    ['New insulation so far', gw ? fmt(gw.n) + ' days' : 'no data yet', gw && gw.n >= 30 ? `${fmt(gw.b, 3)} therms per degree day` : 'needs ~30 cold days to judge'],
+  ];
+  document.getElementById('tiles').innerHTML = tiles.map(([k, v, n]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="n">${n}</div></div>`).join('');
+  document.getElementById('sub').textContent = `Insulation removed ${F.periods[1][1]}, new insulation in both attics and ducts repaired ${F.periods[2][1]}. ` +
+    `Updated ${F.generated}. Usage is weather-adjusted with degree days below ${bp} °F.`;
+  const li = [
+    `<b>Without insulation the furnace needed about ${fmt(pct, 0)}% more gas</b> for the same cold: ${fmt(gn.b, 3)} vs ${fmt(gi.b, 3)} therms per degree day (${fmt(gn.n)} and ${fmt(gi.n)} days).`,
+    `Heating is only part of the gas bill. Water heater and stove take about ${fmt(gi.a * 365)} therms a year, untouched by the attic, so the whole bill moves less: ${fmt(an)} vs ${fmt(ai)} therms in a normal year (+${fmt(100 * (an / ai - 1), 0)}%).`,
+    `The winter of 2025-26 was the clearest: the most gas per degree day of any winter on record here. Nov–Dec 2026 looked closer to the insulated winters, likely because the downstairs furnace couldn't keep up during the attic work and so burned less.`,
+    `Electricity: no clear attic effect. Summers are mild, the upstairs AC was broken in Jul–Aug 2026 (left out), and EV charging (about ${fmt(MON.reduce((a, m) => a + m.ev_kwh, 0) / MON.length)} kWh a month) swamps it, so it's shown separately.`,
+    `Next: the new insulation is judged on winter 2026-27 against the dashed "no insulation" line. If it comes in near the "original insulation" line instead, it's worth about $${fmt(F.annual_gas_dollars_at_stake)} a year at today's price.`,
+  ];
+  document.getElementById('findings').innerHTML = li.map(x => `<li>${x}</li>`).join('');
+})();
+
+// ---- chart: gas per month + forecast --------------------------------------
+(function () {
+  legend('lg-gas', [['--s-insulated', NAME.insulated], ['--s-none', NAME.none], ['--s-new', NAME.new],
+    ['--s-none', 'Expected if still uninsulated', 1], ['--s-insulated', 'Expected if like the original', 1]]);
+  const FC = F.forecast.filter(r => r.month > F.periods[2][1].slice(0, 7)); const fc = FC;
+  const keys = [...MON.map(m => m.month), ...fc.map(r => r.month).filter(k => !MON.find(m => m.month === k))];
+  const W = 1040, H = 320, m = { l: 46, r: 10, t: 14, b: 34 };
+  const s = frame('c-gas', W, H);
+  const max = niceMax(Math.max(...MON.map(r => r.therms), ...FC.map(r => Math.max(r.therms_if_none, r.therms_if_insulated))));
+  const y = v => H - m.b - (v / max) * (H - m.t - m.b);
+  const bw = (W - m.l - m.r) / keys.length, x = i => m.l + i * bw;
+  keys.forEach((k, i) => { const p = k < F.periods[1][1].slice(0, 7) ? 'insulated' : (k < F.periods[2][1].slice(0, 7) ? 'none' : 'new');
+    if (p !== 'insulated') el('rect', { x: x(i), y: m.t, width: bw, height: H - m.t - m.b, fill: css(p === 'none' ? '--band-none' : '--band-new') }, s); });
+  yAxis(s, m.l, W - m.r, y, max, 4, 'therms');
+  keys.forEach((k, i) => { const r = MON.find(m => m.month === k);
+    if (r && r.days_gas) { const b = roundTopBar(s, x(i) + 2, y(0), bw - 4, y(0) - y(r.therms), css(COL[r.period]));
+      const hit = el('rect', { x: x(i), y: m.t, width: bw, height: H - m.t - m.b, fill: 'transparent' }, s);
+      hit.addEventListener('mousemove', e => showTip(e, `<b>${mlabel(k)}</b> · ${NAME[r.period]}<br>${fmt(r.therms)} therms · $${fmt(r.gas_cost)}<br>${fmt(r.hddb)} degree days below ${bp} °F` + (r.days_gas < 25 ? `<br>partial month (${r.days_gas} days)` : '')));
+      hit.addEventListener('mouseleave', hideTip); }
+    if (i % 2 === 0 || keys.length < 20) { const t = el('text', { x: x(i) + bw / 2, y: H - m.b + 16, 'text-anchor': 'middle' }, s); t.textContent = mlabel(k); } });
+  for (const [kk, c] of [['therms_if_none', '--s-none'], ['therms_if_insulated', '--s-insulated']]) {
+    const pts = FC.map(r => [keys.indexOf(r.month), r[kk]]).filter(([i]) => i >= 0);
+    el('path', { d: pts.map(([i, v], j) => (j ? 'L' : 'M') + (x(i) + bw / 2) + ',' + y(v)).join(''), fill: 'none', stroke: css(c), 'stroke-width': 2, 'stroke-dasharray': '5 4' }, s);
+    pts.forEach(([i, v]) => { const d = el('circle', { cx: x(i) + bw / 2, cy: y(v), r: 4, fill: css(c), stroke: css('--surface-1'), 'stroke-width': 2 }, s);
+      const fr = FC.find(r => r.month === keys[i]);
+      d.addEventListener('mousemove', e => showTip(e, `<b>${mlabel(keys[i])}</b> expected, normal weather<br>uninsulated rate: ${fmt(fr.therms_if_none)} therms<br>original-insulation rate: ${fmt(fr.therms_if_insulated)} therms`));
+      d.addEventListener('mouseleave', hideTip); });
+  }
+})();
+
+// ---- chart: therms per degree day, heating months ---------------------------
+(function () {
+  const rows = MON.filter(r => r.hddb >= 150 && r.days_gas >= 25);
+  const W = 1040, H = 230, m = { l: 46, r: 10, t: 14, b: 34 };
+  const s = frame('c-ratio', W, H);
+  const vals = rows.map(r => r.therms / r.hddb), max = Math.ceil(Math.max(...vals) * 5) / 5;
+  const y = v => H - m.b - (v / max) * (H - m.t - m.b);
+  yAxis(s, m.l, W - m.r, y, max, 4, 'therms / degree day');
+  const bw = (W - m.l - m.r) / rows.length;
+  rows.forEach((r, i) => { const xx = m.l + i * bw + 3;
+    roundTopBar(s, xx, y(0), bw - 6, y(0) - y(vals[i]), css(COL[r.period]));
+    const hit = el('rect', { x: xx - 3, y: m.t, width: bw, height: H - m.t - m.b, fill: 'transparent' }, s);
+    hit.addEventListener('mousemove', e => showTip(e, `<b>${mlabel(r.month)}</b> · ${NAME[r.period]}<br>${fmt(vals[i], 3)} therms per degree day<br>${fmt(r.therms)} therms over ${fmt(r.hddb)} degree days`));
+    hit.addEventListener('mouseleave', hideTip);
+    const t = el('text', { x: xx + (bw - 6) / 2, y: H - m.b + 16, 'text-anchor': 'middle' }, s); t.textContent = mlabel(r.month); });
+  // period means as thin reference lines
+  const means = [];
+  for (const p of ['insulated', 'none', 'new']) { const v = rows.filter(r => r.period === p); if (!v.length) continue;
+    const mean = v.reduce((a, r) => a + r.therms, 0) / v.reduce((a, r) => a + r.hddb, 0);
+    const i0 = rows.indexOf(v[0]), i1 = rows.indexOf(v[v.length - 1]);
+    el('line', { x1: m.l + i0 * bw, x2: m.l + (i1 + 1) * bw, y1: y(mean), y2: y(mean), stroke: css('--text-primary'), 'stroke-width': 1.5, 'stroke-dasharray': '2 3' }, s);
+    means.push([COL[p], `${NAME[p]}: ${fmt(mean, 3)} average`]); }
+  legend('lg-ratio', [...means, ['--text-primary', 'Period average', 1]]);
+})();
+
+// ---- chart: daily scatter ------------------------------------------------
+(function () {
+  const P = DATA.gas_points, order = ['insulated', 'none', 'new'].filter(p => P[p]);
+  legend('lg-scatter', order.map(p => [COL[p], `${NAME[p]} (${P[p].length} days)`]));
+  const W = 520, H = 320, m = { l: 40, r: 10, t: 10, b: 30 };
+  const s = frame('c-scatter', W, H);
+  const all = order.flatMap(p => P[p]), xmax = Math.ceil(Math.max(...all.map(d => d[0])) / 5) * 5;
+  const ys = all.map(d => d[1]).sort((a, b) => a - b), ymax = Math.ceil(ys[Math.floor(ys.length * 0.995)] / 4) * 4;
+  const x = v => m.l + v / xmax * (W - m.l - m.r), y = v => H - m.b - v / ymax * (H - m.t - m.b);
+  yAxis(s, m.l, W - m.r, y, ymax, 4, 'therms');
+  for (let v = 0; v <= xmax; v += 5) { const t = el('text', { x: x(v), y: H - m.b + 16, 'text-anchor': 'middle' }, s); t.textContent = fmt(v); }
+  { const t = el('text', { x: W - m.r, y: H - m.b - 6, 'text-anchor': 'end' }, s); t.textContent = 'degree days below ' + bp + ' °F'; }
+  for (const p of order) { const c = css(COL[p]);
+    for (const [xv, yv, d] of P[p]) { if (yv > ymax) continue; const dot = el('circle', { cx: x(xv), cy: y(yv), r: 2.6, fill: c, 'fill-opacity': 0.45 }, s);
+      dot.addEventListener('mousemove', e => showTip(e, `<b>${d}</b> · ${NAME[p]}<br>${fmt(yv, 2)} therms · ${fmt(xv, 1)} degree days`)); dot.addEventListener('mouseleave', hideTip); } }
+  let lab = 0;
+  for (const p of order) { const f = F.gas_fit[p]; if (!f) continue;
+    el('line', { x1: x(0), y1: y(f.a), x2: x(xmax), y2: y(f.a + f.b * xmax), stroke: css('--surface-1'), 'stroke-width': 5 }, s);
+    el('line', { x1: x(0), y1: y(f.a), x2: x(xmax), y2: y(f.a + f.b * xmax), stroke: css(COL[p]), 'stroke-width': 2 }, s);
+    const fx = lab % 2 ? 0.92 : 0.5, t = el('text', { x: x(xmax * fx) + (lab % 2 ? 0 : -6), y: y(f.a + f.b * xmax * fx) + (lab++ % 2 ? 18 : -12), 'text-anchor': 'end' }, s); t.textContent = `${NAME[p]}: ${fmt(f.b, 3)} therms per degree day`; t.style.fill = css('--text-primary'); }
+})();
+
+// ---- chart: ecobee furnace hours -------------------------------------------
+(function () {
+  const rows = MON.filter(r => r.downstairs_heat_h || r.upstairs_heat_h || r.month >= '2025-10');
+  const fc = F.forecast.filter(r => r.month > F.periods[2][1].slice(0, 7));
+  const keys = [...new Set([...rows.map(r => r.month), ...fc.map(r => r.month)])].sort().filter(k => k >= '2025-10');
+  legend('lg-eco', [['--s-insulated', 'Downstairs'], ['--s-none', 'Upstairs'], ['--s-neutral', 'Expected at uninsulated rate', 1]]);
+  const W = 520, H = 320, m = { l: 40, r: 10, t: 10, b: 30 };
+  const s = frame('c-eco', W, H);
+  const max = niceMax(Math.max(...rows.map(r => Math.max(r.downstairs_heat_h, r.upstairs_heat_h)), ...fc.map(r => Math.max(r.downstairs_heat_h_if_none || 0, r.upstairs_heat_h_if_none || 0))));
+  const step = (W - m.l - m.r) / keys.length, x = i => m.l + i * step + step / 2, y = v => H - m.b - v / max * (H - m.t - m.b);
+  yAxis(s, m.l, W - m.r, y, max, 4, 'h');
+  keys.forEach((k, i) => { if (i % 3 === 0) { const t = el('text', { x: x(i), y: H - m.b + 16, 'text-anchor': 'middle' }, s); t.textContent = mlabel(k); } });
+  for (const [z, c] of [['downstairs', '--s-insulated'], ['upstairs', '--s-none']]) {
+    const act = keys.map((k, i) => [i, rows.find(r => r.month === k)]).filter(([, r]) => r && (r.downstairs_heat_h || r.upstairs_heat_h));
+    el('path', { d: act.map(([i, r], j) => (j ? 'L' : 'M') + x(i) + ',' + y(r[z + '_heat_h'])).join(''), fill: 'none', stroke: css(c), 'stroke-width': 2 }, s);
+    act.forEach(([i, r]) => { const d = el('circle', { cx: x(i), cy: y(r[z + '_heat_h']), r: 4, fill: css(c), stroke: css('--surface-1'), 'stroke-width': 2 }, s);
+      d.addEventListener('mousemove', e => showTip(e, `<b>${mlabel(r.month)}</b> · ${z[0].toUpperCase() + z.slice(1)}<br>${fmt(r[z + '_heat_h'], 1)} furnace hours`)); d.addEventListener('mouseleave', hideTip); });
+    const ex = fc.map(r => [keys.indexOf(r.month), r[z + '_heat_h_if_none']]).filter(([i, v]) => i >= 0 && v != null);
+    el('path', { d: ex.map(([i, v], j) => (j ? 'L' : 'M') + x(i) + ',' + y(v)).join(''), fill: 'none', stroke: css(c), 'stroke-width': 2, 'stroke-dasharray': '5 4', 'stroke-opacity': 0.8 }, s);
+    if (act.length) { const [li, lr] = act[act.length - 1]; const t = el('text', { x: x(li) + 6, y: y(lr[z + '_heat_h']) - 6 }, s); t.textContent = z === 'downstairs' ? 'Down' : 'Up'; t.style.fill = css('--text-primary'); }
+  }
+})();
+
+// ---- chart: electricity ----------------------------------------------------
+(function () {
+  const rows = MON.filter(r => r.days_sense >= 1);
+  legend('lg-elec', [['--s-insulated', 'House without EV'], ['--s-none', 'EV charging'], ['--s-new', 'Solar produced']]);
+  const W = 1040, H = 280, m = { l: 46, r: 60, t: 14, b: 34 };
+  const s = frame('c-elec', W, H);
+  const max = niceMax(Math.max(...rows.map(r => Math.max(r.base_kwh, r.solar_kwh))));
+  const step = (W - m.l - m.r) / rows.length, x = i => m.l + i * step + step / 2, y = v => H - m.b - v / max * (H - m.t - m.b);
+  rows.forEach((r, i) => { if (r.period !== 'insulated') el('rect', { x: m.l + i * step, y: m.t, width: step, height: H - m.t - m.b, fill: css(r.period === 'none' ? '--band-none' : '--band-new') }, s); });
+  yAxis(s, m.l, W - m.r, y, max, 4, 'kWh');
+  rows.forEach((r, i) => { if (i % 2 === 0) { const t = el('text', { x: x(i), y: H - m.b + 16, 'text-anchor': 'middle' }, s); t.textContent = mlabel(r.month); } });
+  const series = [['base_kwh', '--s-insulated', 'House'], ['ev_kwh', '--s-none', 'EV'], ['solar_kwh', '--s-new', 'Solar']];
+  for (const [k, c, lab] of series) {
+    el('path', { d: rows.map((r, i) => (i ? 'L' : 'M') + x(i) + ',' + y(r[k])).join(''), fill: 'none', stroke: css(c), 'stroke-width': 2 }, s);
+    const li = rows.length - 1; const t = el('text', { x: x(li) + 8, y: y(rows[li][k]) + 4 }, s); t.textContent = lab; t.style.fill = css('--text-primary'); }
+  const cross = el('line', { y1: m.t, y2: H - m.b, stroke: css('--axis'), 'stroke-width': 1, visibility: 'hidden' }, s);
+  const hit = el('rect', { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: 'transparent' }, s);
+  hit.addEventListener('mousemove', e => { const b = s.getBoundingClientRect(); const vx = (e.clientX - b.left) / b.width * W;
+    const i = Math.max(0, Math.min(rows.length - 1, Math.round((vx - m.l - step / 2) / step))); const r = rows[i];
+    cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible');
+    showTip(e, `<b>${mlabel(r.month)}</b> · ${NAME[r.period]}<br>House without EV: ${fmt(r.base_kwh)} kWh<br>EV: ${fmt(r.ev_kwh)} kWh · AC: ${fmt(r.ac_kwh)} kWh<br>Solar: ${fmt(r.solar_kwh)} kWh<br>From grid ${fmt(r.grid_import_kwh)} · to grid ${fmt(r.grid_export_kwh)} kWh<br>${fmt(r.cdd)} cooling degree days`); });
+  hit.addEventListener('mouseleave', () => { hideTip(); cross.setAttribute('visibility', 'hidden'); });
+})();
+
+// ---- chart: price per therm -------------------------------------------------
+(function () {
+  const rows = MON.filter(r => r.therms > 5);
+  const W = 520, H = 220, m = { l: 40, r: 10, t: 10, b: 30 };
+  const s = frame('c-price', W, H);
+  const vals = rows.map(r => r.gas_cost / r.therms), max = niceMax(Math.max(...vals));
+  const step = (W - m.l - m.r) / rows.length, x = i => m.l + i * step + step / 2, y = v => H - m.b - v / max * (H - m.t - m.b);
+  yAxis(s, m.l, W - m.r, y, max, 4, '$');
+  el('path', { d: rows.map((r, i) => (i ? 'L' : 'M') + x(i) + ',' + y(vals[i])).join(''), fill: 'none', stroke: css('--s-neutral'), 'stroke-width': 2 }, s);
+  rows.forEach((r, i) => { if (i % 4 === 0) { const t = el('text', { x: x(i), y: H - m.b + 16, 'text-anchor': 'middle' }, s); t.textContent = mlabel(r.month); }
+    const d = el('circle', { cx: x(i), cy: y(vals[i]), r: 4, fill: css('--s-neutral'), stroke: css('--surface-1'), 'stroke-width': 2 }, s);
+    d.addEventListener('mousemove', e => showTip(e, `<b>${mlabel(r.month)}</b><br>$${fmt(vals[i], 2)} per therm<br>$${fmt(r.gas_cost)} for ${fmt(r.therms)} therms`)); d.addEventListener('mouseleave', hideTip); });
+})();
+
+// ---- table -----------------------------------------------------------------
+(function () {
+  const c = [['month', 'Month'], ['period', 'Period'], ['hddb', 'HDD' + bp], ['cdd', 'CDD65'], ['therms', 'Therms'], ['gas_cost', 'Gas $'],
+    ['base_kwh', 'House kWh (no EV)'], ['ev_kwh', 'EV kWh'], ['ac_kwh', 'AC kWh'], ['solar_kwh', 'Solar kWh'],
+    ['grid_import_kwh', 'Grid in'], ['grid_export_kwh', 'Grid out'], ['downstairs_heat_h', 'Down furnace h'], ['upstairs_heat_h', 'Up furnace h']];
+  document.getElementById('table').innerHTML = '<table><tr>' + c.map(([, n]) => `<th>${n}</th>`).join('') + '</tr>' +
+    MON.map(r => '<tr>' + c.map(([k]) => `<td>${k === 'month' ? mlabel(r[k]) : k === 'period' ? NAME[r[k]] : fmt(r[k])}</td>`).join('') + '</tr>').join('') + '</table>';
+})();
+</script>
+</body>
+</html>
