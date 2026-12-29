@@ -35,6 +35,16 @@ void main() {
     expect(batteryCoarse(devices[1]), isFalse);
   });
 
+  test('a possibly dead battery reads so, counts as low and due, in red', () {
+    final cam = {'pct': 100, 'label': 'ok', 'coarse': true, 'online': false,
+        'possibly_dead': true};
+    expect(batteryLevelText(cam), 'Possibly dead battery');
+    expect(batteryLow(cam), isTrue);
+    expect(batteryDue(cam, '2026-12-29'), isTrue);
+    expect(batteryColorOf(cam), Brand.weak);
+    expect(batteryColorOf({'pct': 100}), batteryColor(100));
+  });
+
   test('offline text: time today, date before, nothing when online or unchecked', () {
     final cam = {'online': false, 'offline_since': '2026-11-29T09:20:56'};
     expect(batteryOfflineText(cam, '2026-11-29'), 'offline since today 09:20');

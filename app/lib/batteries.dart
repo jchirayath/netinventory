@@ -22,8 +22,17 @@ int? batteryPct(Map s) => s['pct'] is int ? s['pct'] as int : null;
 /// The device's own low level ([s]['threshold'], default 20%).
 int batteryThreshold(Map s) => s['threshold'] is int ? s['threshold'] as int : 20;
 
-/// At or below its own low level.
-bool batteryLow(Map s) => batteryPct(s) != null && batteryPct(s)! <= batteryThreshold(s);
+/// Offline for hours while its app still says 'ok' ([s]['possibly_dead'],
+/// netinv battery.possibly_dead): its battery has likely run out.
+bool batteryPossiblyDead(Map s) => s['possibly_dead'] == true;
+
+/// At or below its own low level, or possibly dead.
+bool batteryLow(Map s) =>
+    batteryPossiblyDead(s) ||
+    (batteryPct(s) != null && batteryPct(s)! <= batteryThreshold(s));
+
+/// The level colour, red for a possibly dead battery whatever it last said.
+Color batteryColorOf(Map s) => batteryPossiblyDead(s) ? Brand.weak : batteryColor(batteryPct(s));
 
 /// Tracked by itself this week (the agent's auto-tracking): shown as new.
 bool batteryNew(Map s) => '${s['new'] ?? ''}'.isNotEmpty;
@@ -153,6 +162,7 @@ List groupBatteries(List<Map> devices, String groupBy, {Set<String> collapsed = 
 String batteryLevelText(Map s) {
   final p = batteryPct(s);
   if (p == null) return 'no reading';
+  if (batteryPossiblyDead(s)) return 'Possibly dead battery';
   final label = '${s['label'] ?? ''}';
   if (s['coarse'] == true && label.isNotEmpty) {
     return label.length <= 2 ? label.toUpperCase() : label[0].toUpperCase() + label.substring(1);
@@ -178,6 +188,7 @@ String batteryOfflineText(Map s, String today) {
 /// True when the expected next change ([s]['next_due'], YYYY-MM-DD) is
 /// today or past, or the level forecast is a week off or less.
 bool batteryDue(Map s, String today) {
+  if (batteryPossiblyDead(s)) return true;
   final f = s['forecast'];
   if (f is Map && f['days'] is int && (f['days'] as int) <= 7) return true;
   final due = '${s['next_due'] ?? ''}';
@@ -666,11 +677,12 @@ class _BatteriesTabState extends State<BatteriesTab> {
 
   Widget _levelBar(Map s, {double width = 64}) {
     final p = batteryPct(s);
-    final color = batteryColor(p);
+    final color = batteryColorOf(s);
     return Row(mainAxisSize: MainAxisSize.min, children: [
       // A word-only level ('OK') gets no bar: a full one would claim 100%.
+      // 'Possibly dead battery' is long: it takes the bar's room too.
       batteryCoarse(s)
-          ? SizedBox(width: width)
+          ? SizedBox(width: batteryPossiblyDead(s) ? 0 : width)
           : ClipRRect(
               borderRadius: BorderRadius.circular(4),
               child: SizedBox(
@@ -817,7 +829,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
                         decoration: BoxDecoration(
                           border: Border(
                               left: BorderSide(
-                                  color: batteryColor(batteryPct(s)), width: 2.5)),
+                                  color: batteryColorOf(s), width: 2.5)),
                         ),
                         child: Row(children: [
                           Expanded(

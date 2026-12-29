@@ -4727,6 +4727,9 @@ def api_batteries():
         # tracked by itself this week (auto_track_batteries): the page marks it new
         s["new"] = added.get(s["device"], "") if added.get(s["device"], "") >= week_ago else ""
         s["threshold"] = limits.get(s["device"]) or monitor.DEFAULT_BATTERY
+        # offline for hours with a stale 'ok': show it as possibly dead, not 100%
+        s["possibly_dead"] = battery.possibly_dead(s)
+    summaries.sort(key=lambda s: not s["possibly_dead"])     # stable: worst first after
     return {"devices": summaries,
             "log": sorted(log, key=lambda r: (r["Date"], r["Updated"]), reverse=True),
             "events": list(battery.EVENTS),
@@ -8474,7 +8477,7 @@ let B={devices:[],log:[],events:[]};
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
 function color(p,lim){return p==null?'#64748b':p<=(lim||20)?'#f87171':p<=50?'#fbbf24':'#34d399'}
-const isLow=s=>s.pct!=null&&s.pct<=(s.threshold||20);
+const isLow=s=>s.possibly_dead||(s.pct!=null&&s.pct<=(s.threshold||20));
 const cap=w=>w?w[0].toUpperCase()+w.slice(1):'';
 // '09:20' today, else the date
 const when=t=>seenAt(t);
@@ -8482,6 +8485,9 @@ const when=t=>seenAt(t);
 function offline(s){return s.online===false?`<div class="sub low" title="did not answer the last check">offline`+
  (s.offline_since?' since '+esc(when(s.offline_since)):'')+'</div>':''}
 function lvl(s){if(s.pct==null)return '<span class=ro>no reading yet</span>'+offline(s);
+ // offline for hours while its app still says 'ok': the battery has likely run out
+ if(s.possibly_dead)return `<span class=low style="color:#f87171" title="${esc(s.app_label||'Its app')} last said `+
+  `${esc(s.label)}, but it has stopped answering: its battery has likely run out">Possibly dead battery</span>`+offline(s);
  // Blink and Flume give a word, not a number: show the word, not a made-up 100%.
  if(s.coarse)return `<span class="${isLow(s)?'low':''}" style="color:${color(s.pct,s.threshold)}" `+
   `title="${esc(s.app_label||'This app')} reports only ${esc(s.label)}, not a percentage">${esc(cap(s.label))}</span>`+offline(s);
@@ -8493,6 +8499,7 @@ function spark(tr){if(!tr||tr.length<2)return '';const w=80,h=18;
  return `<svg class=spark width=${w} height=${h} aria-label="level trend"><polyline fill=none stroke="${color(tr[tr.length-1].pct)}" stroke-width=1.5 points="${pts}"/></svg>`}
 // The level trend's forecast (when it reaches its low %) beats the average gap between changes.
 function due(s){const f=s.forecast;
+ if(s.possibly_dead)return '<span class=due title="offline with a likely flat battery">now</span>';
  if(f)return `<span class="${f.days<=7?'due':''}" title="falling about ${f.per_month} points a month; reaches ${f.at}% around ${esc(f.date)}">~${esc(dayAt(f.date))}</span>`;
  if(!s.next_due)return '<span class=ro>-</span>';const late=s.next_due<=today();
  return `<span class="${late?'due':''}" title="${esc(s.next_due)}">${esc(dayAt(s.next_due))}</span>`}

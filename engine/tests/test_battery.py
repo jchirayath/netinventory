@@ -1100,3 +1100,26 @@ class TestBackfill(unittest.TestCase):
         self.assertEqual((cmd["type"], cmd["entity_ids"], cmd["no_attributes"]),
                          ("history/history_during_period", ["sensor.lock_battery"], True))
         self.assertEqual(connectors.ha_battery_history({}, set()), {})   # no call at all
+
+
+class TestPossiblyDead(unittest.TestCase):
+    NOW = dt.datetime(2026, 12, 29, 14, 0)
+
+    def cam(self, **kw):
+        s = {"device": "Garbage Door", "pct": 100, "label": "ok", "coarse": True,
+             "online": False, "offline_since": "2026-12-29T02:32:40"}
+        s.update(kw)
+        return s
+
+    def test_word_level_offline_for_hours_is_possibly_dead(self):
+        self.assertTrue(battery.possibly_dead(self.cam(), now=self.NOW))
+        self.assertTrue(battery.possibly_dead(self.cam(offline_since="2026-11-10"), now=self.NOW))
+
+    def test_not_dead_when_online_recent_numeric_or_unknown(self):
+        self.assertFalse(battery.possibly_dead(self.cam(online=True), now=self.NOW))
+        self.assertFalse(battery.possibly_dead(self.cam(online=None), now=self.NOW))
+        self.assertFalse(battery.possibly_dead(self.cam(offline_since="2026-12-29T10:00:00"),
+                                               now=self.NOW))           # only 4h
+        self.assertFalse(battery.possibly_dead(self.cam(coarse=False, label="84"), now=self.NOW))
+        self.assertFalse(battery.possibly_dead(self.cam(offline_since=""), now=self.NOW))
+        self.assertFalse(battery.possibly_dead(self.cam(offline_since="garbage!!!"), now=self.NOW))
