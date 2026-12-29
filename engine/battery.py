@@ -369,6 +369,28 @@ def summarize(devices, log_rows, history_rows, levels, today=None, thresholds=No
                                       s["device"].lower()))
 
 
+DEAD_AFTER_HOURS = 6      # offline this long with a word-only level: possibly dead
+
+
+def possibly_dead(s, now=None, after_hours=DEAD_AFTER_HOURS):
+    """True when a device whose app reports only a word ('ok'/'low': Blink,
+    Tuya, Flume) has been offline for after_hours or more. Its app keeps the
+    last word it heard, so a camera whose battery ran out still says 'ok';
+    offline that long, a flat battery is the likely cause. s is a summary
+    from summarize() with online / offline_since (netinv.battery_status)."""
+    if s.get("online") is not False or not s.get("coarse"):
+        return False
+    since = str(s.get("offline_since") or "")
+    if len(since) < 10:
+        return False
+    try:
+        t = dt.datetime.fromisoformat(since if "T" in since else since[:10] + "T00:00:00")
+    except ValueError:
+        return False
+    now = now or dt.datetime.now()
+    return (now - t.replace(tzinfo=None)).total_seconds() >= after_hours * 3600
+
+
 DUE_AHEAD_DAYS = 7        # remind this long before a change is due
 CHECK_EVERY_DAYS = 30     # ask for a typed-in level this often
 
