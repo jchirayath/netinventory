@@ -78,6 +78,29 @@ def month_of(day):
     return day[:7]
 
 
+def payback(path, price, hdd, daily, bills):
+    """Years for the project to pay for itself in gas saved, vs leaving the attic bare.
+
+    data/project.json (private): {"cost": dollars, "gas_price_rise_per_year": 0.05}. Savings use
+    the two heating slopes (daily model = low, bill model = high) in a normal-weather year."""
+    if not path.exists():
+        return None
+    cfg = json.loads(path.read_text())
+    cost, rise = float(cfg["cost"]), float(cfg.get("gas_price_rise_per_year", 0))
+    out = {"cost": cost, "gas_price_rise_per_year": rise}
+    for name, fit in (("low", daily), ("high", bills)):
+        if not (fit.get("insulated") and fit.get("none")):
+            continue
+        save = (fit["none"]["b"] - fit["insulated"]["b"]) * hdd * price
+        years, paid = 0, 0.0
+        while paid < cost and years < 100:
+            paid += save * (1 + rise) ** years
+            years += 1
+        out[name] = {"dollars_per_year": round(save), "simple_years": round(cost / save, 1) if save > 0 else None,
+                     "years_with_price_rise": years if paid >= cost else None}
+    return out
+
+
 def main():
     weather = load("weather_daily.csv")
     gas = load("pge_gas_daily.csv")
@@ -309,6 +332,7 @@ def main():
         "heating_slope_change_pct": round(100 * (non["b"] / ins["b"] - 1), 1) if ins and non else None,
         "annual_gas_dollars_at_stake": round((annual_gas(non) - annual_gas(ins)) * gas_price) if ins and non else None,
         "forecast": forecast,
+        "payback": payback(D / "project.json", gas_price, normal_hdd, gas_fit, bill_fit),
     }
     (D / "findings.json").write_text(json.dumps(findings, indent=2))
 

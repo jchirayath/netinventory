@@ -193,6 +193,7 @@ function roundTopBar(s, x, y0, w, h, fill) { // 4px rounded data end, square at 
     ['Furnace gas per degree day, no insulation vs original', (pct > 0 ? '+' : '') + fmt(pct, 0) + '%', `± ${fmt(se, 0)}% (one standard error)`],
     ['Gas in a normal-weather year', `${fmt(an)} vs ${fmt(ai)}`, 'therms: no insulation vs original'],
     ['What the difference is worth', '$' + fmt(F.annual_gas_dollars_at_stake) + '/yr', `at today's $${fmt(F.gas_price_per_therm, 2)}/therm`],
+    ...(F.payback && F.payback.low && F.payback.high ? [['Payback on the $' + fmt(F.payback.cost) + ' attic job', `${fmt(F.payback.high.years_with_price_rise)}–${fmt(F.payback.low.years_with_price_rise)} years`, `$${fmt(F.payback.low.dollars_per_year)}–${fmt(F.payback.high.dollars_per_year)}/yr saved vs a bare attic, gas price +${fmt(100 * F.payback.gas_price_rise_per_year, 0)}%/yr; ${fmt(F.payback.high.simple_years, 0)}–${fmt(F.payback.low.simple_years, 0)} at today's price`]] : []),
     ['New insulation so far', gw ? fmt(gw.n) + ' days' : 'no data yet', gw && gw.n >= 30 ? `${fmt(gw.b, 3)} therms per degree day` : 'needs ~30 cold days to judge'],
   ];
   document.getElementById('tiles').innerHTML = tiles.map(([k, v, n]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div><div class="n">${n}</div></div>`).join('');

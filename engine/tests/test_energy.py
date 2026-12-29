@@ -109,6 +109,19 @@ class EnergyTests(unittest.TestCase):
         self.assertEqual(analyze.period("2026-12-26"), "none")
         self.assertEqual(analyze.period("2026-12-27"), "new")
 
+    def test_payback(self):
+        import json
+        from pathlib import Path
+        import analyze
+        f = Path(self.tmp.name) / "project.json"
+        self.assertIsNone(analyze.payback(f, 3.0, 1000, {}, {}))
+        f.write_text(json.dumps({"cost": 1000, "gas_price_rise_per_year": 0.0}))
+        fits = {"insulated": {"b": 0.3}, "none": {"b": 0.4}}  # 0.1 therm/dd x 1000 dd x $3 = $300/yr
+        out = analyze.payback(f, 3.0, 1000, fits, fits)
+        self.assertEqual(out["low"]["dollars_per_year"], 300)
+        self.assertEqual(out["low"]["simple_years"], 3.3)
+        self.assertEqual(out["low"]["years_with_price_rise"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()
