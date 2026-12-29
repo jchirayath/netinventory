@@ -298,6 +298,7 @@ def main():
         "runtime_fit": runtime_fit,
         "bill_fit": bill_fit,
         "winters": winter_rows,
+        "profile": None,  # filled below once the daily table exists
         "gas_history_from": bill_rows[0]["start"] if bill_rows else None,
         "elec_fit": elec_fit,
         "ac_fit": ac_fit,
@@ -309,6 +310,98 @@ def main():
         "annual_gas_dollars_at_stake": round((annual_gas(non) - annual_gas(ins)) * gas_price) if ins and non else None,
         "forecast": forecast,
     }
+    (D / "findings.json").write_text(json.dumps(findings, indent=2))
+
+    # ---- analytics tables: one row per day, every source side by side ------
+    eco_day = defaultdict(dict)
+    for r in eco:
+        z = r["thermostat"].lower()
+        for k in ("heat_h", "cool_h", "fan_h", "off_h", "t_in_f", "heat_set_f"):
+            eco_day[r["date"]][f"{z}_{k}"] = fnum(r[k])
+    daily_cols = ["date", "period", "month", "weekday", "tmean_f", "tmax_f", "tmin_f", f"hdd{balance}", "cdd65",
+                  "therms", "gas_cost", "house_kwh", "solar_kwh", "grid_import_kwh", "grid_export_kwh",
+                  "night_import_kwh", "elec_cost",
+                  "downstairs_heat_h", "upstairs_heat_h", "downstairs_cool_h", "upstairs_cool_h",
+                  "downstairs_fan_h", "upstairs_fan_h", "downstairs_off_h", "upstairs_off_h",
+                  "downstairs_t_in_f", "upstairs_t_in_f", "downstairs_heat_set_f", "upstairs_heat_set_f",
+                  "upstairs_ac_outage"]
+    daily = []
+    for day in sorted(set(weather) | set(gas) | set(sense)):
+        if day < "2022-01-01" or day > today:
+            continue
+        wd = weather.get(day, {})
+        t = fnum(wd.get("tmean_f"))
+        s, e, g = sense.get(day, {}), elec.get(day, {}), gas.get(day, {})
+        row = {"date": day, "period": period(day), "month": day[:7],
+               "weekday": dt.date.fromisoformat(day).strftime("%a"),
+               "tmean_f": t, "tmax_f": fnum(wd.get("tmax_f")), "tmin_f": fnum(wd.get("tmin_f")),
+               f"hdd{balance}": round(max(0.0, balance - t), 2) if t is not None else None,
+               "cdd65": fnum(wd.get("cdd65")),
+               "therms": fnum(g.get("therms")), "gas_cost": fnum(g.get("cost")),
+               "house_kwh": fnum(s.get("consumption_kwh")), "solar_kwh": fnum(s.get("production_kwh")),
+               "grid_import_kwh": fnum(e.get("import_kwh")), "grid_export_kwh": fnum(e.get("export_kwh")),
+               "night_import_kwh": fnum(e.get("night_import_kwh")), "elec_cost": fnum(e.get("cost")),
+               "upstairs_ac_outage": int(any(z == "Upstairs" and s_ == "cool" and lo <= day <= hi
+                                             for z, s_, lo, hi in OUTAGES))}
+        row.update({k: eco_day[day].get(k) for k in daily_cols if k.startswith(("downstairs_", "upstairs_")) and k != "upstairs_ac_outage"})
+        daily.append(row)
+    with open(D / "energy_daily.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=daily_cols)
+        w.writeheader()
+        w.writerows(daily)
+
+    # ---- profile: how use responds to temperature, per period -------------
+    def bands(key, width, lo=30, hi=90, min_n=5):
+        out = []
+        for b in range(lo, hi, width):
+            row = {"band_f": f"{b}-{b + width}"}
+            for p in ("insulated", "none", "new"):
+                v = [r[key] for r in daily if r["period"] == p and r[key] is not None
+                     and r["tmean_f"] is not None and b <= r["tmean_f"] < b + width]
+                row[p] = round(st.mean(v), 2) if len(v) >= min_n else None
+                row[f"n_{p}"] = len(v)
+            if row["insulated"] is not None and row["none"] is not None:
+                row["change_pct"] = round(100 * (row["none"] / row["insulated"] - 1), 1) if row["insulated"] else None
+                out.append(row)
+        return out
+    profile = {"gas_by_temp": bands("therms", 4), "night_kwh_by_temp": bands("night_import_kwh", 5)}
+    per_balance = {}
+    for p in ("insulated", "none"):
+        rows_p = [r for r in daily if r["period"] == p and r["therms"] is not None and r["tmean_f"] is not None]
+        def sse_p(tb):
+            f = fit([max(0.0, tb - r["tmean_f"]) for r in rows_p], [r["therms"] for r in rows_p])
+            return (1 - f["r2"]) if f else 9
+        per_balance[p] = min(range(50, 68), key=sse_p) if rows_p else None
+    profile["balance_point_by_period"] = per_balance
+    cold = {}
+    for p in ("insulated", "none", "new"):
+        v = [r["therms"] for r in daily if r["period"] == p and r["therms"] is not None
+             and r["tmean_f"] is not None and r["tmean_f"] < 45]
+        cold[p] = {"days": len(v), "therms_per_day": round(st.mean(v), 2) if v else None}
+    profile["coldest_days_below_45f"] = cold
+
+    # SQLite for analytics tools (pandas, DB Browser, Excel via ODBC)
+    import sqlite3
+    dbp = D / "energy.sqlite"
+    if dbp.exists():
+        dbp.unlink()
+    db = sqlite3.connect(dbp)
+    def table(name, rows, colnames):
+        db.execute(f"CREATE TABLE {name} ({', '.join(f'\"{c}\"' for c in colnames)})")
+        db.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(colnames))})",
+                       [[r.get(c) for c in colnames] for r in rows])
+    table("daily", daily, daily_cols)
+    table("monthly", [{"month": k, "period": period(k + "-15"), **{c: round(M[k][c], 2) for c in cols[2:]}} for k in months], cols)
+    table("gas_bills", bill_rows, ["start", "end", "days", "therms", "hddb", "period", "source"])
+    table("winters", winter_rows, ["winter", "therms", "hddb", "days", "heat_per_dd", "period", "source"])
+    table("gas_by_temp", profile["gas_by_temp"], list(profile["gas_by_temp"][0].keys()) if profile["gas_by_temp"] else ["band_f"])
+    table("night_kwh_by_temp", profile["night_kwh_by_temp"], list(profile["night_kwh_by_temp"][0].keys()) if profile["night_kwh_by_temp"] else ["band_f"])
+    db.execute("CREATE TABLE periods (name, first_day, last_day)")
+    db.executemany("INSERT INTO periods VALUES (?,?,?)", PERIODS)
+    db.commit()
+    db.close()
+
+    findings["profile"] = profile
     (D / "findings.json").write_text(json.dumps(findings, indent=2))
 
     # ---- report ----------------------------------------------------------

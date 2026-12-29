@@ -27,6 +27,8 @@ elsewhere.
 | `location.json` | `{"lat": .., "lon": ..}` of the town center (city level, never the house) | by hand |
 | `weather_daily.csv` | Daily temperature and degree days at that point | `weather.py` (Open-Meteo archive) |
 | `energy_monthly.csv`, `findings.json`, `report.html` | The study | `analyze.py` |
+| `energy_daily.csv` | **The analytics table:** one row per day since 2022, every source side by side: period, temperatures, degree days, therms, house/solar/grid kWh, night-time grid kWh, ecobee runtime and setpoints per zone, outage flag | `analyze.py` |
+| `energy.sqlite` | The same, for pandas / DB Browser / Excel: tables `daily`, `monthly`, `gas_bills`, `winters`, `gas_by_temp`, `night_kwh_by_temp`, `periods` | `analyze.py` |
 
 ## Refresh
 
@@ -70,6 +72,10 @@ The Casita's Amazon thermostat has no export. Its electric draw is in Sense
   house used, not what the meter saw), minus EV charging. Summers are mild and
   the upstairs AC was broken in Jul–Aug 2026 (`OUTAGES` in `analyze.py`), so
   cooling is the weaker test.
+- **Profile** compares days of the same outdoor temperature (4 °F bands for gas,
+  5 °F for night-time electricity), so a warmer or colder period can't fake a
+  change. Night-time grid import (22:00-05:00) is the house's own load because
+  solar is zero; EV charging is in it, so it is the weaker signal.
 - **ecobee** runtime per degree day per zone exists only from Sep 2025 (no
   insulation), so it is the yardstick for winter 2026-27.
 
