@@ -9,7 +9,7 @@
 # the logo, staged into one folder and synced to betty's
 # /home/azureuser/podcast/www/netinventory, which Caddy serves with no
 # sign-in. The Caddy site block is kept in betty's own repo
-# (~/code/azure/PodcastHost, stack/sites/netinventory.aspl.net.caddy).
+# (~/code/podcasthost, stack/sites/netinventory.aspl.net.caddy).
 # The live dashboard is a different thing: net.aspl.net, engine/deploy-betty.sh.
 #
 # Authenticates with your Entra identity (`az login`).
