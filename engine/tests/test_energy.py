@@ -19,7 +19,7 @@ class EnergyTests(unittest.TestCase):
         import common
         importlib.reload(common)
         self.common = common
-        for name in ("pge", "ecobee", "analyze"):
+        for name in ("pge", "ecobee", "analyze", "casita"):
             if name in sys.modules:
                 importlib.reload(sys.modules[name])
 
@@ -108,6 +108,24 @@ class EnergyTests(unittest.TestCase):
         self.assertEqual(analyze.period("2025-08-20"), "none")
         self.assertEqual(analyze.period("2026-12-26"), "none")
         self.assertEqual(analyze.period("2026-12-27"), "new")
+
+    def test_casita_daily_and_merge(self):
+        import datetime as dt
+        import casita
+        def ms(local):  # a local (Pacific) hour as epoch milliseconds
+            return int(dt.datetime.fromisoformat(local).replace(tzinfo=casita.TZ).timestamp() * 1000)
+        hours = {"on": [(ms("2026-12-29T09:00"), 1.0), (ms("2026-12-29T10:00"), 0.5), (ms("2026-12-29T23:00"), 0.0),
+                        (ms("2026-12-30T00:00"), 0.0)],
+                 "t_in": [(ms("2026-12-29T09:00"), 60.0), (ms("2026-12-29T10:00"), 64.0)],
+                 "set": [(ms("2026-12-29T09:00"), 70.0), (ms("2026-12-29T10:00"), None)]}
+        rows = casita.daily(hours)
+        self.assertEqual([r["date"] for r in rows], ["2026-12-29", "2026-12-30"])  # 23:00 stays on the 29th
+        self.assertEqual(rows[0], {"date": "2026-12-29", "on_h": 1.5, "t_in_f": 62.0, "set_f": 70.0})
+        self.assertEqual(rows[1]["on_h"], 0.0)
+        self.assertIsNone(rows[1]["t_in_f"])
+        merged = casita.merge([{"date": "2026-12-28", "on_h": "2"}, {"date": "2026-12-29", "on_h": "9"}], rows)
+        self.assertEqual([r["date"] for r in merged], ["2026-12-28", "2026-12-29", "2026-12-30"])
+        self.assertEqual(merged[1]["on_h"], 1.5)  # the new pull wins for a day both have
 
     def test_payback(self):
         import json

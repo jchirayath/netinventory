@@ -343,13 +343,17 @@ def main():
         z = r["thermostat"].lower()
         for k in ("heat_h", "cool_h", "fan_h", "off_h", "t_in_f", "heat_set_f"):
             eco_day[r["date"]][f"{z}_{k}"] = fnum(r[k])
+    # Casita (heat pump, electric only; from 2026-12-28): hours switched on, room and setpoint
+    casita = {}
+    if (D / "casita_daily.csv").exists():
+        casita = {r["date"]: r for r in csv.DictReader((D / "casita_daily.csv").open())}
     daily_cols = ["date", "period", "month", "weekday", "tmean_f", "tmax_f", "tmin_f", f"hdd{balance}", "cdd65",
                   "therms", "gas_cost", "house_kwh", "solar_kwh", "grid_import_kwh", "grid_export_kwh",
                   "night_import_kwh", "elec_cost",
                   "downstairs_heat_h", "upstairs_heat_h", "downstairs_cool_h", "upstairs_cool_h",
                   "downstairs_fan_h", "upstairs_fan_h", "downstairs_off_h", "upstairs_off_h",
                   "downstairs_t_in_f", "upstairs_t_in_f", "downstairs_heat_set_f", "upstairs_heat_set_f",
-                  "upstairs_ac_outage"]
+                  "upstairs_ac_outage", "casita_on_h", "casita_t_in_f", "casita_set_f"]
     daily = []
     for day in sorted(set(weather) | set(gas) | set(sense)):
         if day < "2022-01-01" or day > today:
@@ -369,6 +373,9 @@ def main():
                "upstairs_ac_outage": int(any(z == "Upstairs" and s_ == "cool" and lo <= day <= hi
                                              for z, s_, lo, hi in OUTAGES))}
         row.update({k: eco_day[day].get(k) for k in daily_cols if k.startswith(("downstairs_", "upstairs_")) and k != "upstairs_ac_outage"})
+        cs = casita.get(day, {})
+        row.update({"casita_on_h": fnum(cs.get("on_h")), "casita_t_in_f": fnum(cs.get("t_in_f")),
+                    "casita_set_f": fnum(cs.get("set_f"))})
         daily.append(row)
     with open(D / "energy_daily.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=daily_cols)
@@ -443,6 +450,16 @@ def main():
                           "pct_of_gas": round(100 * th * gas_price / gas_spend, 1),
                           "pct_of_pge": round(100 * th * gas_price / (gas_spend + elec_spend), 1)}
     findings["bare_attic_cost"] = cost
+    # Casita: how often it was on, and the house's electricity on those days vs the others
+    cd = [r for r in daily if r["casita_on_h"] is not None]
+    on = [r for r in cd if r["casita_on_h"] > 0]
+    off = [r for r in cd if r["casita_on_h"] == 0]
+    def mean_kwh(rows):
+        v = [r["house_kwh"] for r in rows if r["house_kwh"] is not None]
+        return round(sum(v) / len(v), 1) if v else None
+    findings["casita"] = {"days": len(cd), "on_days": len(on), "on_hours": round(sum(r["casita_on_h"] for r in on), 1),
+                          "first_day": cd[0]["date"] if cd else None,
+                          "house_kwh_on_days": mean_kwh(on), "house_kwh_off_days": mean_kwh(off)}
     (D / "findings.json").write_text(json.dumps(findings, indent=2))
 
     # ---- report ----------------------------------------------------------
