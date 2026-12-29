@@ -229,6 +229,8 @@ class TestCategorizeGuess(unittest.TestCase):
                 # Broad types: keywords win, the type only fills a blank.
                 {"Device": "iPhone JC", "Room": "TODO", "Type": "network", "Name": ""},
                 {"Device": "Ice Maker", "Room": "Kitchen", "Type": "appliance", "Name": "Ice"},
+                {"Device": "ur mom (3)", "Room": "Yshoo", "Type": "network", "Name": "",
+                 "Description": "iPhone or MacBook"},
             ])
             row = lambda n, v="Tuya Smart": {"Device": n, "Hostname": n, "Vendor": v}  # noqa: E731
             with mock.patch.object(netinv, "HOME_CSV", path):
@@ -239,6 +241,8 @@ class TestCategorizeGuess(unittest.TestCase):
                 self.assertEqual(netinv.categorize(row("Camden Plug")), "Smart Plug / Switch")
                 self.assertEqual(netinv.categorize(row("iPhone JC", "")), "Phone / Tablet")
                 self.assertEqual(netinv.categorize(row("Ice Maker", "Espressif")), "Appliance")
+                # The board Description feeds the keywords too.
+                self.assertEqual(netinv.categorize(row("ur mom (3)", "")), "Phone / Tablet")
                 # TODO type falls back to keywords.
                 self.assertEqual(netinv.categorize(row("Watch-4310", "")), "Phone / Tablet")
                 # Unlisted device: keywords as before.

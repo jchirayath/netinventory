@@ -2455,26 +2455,33 @@ _BROAD_TYPES = {"network", "appliance", "media_player", "energy"}
 _HOME_TYPES = {"sig": None, "map": {}}
 
 
-def home_type(device):
-    """The device's Type in home.csv ('' when unlisted or still TODO).
+def home_entry(device):
+    """(type, description) of the device's home.csv row, ('', '') if none.
     Cached on the file's mtime: categorize() runs once per device row."""
     if not device:
-        return ""
+        return ("", "")
     import home
     try:
         sig = os.stat(HOME_CSV).st_mtime_ns
     except OSError:
-        return ""
+        return ("", "")
     if _HOME_TYPES["sig"] != (HOME_CSV, sig):
         try:
             rows = home.load_home(HOME_CSV)
         except Exception as e:  # noqa: BLE001  (a bad home.csv must not take Devices down)
             warn(f"home types for categories: {e}")
             rows = []
-        _HOME_TYPES["map"] = {home.same_name(r["Device"]): r["Type"].strip().lower()
+        _HOME_TYPES["map"] = {home.same_name(r["Device"]):
+                              (r["Type"].strip().lower(), r.get("Description", ""))
                               for r in rows if r.get("Device")}
         _HOME_TYPES["sig"] = (HOME_CSV, sig)
-    t = _HOME_TYPES["map"].get(home.same_name(device), "")
+    return _HOME_TYPES["map"].get(home.same_name(device), ("", ""))
+
+
+def home_type(device):
+    """The device's Type in home.csv ('' when unlisted or still TODO)."""
+    import home
+    t = home_entry(device)[0]
     return "" if t in ("", home.TODO.lower()) else t
 
 
@@ -2486,8 +2493,9 @@ def categorize(row):
     by_type = _TYPE_CATEGORY.get(t, t.replace("_", " ").title()) if t else ""
     if by_type and t not in _BROAD_TYPES:
         return by_type
+    # The board's Description often names what a device is ('iPhone or MacBook').
     hay = " ".join([row.get("Device", ""), row.get("Hostname", ""),
-                    row.get("Vendor", "")]).lower()
+                    row.get("Vendor", ""), home_entry(row.get("Device", ""))[1]]).lower()
     for pattern, cat in _CATEGORY_RULES:
         if re.search(pattern, hay):
             return cat
