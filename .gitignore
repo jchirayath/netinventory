@@ -28,6 +28,8 @@ source_results.json
 nodes.json
 backups/
 audit.csv
+# Sense energy readings and device identities (show when people are home)
+engine/sense/data/
 audit.csv.1
 .sync/
 # what the running engine keeps for itself (job state, connector status, setup)
@@ -92,3 +94,7 @@ outbox.csv
 .email_settings_seen
 push_requests.csv
 push_results.json
+# Household energy readings and bills (show when people are home)
+engine/energy/data/
+# ...and the energy report template, which holds code and no readings
+!engine/energy/report_template.html
