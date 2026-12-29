@@ -4,7 +4,8 @@ Put the unzipped exports under data/pge/raw/ (any depth). Reads:
   *natural_gas_usage_interval_data*.csv  -> daily therms + cost
   *electric_usage_interval_data*.csv     -> 15-min import/export, summed per day
   *billing_data*.csv                     -> one row per bill (gas and electric)
-Writes data/pge_gas_daily.csv, data/pge_elec_daily.csv, data/pge_bills.csv.
+Writes data/pge_gas_daily.csv, data/pge_elec_daily.csv (with night_import_kwh:
+22:00-05:00, when solar is zero, so it is the house's own load), data/pge_bills.csv.
 
 PG&E caps a usage export at one year, so download it in yearly pieces from
 myaccount.pge.com > Usage and Rates > Energy Usage Details > Green Button.
@@ -16,6 +17,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import data_dir  # noqa: E402
+
+
+NIGHT_FROM, NIGHT_TO = 22, 5   # 22:00-04:59
 
 
 def _money(s):
@@ -37,7 +41,7 @@ def _rows(path):
 
 def main():
     raw = data_dir("pge", "raw")
-    gas, elec, bills = {}, defaultdict(lambda: [0.0, 0.0, 0.0, 0]), {}
+    gas, elec, bills = {}, defaultdict(lambda: [0.0, 0.0, 0.0, 0, 0.0]), {}
     for f in sorted(raw.rglob("*.csv")):
         n = f.name
         if "natural_gas_usage" in n:
@@ -52,11 +56,16 @@ def main():
                 seen.add(key)
                 d = elec[r["DATE"]]
                 if "IMPORT (kWh)" in r:
-                    d[0] += _money(r["IMPORT (kWh)"])
+                    imp = _money(r["IMPORT (kWh)"])
                     d[1] += _money(r["EXPORT (kWh)"])
                 else:  # before 2024-04-15 PG&E gave one signed net column
                     net = _money(r["USAGE (kWh)"])
-                    d[0 if net >= 0 else 1] += abs(net)
+                    imp = max(net, 0.0)
+                    d[1] += max(-net, 0.0)
+                d[0] += imp
+                hour = int(r["START TIME"][:2])
+                if hour >= NIGHT_FROM or hour < NIGHT_TO:  # no solar: import is the house's own load
+                    d[4] += imp
                 d[2] += _money(r["COST"])
                 d[3] += 1
         elif "billing_data" in n:
@@ -76,10 +85,10 @@ def main():
             w.writerow([d, gas[d][0], round(gas[d][1], 2)])
     with open(out / "pge_elec_daily.csv", "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(["date", "import_kwh", "export_kwh", "cost", "intervals"])
+        w.writerow(["date", "import_kwh", "export_kwh", "cost", "intervals", "night_import_kwh"])
         for d in sorted(elec):
-            i, e, c, n = elec[d]
-            w.writerow([d, round(i, 3), round(e, 3), round(c, 2), n])
+            i, e, c, n, night = elec[d]
+            w.writerow([d, round(i, 3), round(e, 3), round(c, 2), n, round(night, 3)])
     with open(out / "pge_bills.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=["service", "start", "end", "usage", "export_kwh", "cost"])
         w.writeheader()
