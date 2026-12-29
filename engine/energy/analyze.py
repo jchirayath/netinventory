@@ -387,7 +387,8 @@ def main():
         dbp.unlink()
     db = sqlite3.connect(dbp)
     def table(name, rows, colnames):
-        db.execute(f"CREATE TABLE {name} ({', '.join(f'\"{c}\"' for c in colnames)})")
+        cols = ", ".join('"' + c + '"' for c in colnames)
+        db.execute(f"CREATE TABLE {name} ({cols})")
         db.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(colnames))})",
                        [[r.get(c) for c in colnames] for r in rows])
     table("daily", daily, daily_cols)
