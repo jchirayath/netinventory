@@ -213,6 +213,41 @@ class TestCategorizeGuess(unittest.TestCase):
                                             "Hostname": "", "Vendor": ""}),
                          "Thermostat")
 
+    def test_categorize_prefers_home_type(self):
+        import tempfile
+        import home
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "home.csv")
+            home.write_csv(path, home.HOME_FIELDS, [
+                {"Device": "Kitchen", "Room": "Kitchen", "Type": "switch", "Name": "Kitchen"},
+                {"Device": "Gas sensor", "Room": "Garage", "Type": "sensor", "Name": "Gas"},
+                {"Device": "Pool Center", "Room": "Pool", "Type": "pool", "Name": "Pool"},
+                {"Device": "Odd", "Room": "Office", "Type": "air_purifier", "Name": "Odd"},
+                {"Device": "Watch-4310", "Room": "TODO", "Type": "TODO", "Name": ""},
+                # Type beats a misleading keyword ("cam" in the name).
+                {"Device": "Camden Plug", "Room": "Office", "Type": "plug", "Name": "Plug"},
+                # Broad types: keywords win, the type only fills a blank.
+                {"Device": "iPhone JC", "Room": "TODO", "Type": "network", "Name": ""},
+                {"Device": "Ice Maker", "Room": "Kitchen", "Type": "appliance", "Name": "Ice"},
+                {"Device": "ur mom (3)", "Room": "Yshoo", "Type": "network", "Name": "",
+                 "Description": "iPhone or MacBook"},
+            ])
+            row = lambda n, v="Tuya Smart": {"Device": n, "Hostname": n, "Vendor": v}  # noqa: E731
+            with mock.patch.object(netinv, "HOME_CSV", path):
+                self.assertEqual(netinv.categorize(row("Kitchen")), "Smart Plug / Switch")
+                self.assertEqual(netinv.categorize(row("Gas sensor")), "Sensor")
+                self.assertEqual(netinv.categorize(row("Pool Center")), "Pool")
+                self.assertEqual(netinv.categorize(row("Odd")), "Air Purifier")
+                self.assertEqual(netinv.categorize(row("Camden Plug")), "Smart Plug / Switch")
+                self.assertEqual(netinv.categorize(row("iPhone JC", "")), "Phone / Tablet")
+                self.assertEqual(netinv.categorize(row("Ice Maker", "Espressif")), "Appliance")
+                # The board Description feeds the keywords too.
+                self.assertEqual(netinv.categorize(row("ur mom (3)", "")), "Phone / Tablet")
+                # TODO type falls back to keywords.
+                self.assertEqual(netinv.categorize(row("Watch-4310", "")), "Phone / Tablet")
+                # Unlisted device: keywords as before.
+                self.assertEqual(netinv.categorize(row("Blink Mini", "")), "Camera / Security")
+
     def test_guess_type_from_port(self):
         g = netinv.guess_type("Apple", {"ports": [62078], "services": ["62078:iphone-sync"]})
         self.assertIn("iPhone", g)

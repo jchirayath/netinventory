@@ -2427,7 +2427,7 @@ _CATEGORY_RULES = [
     ("hub|bridge|smartthings|hue|zigbee|z-wave|home assistant|homeassistant", "Hub / Bridge"),
     ("plug|switch|wemo|kasa|hs1|hs2|kp4|dimmer|outlet", "Smart Plug / Switch"),
     ("bulb|light|lifx|lamp", "Smart Light"),
-    ("iphone|ipad|galaxy|pixel|phone|tablet", "Phone / Tablet"),
+    ("iphone|ipad|galaxy|pixel|phone|tablet|watch|-tab-|-s2\\d-", "Phone / Tablet"),
     ("macbook|mac studio|imac|mac mini|laptop|desktop|pc$|nas|qnap|synology|server", "Computer / NAS"),
     ("gateway|router|extender|repeater|access point|ap |asus|eero|orbi|xfinity", "Network"),
     ("tesla|car|vehicle|ev ", "Vehicle"),
@@ -2435,14 +2435,71 @@ _CATEGORY_RULES = [
 ]
 
 
+# home.csv Type (curated on the Rooms board) -> category. Types not listed
+# here (custom ones from types.csv) show as their own name.
+_TYPE_CATEGORY = {
+    "camera": "Camera / Security", "doorbell": "Camera / Security",
+    "thermostat": "Thermostat", "garage_door": "Garage", "lock": "Lock",
+    "sprinkler": "Water / Irrigation", "pool": "Pool",
+    "energy": "Energy / Solar", "speaker": "Speaker / Voice",
+    "tv": "TV / Media", "media_player": "TV / Media",
+    "hub": "Hub / Bridge", "network": "Network",
+    "plug": "Smart Plug / Switch", "switch": "Smart Plug / Switch",
+    "light": "Smart Light", "fan": "Appliance", "appliance": "Appliance",
+    "sensor": "Sensor", "blind": "Blind / Shade",
+}
+# Catch-all types (phones, Macs, printers and VoIP boxes are all 'network'
+# on the board): the keyword guess is finer, so these only fill in when the
+# keywords find nothing.
+_BROAD_TYPES = {"network", "appliance", "media_player", "energy"}
+_HOME_TYPES = {"sig": None, "map": {}}
+
+
+def home_entry(device):
+    """(type, description) of the device's home.csv row, ('', '') if none.
+    Cached on the file's mtime: categorize() runs once per device row."""
+    if not device:
+        return ("", "")
+    import home
+    try:
+        sig = os.stat(HOME_CSV).st_mtime_ns
+    except OSError:
+        return ("", "")
+    if _HOME_TYPES["sig"] != (HOME_CSV, sig):
+        try:
+            rows = home.load_home(HOME_CSV)
+        except Exception as e:  # noqa: BLE001  (a bad home.csv must not take Devices down)
+            warn(f"home types for categories: {e}")
+            rows = []
+        _HOME_TYPES["map"] = {home.same_name(r["Device"]):
+                              (r["Type"].strip().lower(), r.get("Description", ""))
+                              for r in rows if r.get("Device")}
+        _HOME_TYPES["sig"] = (HOME_CSV, sig)
+    return _HOME_TYPES["map"].get(home.same_name(device), ("", ""))
+
+
+def home_type(device):
+    """The device's Type in home.csv ('' when unlisted or still TODO)."""
+    import home
+    t = home_entry(device)[0]
+    return "" if t in ("", home.TODO.lower()) else t
+
+
 def categorize(row):
-    """Best-effort device category from name + hostname + vendor keywords."""
+    """Device category. A specific home.csv Type (switch, sensor, hub...)
+    wins; otherwise name + hostname + vendor keywords, with a broad Type
+    (network, appliance...) as the fallback when no keyword matches."""
+    t = home_type(row.get("Device", ""))
+    by_type = _TYPE_CATEGORY.get(t, t.replace("_", " ").title()) if t else ""
+    if by_type and t not in _BROAD_TYPES:
+        return by_type
+    # The board's Description often names what a device is ('iPhone or MacBook').
     hay = " ".join([row.get("Device", ""), row.get("Hostname", ""),
-                    row.get("Vendor", "")]).lower()
+                    row.get("Vendor", ""), home_entry(row.get("Device", ""))[1]]).lower()
     for pattern, cat in _CATEGORY_RULES:
         if re.search(pattern, hay):
             return cat
-    return "Other / Unknown"
+    return by_type or "Other / Unknown"
 
 
 _GENERIC_HOST = re.compile(

@@ -92,6 +92,10 @@ IconData categoryIcon(String category) {
   if (c.contains('network')) return Icons.router_rounded;
   if (c.contains('vehicle')) return Icons.directions_car_rounded;
   if (c.contains('console')) return Icons.sports_esports_rounded;
+  if (c.contains('sensor')) return Icons.sensors_rounded;
+  if (c.contains('pool')) return Icons.pool_rounded;
+  if (c.contains('blind') || c.contains('shade')) return Icons.blinds_rounded;
+  if (c.contains('appliance')) return Icons.kitchen_rounded;
   return Icons.devices_other_rounded;
 }
 
