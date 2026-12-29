@@ -48,6 +48,9 @@ svg text { fill: var(--text-secondary); font-size: 11px; }
 @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
 details { margin-top: 8px; }
 table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+.card h3 { font-size: 14px; margin: 16px 0 4px; }
+table.worth { font-size: 13px; max-width: 760px; }
+table.worth td:first-child { text-align: left; }
 th, td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--grid); }
 th:first-child, td:first-child { text-align: left; }
 ul.find { margin: 6px 0 0; padding-left: 20px; }
@@ -142,6 +145,42 @@ ul.find li { margin: 4px 0; }
     </div>
   </div>
 
+  <div class="card" id="worth">
+    <h2>What it's worth, and why insulate anyway</h2>
+    <p class="note">Gas money only, priced at today's gas rate. Rates rose on their own (the March 2026 base charge), so
+      real bills moved more than this; that part would have happened with or without insulation.</p>
+    <table class="worth"><thead><tr><th></th><th>Low (daily model)</th><th>High (bill model)</th></tr></thead>
+      <tbody id="worth-rows"></tbody></table>
+    <h3>Why insulation is still worth it here</h3>
+    <ul class="find">
+      <li><b>The savings are normal, the bill is small.</b> 12–19% less furnace gas is about what attic insulation does in a mild
+        climate. The dollars are small because heating is a small share of this house's energy.</li>
+      <li><b>It's the code.</b> California's energy code (Title 24) sets attic insulation levels for new homes and many
+        alterations: a minimum for the life of the house, not an investment pitch.</li>
+      <li><b>Summer peaks matter more than winter gas.</b> Inland Bay Area afternoons drive AC demand, peak-rate hours and grid
+        stress. Insulation cuts that peak and lets the house be pre-cooled and coast; this study can't measure it well
+        (solar, EV, and the broken upstairs AC in Jul–Aug 2026).</li>
+      <li><b>It comes before a heat pump.</b> At PG&amp;E electric rates, heat-pump heat costs about as much as gas or more, so
+        each unit of heat the attic keeps is worth more, and a tighter house needs a smaller, cheaper heat pump.</li>
+      <li><b>Ducts in the attic.</b> Leaky or bare ducts in a hot or cold attic can lose 20–30% of what the furnace and AC make;
+        the duct repair may save more than the insulation. Winter 2026-27 will show the two together.</li>
+      <li><b>Comfort, health, resilience.</b> A more even upstairs, a house that holds its temperature through an outage or heat
+        wave, and less dust and wildfire smoke when it's air-sealed too.</li>
+      <li><b>Timing sets the payback.</b> Alone, insulation is a long payback. Done when the attic is open anyway (here, after the
+        old insulation came out), the fair comparison is against a bare attic, as the payback above uses.</li>
+    </ul>
+    <h3>Rebates (checked 2026-12-28)</h3>
+    <ul class="find">
+      <li><b>BayREN insulation rebate (Home+):</b> closed. BayREN says it is "no longer available as of August 2024".</li>
+      <li><b>BayREN EASE Home:</b> pays 80% of insulation and duct sealing, but only for households at or under 120% of area median
+        income, homes built before 2010, through a BayREN partner contractor, enrolled <i>before</i> the work. A job already
+        finished most likely does not qualify; BayREN, (866) 998-8655, can confirm.</li>
+      <li><b>PG&amp;E:</b> no current insulation or duct rebate listed for market-rate homes. Its Energy Savings Assistance program
+        does free insulation and duct repair for income-qualified households.</li>
+      <li><b>Federal 25C tax credit:</b> ended for work finished after December 31 2025, so the December 2026 job is not eligible.</li>
+    </ul>
+  </div>
+
   <div class="card">
     <h2>Monthly data</h2>
     <details><summary>Show the table</summary><div id="table"></div></details>
@@ -209,6 +248,25 @@ function roundTopBar(s, x, y0, w, h, fill) { // 4px rounded data end, square at 
     `Next: the new insulation is judged on winter 2026-27 against the dashed "no insulation" line. If it comes in near the "original insulation" line instead, it's worth about $${fmt(F.annual_gas_dollars_at_stake)} a year at today's price.`,
   ];
   document.getElementById('findings').innerHTML = li.map(x => `<li>${x}</li>`).join('');
+})();
+
+// ---- what it's worth ------------------------------------------------------
+(function () {
+  const c = F.bare_attic_cost, p = F.payback;
+  if (!c || !c.low || !c.high) { document.getElementById('worth').hidden = true; return; }
+  const m = (s) => { const d = new Date(s + 'T00:00'); return d.toLocaleString('en-US', { month: 'short', year: 'numeric' }); };
+  const rows = [
+    ['Extra furnace gas per degree day without insulation', `+${fmt(F.heating_slope_change_pct, 0)}%`, `+${fmt(100 * (F.bill_fit.none.b / F.bill_fit.insulated.b - 1), 0)}%`],
+    [`Extra gas while the attic was bare (${m(c.first_day)} – ${m(c.last_day)})`, `${fmt(c.low.therms)} therms`, `${fmt(c.high.therms)} therms`],
+    ['What that cost', '$' + fmt(c.low.dollars), '$' + fmt(c.high.dollars)],
+    [`Share of the gas spend then ($${fmt(c.gas_dollars)})`, fmt(c.low.pct_of_gas, 0) + '%', fmt(c.high.pct_of_gas, 0) + '%'],
+    [`Share of all PG&E spend then ($${fmt(c.gas_dollars + c.elec_dollars)})`, fmt(c.low.pct_of_pge, 0) + '%', fmt(c.high.pct_of_pge, 0) + '%'],
+  ];
+  if (p && p.low && p.high) rows.push(
+    ['Saved per year vs a bare attic, normal weather', '$' + fmt(p.low.dollars_per_year), '$' + fmt(p.high.dollars_per_year)],
+    [`Payback on the $${fmt(p.cost)} job, today's gas price`, fmt(p.low.simple_years, 0) + ' years', fmt(p.high.simple_years, 0) + ' years'],
+    [`Payback if gas rises ${fmt(100 * p.gas_price_rise_per_year, 0)}% a year`, fmt(p.low.years_with_price_rise) + ' years', fmt(p.high.years_with_price_rise) + ' years']);
+  document.getElementById('worth-rows').innerHTML = rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join('');
 })();
 
 // ---- chart: gas per month + forecast --------------------------------------

@@ -330,7 +330,8 @@ def main():
         "annual_therms_normal_weather": {p: round(annual_gas(f)) for p, f in gas_fit.items() if f},
         "annual_heating_therms_normal_weather": {p: round(f["b"] * normal_hdd) for p, f in gas_fit.items() if f},
         "heating_slope_change_pct": round(100 * (non["b"] / ins["b"] - 1), 1) if ins and non else None,
-        "annual_gas_dollars_at_stake": round((annual_gas(non) - annual_gas(ins)) * gas_price) if ins and non else None,
+        # heating only: the water heater and stove don't care about the attic
+        "annual_gas_dollars_at_stake": round((non["b"] - ins["b"]) * normal_hdd * gas_price) if ins and non else None,
         "forecast": forecast,
         "payback": payback(D / "project.json", gas_price, normal_hdd, gas_fit, bill_fit),
     }
@@ -427,6 +428,21 @@ def main():
     db.close()
 
     findings["profile"] = profile
+    # What the bare attic cost over the months it was bare: extra furnace gas from each
+    # model's heating slope, against the gas and electric money actually spent then.
+    bare = [r for r in daily if r["period"] == "none"]
+    hdd_bare = sum(r[f"hdd{balance}"] or 0 for r in bare if r["therms"] is not None)
+    gas_spend = sum(r["gas_cost"] or 0 for r in bare)
+    elec_spend = sum(r["elec_cost"] or 0 for r in bare)
+    cost = {"first_day": bare[0]["date"] if bare else None, "last_day": bare[-1]["date"] if bare else None,
+            "hdd": round(hdd_bare), "gas_dollars": round(gas_spend), "elec_dollars": round(elec_spend)}
+    for name, m in (("low", gas_fit), ("high", bill_fit)):
+        if m.get("insulated") and m.get("none") and gas_spend:
+            th = (m["none"]["b"] - m["insulated"]["b"]) * hdd_bare
+            cost[name] = {"therms": round(th), "dollars": round(th * gas_price),
+                          "pct_of_gas": round(100 * th * gas_price / gas_spend, 1),
+                          "pct_of_pge": round(100 * th * gas_price / (gas_spend + elec_spend), 1)}
+    findings["bare_attic_cost"] = cost
     (D / "findings.json").write_text(json.dumps(findings, indent=2))
 
     # ---- report ----------------------------------------------------------
