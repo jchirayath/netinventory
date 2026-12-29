@@ -27,6 +27,7 @@ elsewhere.
 | `location.json` | `{"lat": .., "lon": ..}` of the town center (city level, never the house) | by hand |
 | `weather_daily.csv` | Daily temperature and degree days at that point | `weather.py` (Open-Meteo archive) |
 | `energy_monthly.csv`, `findings.json`, `report.html` | The study | `analyze.py` |
+| `casita_daily.csv` | Casita thermostat per day from 2026-12-28: hours switched on, room temperature, setpoint. Rows are kept across runs, so it grows past what HA holds | `casita.py` |
 | `energy_daily.csv` | **The analytics table:** one row per day since 2022, every source side by side: period, temperatures, degree days, therms, house/solar/grid kWh, night-time grid kWh, ecobee runtime and setpoints per zone, outage flag | `analyze.py` |
 | `energy.sqlite` | The same, for pandas / DB Browser / Excel: tables `daily`, `monthly`, `gas_bills`, `winters`, `gas_by_temp`, `night_kwh_by_temp`, `periods` | `analyze.py` |
 
@@ -37,6 +38,7 @@ cd engine/energy
 python3 sense_history.py      # new months only; current + previous refetched
 python3 weather.py
 python3 opower.py             # older PG&E bills, from Home Assistant
+python3 casita.py             # Casita thermostat days, from Home Assistant (run monthly or more)
 python3 pge.py                # after dropping new Green Button exports in data/pge/raw/
 python3 ecobee.py             # after dropping new ecobee CSVs in data/ecobee/raw/
 python3 analyze.py            # prints the models, writes report.html
@@ -54,8 +56,13 @@ month before it ages out. Pick each thermostat from My Devices: changing the
 thermostat id in the URL still downloads the previous thermostat. Chrome must
 be allowed to download multiple files from www.ecobee.com.
 
-The Casita's Amazon thermostat has no export. Its electric draw is in Sense
-("AC Down" is the Casita HVAC).
+The Casita heats and cools with a heat pump, so it adds to electricity, never
+to gas. Its Amazon thermostat has no export; from 2026-12-28 it reaches Home
+Assistant through the alexa_thermostat custom integration, and `casita.py`
+reads the hourly statistics homehub keeps of it into `casita_daily.csv`
+(hours switched on, room temperature, setpoint). Amazon reports no
+heating/cooling action, so "on" means switched on, not running. No Sense load
+is the Casita, so there is no Casita record before 2026-12-28.
 
 ## Method
 
