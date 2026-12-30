@@ -1135,10 +1135,41 @@ def merge(master, sightings, guard=True):
             seen_now.add(mac)
         elif not (merge.partial and row["Status"] == "online"):
             row["Status"] = stale_status(row["LastSeen"], is_guest(row))
+    release_stale_ips(master, seen_now)
     return seen_now
 
 
 merge.partial = False
+
+LAST_IP_NOTE = "last IP"
+_LAST_IP_RE = re.compile(re.escape(LAST_IP_NOTE) + r" \S+ \(now [^)]*\);? ?")
+
+
+def release_stale_ips(master, seen_now):
+    """An IP belongs to the device online on it now. A device that is not
+    online and still shows that IP (DHCP gave it to someone else) loses it,
+    so an IP is on one row, and a monitor can't ping the new holder and call
+    the old device up. The old address is kept in its Notes ('last IP
+    192.168.1.127 (now Smart Ice Maker)'). Online devices are never touched:
+    two online on one IP (a mesh bridge) stay as they are. Returns
+    [(mac, ip, holder name)]."""
+    holders = {}
+    for mac in seen_now:
+        ip = master[mac]["IP"]
+        if ip:
+            holders.setdefault(ip, master[mac])
+    released = []
+    for r in master.values():
+        holder = holders.get(r["IP"])
+        if holder is None or r["MAC"] in seen_now:
+            continue
+        name = holder["Device"] or holder["Hostname"] or holder["MAC"]
+        note = f"{LAST_IP_NOTE} {r['IP']} (now {name.replace(')', '')})"
+        rest = _LAST_IP_RE.sub("", r.get("Notes") or "").strip()
+        r["Notes"] = f"{note}; {rest}" if rest else note
+        released.append((r["MAC"], r["IP"], name))
+        r["IP"] = ""
+    return released
 
 
 def poll_is_blind(sightings):
