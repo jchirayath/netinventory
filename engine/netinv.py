@@ -1142,33 +1142,49 @@ def merge(master, sightings, guard=True):
 merge.partial = False
 
 LAST_IP_NOTE = "last IP"
-_LAST_IP_RE = re.compile(re.escape(LAST_IP_NOTE) + r" \S+ \(now [^)]*\);? ?")
+_LAST_IP_RE = re.compile(re.escape(LAST_IP_NOTE) + r" \S+ \((?:now|later) [^)]*\);? ?")
+
+
+def _ip_claim(r):
+    """Who has the better claim to an IP when no one is online on it: the
+    device seen last (DHCP gave it the address most recently), then the one
+    that joined last; a forgotten row never wins."""
+    return (not r.get("Forgotten"), r.get("LastSeen") or "", r.get("FirstSeen") or "")
 
 
 def release_stale_ips(master, seen_now):
-    """An IP belongs to the device online on it now. A device that is not
-    online and still shows that IP (DHCP gave it to someone else) loses it,
-    so an IP is on one row, and a monitor can't ping the new holder and call
-    the old device up. The old address is kept in its Notes ('last IP
-    192.168.1.127 (now Smart Ice Maker)'). Online devices are never touched:
-    two online on one IP (a mesh bridge) stay as they are. Returns
+    """One row per IP. The device online on an IP now holds it; when none is,
+    the one seen most recently (_ip_claim) does. Every other row showing that
+    IP (DHCP gave it to someone else) loses it, so a monitor can't ping the
+    new holder and call the old device up. The old address is kept in its
+    Notes: 'last IP 192.168.1.127 (now Smart Ice Maker)' when the holder is
+    online, '(later Patio Door Sensor)' when it is the newer of two offline
+    devices. Two online on one IP (a mesh bridge) both keep it. Returns
     [(mac, ip, holder name)]."""
-    holders = {}
+    holders, by_ip = {}, {}
     for mac in seen_now:
         ip = master[mac]["IP"]
         if ip:
             holders.setdefault(ip, master[mac])
-    released = []
     for r in master.values():
-        holder = holders.get(r["IP"])
-        if holder is None or r["MAC"] in seen_now:
-            continue
-        name = holder["Device"] or holder["Hostname"] or holder["MAC"]
-        note = f"{LAST_IP_NOTE} {r['IP']} (now {name.replace(')', '')})"
-        rest = _LAST_IP_RE.sub("", r.get("Notes") or "").strip()
-        r["Notes"] = f"{note}; {rest}" if rest else note
-        released.append((r["MAC"], r["IP"], name))
-        r["IP"] = ""
+        if r["IP"] and r["MAC"] not in seen_now:
+            by_ip.setdefault(r["IP"], []).append(r)
+    released = []
+    for ip, rows in by_ip.items():
+        holder, word = holders.get(ip), "now"
+        if holder is None:
+            if len(rows) < 2:
+                continue
+            holder, word = max(rows, key=_ip_claim), "later"
+        for r in rows:
+            if r is holder:
+                continue
+            name = holder["Device"] or holder["Hostname"] or holder["MAC"]
+            note = f"{LAST_IP_NOTE} {ip} ({word} {name.replace(')', '')})"
+            rest = _LAST_IP_RE.sub("", r.get("Notes") or "").strip()
+            r["Notes"] = f"{note}; {rest}" if rest else note
+            released.append((r["MAC"], ip, name))
+            r["IP"] = ""
     return released
 
 
