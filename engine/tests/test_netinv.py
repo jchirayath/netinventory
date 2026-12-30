@@ -662,6 +662,29 @@ class TestStaleIpRelease(unittest.TestCase):
         self.assertEqual((m[self.NEW]["IP"], m[self.BRIDGE]["IP"]), ("10.0.0.4", "10.0.0.4"))
         self.assertEqual((m[self.OLD]["IP"], m[self.OLD]["Notes"]), ("10.0.0.9", "kid's phone"))
 
+    def test_offline_only_the_one_seen_last_keeps_it(self):
+        m = self.master()
+        m[self.NEW].update(IP="10.0.0.9", Status="offline", LastSeen="2026-12-29")
+        m[self.OLD]["LastSeen"] = "2026-12-20"
+        m[self.BRIDGE] = dict(m[self.NEW], MAC=self.BRIDGE, Device="Gone", LastSeen="2026-12-29",
+                              Forgotten="2026-12-29")         # forgotten never wins a tie
+        out = netinv.release_stale_ips(m, set())
+        self.assertEqual(m[self.NEW]["IP"], "10.0.0.9")
+        self.assertEqual((m[self.OLD]["IP"], m[self.BRIDGE]["IP"]), ("", ""))
+        self.assertEqual(m[self.OLD]["Notes"], "last IP 10.0.0.9 (later Ice Maker); kid's phone")
+        self.assertEqual(len(out), 2)
+
+    def test_offline_tie_goes_to_the_newer_device_and_later_becomes_now(self):
+        m = self.master()
+        m[self.NEW].update(IP="10.0.0.9", Status="offline", LastSeen=m[self.OLD]["LastSeen"],
+                           FirstSeen="2026-12-01")
+        m[self.OLD]["FirstSeen"] = "2026-06-01"
+        netinv.release_stale_ips(m, set())
+        self.assertEqual((m[self.NEW]["IP"], m[self.OLD]["IP"]), ("10.0.0.9", ""))
+        m[self.OLD]["IP"] = "10.0.0.9"           # the gateway lists its old lease again
+        netinv.release_stale_ips(m, {self.NEW})
+        self.assertEqual(m[self.OLD]["Notes"], "last IP 10.0.0.9 (now Ice Maker); kid's phone")
+
     def test_moving_again_replaces_the_note(self):
         m = self.master()
         m[self.OLD]["Notes"] = "last IP 10.0.0.7 (now Lamp); kid's phone"
