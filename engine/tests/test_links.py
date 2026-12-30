@@ -3,7 +3,6 @@ from the board (/api/link), and devices with no MAC added under a hub
 (/api/link-add)."""
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -65,13 +64,31 @@ class TestLinkEndpoints(_ServerCase):
         self.assertEqual(self.post("/api/link", {"id": "Leak Hub", "via": "Leak Hub"})[0], 400)
 
 
+def _scripts(html):
+    """The text of every <script> in a page, read by the HTML parser."""
+    from html.parser import HTMLParser
+    out = []
+
+    class P(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            if tag == "script":
+                out.append("")
+
+        def handle_data(self, data):
+            if self.lasttag == "script" and out:
+                out[-1] += data
+
+    P().feed(html)
+    return out
+
+
 class TestPagesParse(unittest.TestCase):
     def test_every_page_with_the_device_dialog_parses(self):
         for page in (netinv._DASHBOARD, netinv._ROOMS_PAGE, netinv._PEOPLE_PAGE):
             for writable in (True, False):
                 html = netinv.render_page(page, "x", writable=writable)
                 self.assertIn("function viaOptions(", html)
-                for js in re.findall(r"<script\b[^>]*>(.*?)</script\s*>", html, re.S | re.I):
+                for js in _scripts(html):
                     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
                         f.write(js)
                     try:
