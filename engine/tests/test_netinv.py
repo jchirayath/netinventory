@@ -625,6 +625,51 @@ class TestMdns(unittest.TestCase):
         self.assertEqual(m["00:11:22:33:44:55"]["Vendor"], "Apple, Inc.")
 
 
+class TestStaleIpRelease(unittest.TestCase):
+    OLD, NEW, BRIDGE = "AA:BB:CC:00:00:01", "AA:BB:CC:00:00:02", "AA:BB:CC:00:00:03"
+
+    def master(self):
+        def row(mac, **kw):
+            return dict({k: "" for k in netinv.FIELDS}, MAC=mac, **kw)
+        return {self.OLD: row(self.OLD, Device="Old Phone", IP="10.0.0.9", Status="offline",
+                              LastSeen=dt.date.today().isoformat(), Notes="kid's phone"),
+                self.NEW: row(self.NEW, Device="Ice Maker", IP="10.0.0.4")}
+
+    def sight(self, mac, ip, online=True):
+        return {"mac": mac, "ip": ip, "vendor": "", "hostname": "", "source": "router",
+                "online": online}
+
+    def test_new_holder_takes_the_ip_and_the_old_row_notes_it(self):
+        m = self.master()
+        netinv.merge(m, [self.sight(self.NEW, "10.0.0.9")], guard=False)
+        self.assertEqual(m[self.NEW]["IP"], "10.0.0.9")
+        self.assertEqual(m[self.OLD]["IP"], "")
+        self.assertEqual(m[self.OLD]["Notes"], "last IP 10.0.0.9 (now Ice Maker); kid's phone")
+
+    def test_router_still_listing_the_old_lease_does_not_bring_it_back(self):
+        m = self.master()
+        for _ in range(2):                     # and the note doesn't pile up
+            netinv.merge(m, [self.sight(self.NEW, "10.0.0.9"),
+                             self.sight(self.OLD, "10.0.0.9", online=False)], guard=False)
+        self.assertEqual(m[self.OLD]["IP"], "")
+        self.assertEqual(m[self.OLD]["Notes"].count("last IP"), 1)
+
+    def test_online_rows_and_unclaimed_ips_are_left_alone(self):
+        m = self.master()
+        m[self.BRIDGE] = dict(m[self.NEW], MAC=self.BRIDGE, Device="Mesh Bridge")
+        netinv.merge(m, [self.sight(self.NEW, "10.0.0.4"), self.sight(self.BRIDGE, "10.0.0.4")],
+                     guard=False)
+        self.assertEqual((m[self.NEW]["IP"], m[self.BRIDGE]["IP"]), ("10.0.0.4", "10.0.0.4"))
+        self.assertEqual((m[self.OLD]["IP"], m[self.OLD]["Notes"]), ("10.0.0.9", "kid's phone"))
+
+    def test_moving_again_replaces_the_note(self):
+        m = self.master()
+        m[self.OLD]["Notes"] = "last IP 10.0.0.7 (now Lamp); kid's phone"
+        m[self.OLD]["IP"] = "10.0.0.9"
+        netinv.merge(m, [self.sight(self.NEW, "10.0.0.9")], guard=False)
+        self.assertEqual(m[self.OLD]["Notes"], "last IP 10.0.0.9 (now Ice Maker); kid's phone")
+
+
 class TestSlowSweep(unittest.TestCase):
     def test_pings_only_addresses_missing_from_arp(self):
         with mock.patch.object(netinv, "SUBNET", "10.0.0.0/29"), \
