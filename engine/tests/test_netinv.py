@@ -685,6 +685,37 @@ class TestStaleIpRelease(unittest.TestCase):
         netinv.release_stale_ips(m, {self.NEW})
         self.assertEqual(m[self.OLD]["Notes"], "last IP 10.0.0.9 (now Ice Maker); kid's phone")
 
+    def hint(self, mac, ip):
+        return {"mac": mac, "ip": ip, "vendor": "", "hostname": "", "source": "scan",
+                "online": False, "hint": True}
+
+    def test_a_silent_arp_entry_moves_the_ip_but_not_the_status(self):
+        m = self.master()                         # a sleepy camera that moved .9 -> .12
+        netinv.merge(m, [self.sight(self.NEW, "10.0.0.4"),
+                         self.sight(self.OLD, "10.0.0.9", online=False),   # its old lease
+                         self.hint(self.OLD, "10.0.0.12")], guard=False)
+        self.assertEqual((m[self.OLD]["IP"], m[self.OLD]["Status"]), ("10.0.0.12", "offline"))
+
+    def test_a_hint_never_creates_a_device(self):
+        m = self.master()
+        netinv.merge(m, [self.sight(self.NEW, "10.0.0.4"), self.hint("AA:BB:CC:00:00:77", "10.0.0.77")],
+                     guard=False)
+        self.assertNotIn("AA:BB:CC:00:00:77", m)
+
+    def test_offline_shared_ip_goes_to_the_arp_entry_before_the_date(self):
+        m = self.master()
+        m[self.NEW].update(IP="10.0.0.9", Status="offline", LastSeen="2026-12-29")
+        m[self.OLD]["LastSeen"] = "2026-12-27"   # seen earlier, but ARP says .9 is its now
+        netinv.release_stale_ips(m, set(), {self.OLD: "10.0.0.9"})
+        self.assertEqual((m[self.OLD]["IP"], m[self.NEW]["IP"]), ("10.0.0.9", ""))
+        self.assertTrue(m[self.NEW]["Notes"].startswith("last IP 10.0.0.9 (later Old Phone)"))
+
+    def test_getting_the_ip_back_clears_its_last_ip_note(self):
+        m = self.master()
+        m[self.OLD]["Notes"] = "last IP 10.0.0.9 (later Lamp); kid's phone"
+        netinv.release_stale_ips(m, set())
+        self.assertEqual(m[self.OLD]["Notes"], "kid's phone")
+
     def test_moving_again_replaces_the_note(self):
         m = self.master()
         m[self.OLD]["Notes"] = "last IP 10.0.0.7 (now Lamp); kid's phone"
@@ -811,14 +842,16 @@ class TestPresence(unittest.TestCase):
         self.assertEqual(([r["MAC"] for r in left], [r["MAC"] for r in back]), (["A"], ["B"]))
         self.assertEqual([c.kwargs["kind"] for c in log.call_args_list], ["leave", "back"])
 
-    def test_verify_live_keeps_only_hosts_that_answer(self):
+    def test_verify_live_marks_silent_hosts_as_ip_hints(self):
         procs = {"10.0.0.1": 0, "10.0.0.2": 1}
 
         def popen(argv, **_kw):
             return mock.Mock(wait=mock.Mock(return_value=procs[argv[-1]]))
         with mock.patch.object(netinv.subprocess, "Popen", side_effect=popen):
-            got = netinv.verify_live([{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}, {"ip": ""}])
-        self.assertEqual(got, [{"ip": "10.0.0.1"}])
+            got = netinv.verify_live([{"ip": "10.0.0.1", "online": True},
+                                      {"ip": "10.0.0.2", "online": True}, {"ip": ""}])
+        self.assertEqual(got, [{"ip": "10.0.0.1", "online": True},
+                               {"ip": "10.0.0.2", "online": False, "hint": True}])
 
     def test_event_email_lists_every_detail(self):
         r = self.row("AA:BB:CC:00:00:01", "online", Device="Pool Camera", Vendor="Amazon",

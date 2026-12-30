@@ -1069,6 +1069,7 @@ def merge(master, sightings, guard=True):
     # like a pool sensor stays on Wi-Fi ~2 minutes, between polls), and counts
     # as online only when the router didn't say offline.
     heard = set()
+    arp_ip = {}
 
     for s in sightings:
         mac = s["mac"]
@@ -1079,6 +1080,8 @@ def merge(master, sightings, guard=True):
                 if not row["IP"] and s["ip"]:
                     row["IP"] = s["ip"]
             continue
+        if row is None and s.get("hint"):
+            continue                    # a cache entry nobody answered for: no new device
         if row is None:
             row = {k: "" for k in FIELDS}
             row["MAC"] = mac
@@ -1109,6 +1112,8 @@ def merge(master, sightings, guard=True):
             (router_online if s["online"] else router_offline).add(mac)
         elif s["online"]:
             scan_seen.add(mac)
+        if s["source"] == "scan" and s["ip"]:
+            arp_ip[mac] = s["ip"]       # what the ARP cache maps this MAC to now
 
     online_now = {}
     for mac, row in master.items():
@@ -1135,7 +1140,7 @@ def merge(master, sightings, guard=True):
             seen_now.add(mac)
         elif not (merge.partial and row["Status"] == "online"):
             row["Status"] = stale_status(row["LastSeen"], is_guest(row))
-    release_stale_ips(master, seen_now)
+    release_stale_ips(master, seen_now, arp_ip)
     return seen_now
 
 
@@ -1145,16 +1150,19 @@ LAST_IP_NOTE = "last IP"
 _LAST_IP_RE = re.compile(re.escape(LAST_IP_NOTE) + r" \S+ \((?:now|later) [^)]*\);? ?")
 
 
-def _ip_claim(r):
+def _ip_claim(r, arp_ip=None):
     """Who has the better claim to an IP when no one is online on it: the
-    device seen last (DHCP gave it the address most recently), then the one
-    that joined last; a forgotten row never wins."""
-    return (not r.get("Forgotten"), r.get("LastSeen") or "", r.get("FirstSeen") or "")
+    device the ARP cache maps to it now, then the one seen last (DHCP gave it
+    the address most recently; LastSeen is only a date), then the one that
+    joined last; a forgotten row never wins."""
+    return (not r.get("Forgotten"), (arp_ip or {}).get(r["MAC"]) == r["IP"],
+            r.get("LastSeen") or "", r.get("FirstSeen") or "")
 
 
-def release_stale_ips(master, seen_now):
+def release_stale_ips(master, seen_now, arp_ip=None):
     """One row per IP. The device online on an IP now holds it; when none is,
-    the one seen most recently (_ip_claim) does. Every other row showing that
+    the one with the best claim (_ip_claim: the ARP cache's, else the one
+    seen last) does. Every other row showing that
     IP (DHCP gave it to someone else) loses it, so a monitor can't ping the
     new holder and call the old device up. The old address is kept in its
     Notes: 'last IP 192.168.1.127 (now Smart Ice Maker)' when the holder is
@@ -1175,7 +1183,7 @@ def release_stale_ips(master, seen_now):
         if holder is None:
             if len(rows) < 2:
                 continue
-            holder, word = max(rows, key=_ip_claim), "later"
+            holder, word = max(rows, key=lambda r: _ip_claim(r, arp_ip)), "later"
         for r in rows:
             if r is holder:
                 continue
@@ -1185,6 +1193,10 @@ def release_stale_ips(master, seen_now):
             r["Notes"] = f"{note}; {rest}" if rest else note
             released.append((r["MAC"], ip, name))
             r["IP"] = ""
+    for r in master.values():           # got its address back: the note is history
+        if r["IP"] and f"{LAST_IP_NOTE} {r['IP']} (" in (r.get("Notes") or ""):
+            r["Notes"] = re.sub(re.escape(f"{LAST_IP_NOTE} {r['IP']} (") + r"[^)]*\);? ?", "",
+                                r["Notes"]).strip()
     return released
 
 
@@ -1466,14 +1478,17 @@ def long_absent(back, before_seen, days=STALE_DAYS):
 
 
 def verify_live(rows, wait=3):
-    """Keep the scan sightings whose IP answers a ping now. The ARP cache
+    """Scan sightings whose IP answers a ping now count as online. The ARP cache
     keeps a departed device for ~20 minutes, so without this a 'leave' is
-    seen that late; a device that ignores pings will read as away."""
+    seen that late; a device that ignores pings reads as away. One that
+    doesn't answer comes back as an IP hint (online False, hint True): the
+    cache still says which IP its MAC has, which is how a sleepy camera or
+    sensor that never answers a ping gets its new address recorded."""
     flag = "-t" if sys.platform == "darwin" else "-W"
     procs = [(s, subprocess.Popen(["ping", "-c", "2", flag, str(wait), s["ip"]],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
              for s in rows if s.get("ip")]
-    return [s for s, p in procs if p.wait() == 0]
+    return [s if p.wait() == 0 else dict(s, online=False, hint=True) for s, p in procs]
 
 
 # Email alerts: SMTP settings live in the Keychain (service netinv-cloud-email),
