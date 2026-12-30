@@ -71,7 +71,7 @@ class TestPagesParse(unittest.TestCase):
             for writable in (True, False):
                 html = netinv.render_page(page, "x", writable=writable)
                 self.assertIn("function viaOptions(", html)
-                for js in re.findall(r"<script>(.*?)</script>", html, re.S):
+                for js in re.findall(r"<script\b[^>]*>(.*?)</script\s*>", html, re.S | re.I):
                     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
                         f.write(js)
                     try:
