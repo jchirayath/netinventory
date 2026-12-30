@@ -161,6 +161,25 @@ class Api {
   Future<WriteResult> setApp(String id, String app) =>
       _post('/api/app', {'id': id, 'app': app.isEmpty ? 'none' : app});
 
+  /// The hub a device connects through ('' = none) and its protocol key
+  /// ('' = not set).
+  Future<WriteResult> setLink(String id, String via, String protocol) =>
+      _post('/api/link', {'id': id, 'via': via, 'protocol': protocol});
+
+  /// A device with no MAC of its own (a Zigbee bulb, a leak sensor) added
+  /// under hub [via]; the answer carries its new id.
+  Future<WriteResult> addLinked(
+    String name,
+    String via, {
+    String protocol = '',
+    String room = '',
+  }) => _post('/api/link-add', {
+    'name': name,
+    'via': via,
+    'protocol': protocol,
+    'room': room,
+  });
+
   /// One friendly name everywhere; the answer carries the new id and any
   /// naming-rule warnings.
   Future<WriteResult> renameBoard(String id, String name) =>

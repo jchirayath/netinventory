@@ -106,6 +106,39 @@ void main() {
       expect(roomSections(board, q: 'nothing'), isEmpty);
     });
 
+    test('linked devices: hub and protocol, with or without a MAC', () {
+      final b = {
+        'protocols': [
+          {'key': 'zigbee', 'label': 'Zigbee'},
+        ],
+        'hubs': ['Hub'],
+        'devices': [
+          {
+            'id': 'Hub', 'device': 'Hub', 'name': 'Garage Hub', 'via': '', 'protocol': '',
+            'linked': [
+              {'id': 'name:Leak', 'name': 'Leak', 'protocol': 'zigbee', 'own_mac': false},
+            ],
+          },
+          {'id': 'name:Leak', 'device': '', 'name': 'Leak', 'via': 'Hub', 'protocol': 'zigbee', 'linked': []},
+          {'id': 'Plug', 'device': 'Plug', 'name': 'Desk Plug', 'via': '', 'protocol': '', 'linked': []},
+          {'id': 'mac:x', 'device': '', 'name': '', 'unnamed': true, 'linked': []},
+        ],
+      };
+      final devs = (b['devices'] as List).cast<Map>();
+      expect(protocolLabel(b, 'zigbee'), 'Zigbee');
+      expect(protocolLabel(b, ''), '');
+      expect(linkLine(b, devs[1]), 'via Hub (Zigbee)');
+      expect(linkLine(b, devs[0]), '1 connected');
+      expect(linkLine(b, devs[2]), '');
+      // none, hubs first, then other networked devices; never itself or a MAC-only card
+      expect(hubChoices(b, devs[1]).keys, ['', 'Hub', 'Plug']);
+      expect(hubChoices(b, devs[0]).keys, ['', 'Plug']);
+      expect(hubChoices(b, devs[1])['Hub'], 'Garage Hub (Hub)');
+      expect(hubChoices(b, {'id': 'z', 'via': 'Gone Hub'}).keys.last, 'Gone Hub');
+      expect(boardDevice(b, 'name:Leak')?['name'], 'Leak');
+      expect(roomSections({...b, 'rooms': []}, q: 'zigbee').single.value.single['name'], 'Leak');
+    });
+
     test('labels', () {
       expect(typeLabel('smart-plug'), 'Smart plug');
       expect(typeLabel(''), 'No type');

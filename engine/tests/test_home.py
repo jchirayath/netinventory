@@ -327,12 +327,71 @@ class TestBoard(unittest.TestCase):
                 row(Device="", Name="Guest Leak Sensor", Room="Garage", Type="sensor", Via="Leak Hub")]
         d = {x["id"]: x for x in home.board(master, ROOMS, rows)["devices"]}
         w = d["name:Washer Leak Sensor"]
-        self.assertEqual((w["via"], w["ip"], w["status"], w["seen_as"], w["room"]),
-                         ("Leak Hub", "10.0.0.8", "online", "", "Kitchen"))
+        # the hub's status, but not its IP or MACs: those are the hub's
+        self.assertEqual((w["via"], w["ip"], w["hub_ip"], w["macs"], w["status"], w["seen_as"],
+                          w["room"]), ("Leak Hub", "", "10.0.0.8", [], "online", "", "Kitchen"))
         self.assertEqual(d["name:Guest Leak Sensor"]["room"], "Garage")
         self.assertEqual(d["Leak Hub"]["via"], "")
+        self.assertEqual([x["name"] for x in d["Leak Hub"]["linked"]],
+                         ["Guest Leak Sensor", "Washer Leak Sensor"])
+        self.assertEqual(w["via_id"], "Leak Hub")
         home.rename(rows, master, [], "Leak Hub", "Govee Hub")      # links follow a rename
         self.assertEqual({r["Via"] for r in rows if not r["Device"]}, {"Govee Hub"})
+
+    def test_linked_devices_with_and_without_a_mac_and_a_protocol(self):
+        master = [{"Device": "Camera Hub", "MAC": "00:00:5E:00:53:B1", "IP": "10.0.0.20",
+                   "Status": "online"},
+                  {"Device": "Porch Camera", "MAC": "00:00:5E:00:53:B2", "IP": "10.0.0.21",
+                   "Status": "offline"}]
+        rows = [row(Device="Camera Hub", Name="Garage Camera Hub", Type="hub"),
+                row(Device="Porch Camera", Name="Porch Camera", Type="camera",
+                    Via="Camera Hub", Protocol="proprietary"),
+                row(Device="", Name="Porch Motion", Type="sensor", Via="Camera Hub",
+                    Protocol="zigbee")]
+        b = home.board(master, ROOMS, rows)
+        d = {x["id"]: x for x in b["devices"]}
+        cam, mot = d["Porch Camera"], d["name:Porch Motion"]
+        # one with its own MAC keeps its own address and status
+        self.assertEqual((cam["ip"], cam["status"], cam["protocol"]),
+                         ("10.0.0.21", "offline", "proprietary"))
+        self.assertEqual((mot["ip"], mot["macs"], mot["status"], mot["protocol"]),
+                         ("", [], "online", "zigbee"))
+        self.assertEqual([(x["name"], x["own_mac"], x["protocol"]) for x in d["Camera Hub"]["linked"]],
+                         [("Porch Camera", True, "proprietary"), ("Porch Motion", False, "zigbee")])
+        self.assertEqual(b["hubs"], ["Camera Hub"])
+        self.assertIn({"key": "z-wave", "label": "Z-Wave"}, b["protocols"])
+
+    def test_set_link_and_add_linked(self):
+        master = [{"Device": "Hue Bridge", "MAC": "00:00:5E:00:53:C1", "Status": "online"},
+                  {"Device": "Lamp Plug", "MAC": "00:00:5E:00:53:C2", "Status": "online"}]
+        rows = [row(Device="Hue Bridge", Name="Hue Bridge", Type="hub")]
+        r = home.set_link(rows, master, "Lamp Plug", "hue bridge ", "Z-Wave")   # drafts a row
+        self.assertEqual((r["Device"], r["Via"], r["Protocol"]), ("Lamp Plug", "Hue Bridge", "z-wave"))
+        self.assertEqual(home.set_link(rows, master, "Lamp Plug", "", "")["Via"], "")
+        self.assertIsNone(home.set_link(rows, master, "Nope", "Hue Bridge", ""))
+        for via, proto in (("Not A Device", ""), ("Hue Bridge", "carrier pigeon")):
+            with self.assertRaises(ValueError):
+                home.set_link(rows, master, "Lamp Plug", via, proto)
+        with self.assertRaises(ValueError):
+            home.set_link(rows, master, "Hue Bridge", "Hue Bridge", "")       # not itself
+        n = len(rows)
+        new = home.add_linked(rows, master, "  Kitchen  Bulb ", "Hue Bridge", "zigbee",
+                              "kitchen", "light", ROOMS)
+        self.assertEqual((new["Device"], new["Name"], new["Room"], new["Type"], new["Via"],
+                          new["Protocol"], home._key(new)),
+                         ("", "Kitchen Bulb", "Kitchen", "light", "Hue Bridge", "zigbee",
+                          "name:Kitchen Bulb"))
+        for args in (("kitchen bulb", "Hue Bridge"), ("Lamp Plug", "Hue Bridge"), ("", "Hue Bridge"),
+                     ("Desk Bulb", ""), ("Desk Bulb", "Ghost Hub"), ("Desk Bulb", "Hue Bridge", "x")):
+            with self.assertRaises(ValueError, msg=args):
+                home.add_linked(rows, master, *args)
+        self.assertEqual(len(rows), n + 1)                 # a refused add leaves nothing behind
+        self.assertEqual(home.protocol_key("Wi-Fi"), "wifi")
+        self.assertEqual(home.protocol_key("zwave"), "z-wave")
+        self.assertEqual(home.protocol_key("RF"), "rf")
+        errors, _ = home.check(ROOMS, [row(Device="", Name="Kitchen Bulb", Room="Kitchen",
+                                           Type="light", Via="Hue Bridge", Protocol="smoke")])
+        self.assertTrue(any("Protocol 'smoke'" in e for e in errors), errors)
 
     def test_app_names_round_trip_and_on_the_board(self):
         self.assertEqual(home.parse_app_names("tuya=Loft; smartthings=Fan Light; bad; x="),

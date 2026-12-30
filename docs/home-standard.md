@@ -33,7 +33,8 @@ Two semicolon-separated files in the engine's data directory, next to
 | `Native` | The app that manages it (its own cloud): a key from the app list below, or `none` for a device no app manages. Blank means "guess": the vendor cloud that reports it, else its name, hostname and vendor | `kasa` |
 | `Expose` | Where it should appear, comma-separated: `ha`, `google`, `alexa`, `apple`, `smartthings` | `ha, google, alexa` |
 | `AppNames` | For a device with no `Device` only: what each app calls it, `app=name; app=name`. Devices with a MAC keep theirs in `devices.csv` (`AppNames`), refreshed on every cloud run. The room board shows an app's name only where it differs from `Name` | `govee=H5054_A00A_Washer` |
-| `Via` | Optional. The `Device` of the hub a device connects or pairs through. Each linked device keeps its own `Room`. With a blank `Device` (no network address of its own) the room board shows the hub's address and status; a device with its own MAC (a Blink camera on Wi-Fi, paired to a sync module) keeps its own | `Govee Hub (H5054 sensors)` |
+| `Via` | Optional. The `Device` of the hub a device connects or pairs through. Each linked device keeps its own `Room`. With a blank `Device` (no MAC or IP of its own) the room board shows the hub's status, and the hub's IP only as the hub's; a device with its own MAC (a Blink camera on Wi-Fi, paired to a sync module) keeps its own | `Govee Hub (H5054 sensors)` |
+| `Protocol` | Optional. How it talks to its hub: `zigbee`, `z-wave`, `thread`, `bluetooth`, `wifi`, `ethernet`, `rf` (433/900 MHz) or `proprietary`. Set it, the hub, and new devices with no MAC from a device's card (web) or sheet (app) | `zigbee` |
 
 Devices that nobody controls (phones, laptops, the NAS, the router) stay in
 `devices.csv` only. They need no room or type.

@@ -34,6 +34,66 @@ String floorOf(Map board, String room) {
   return '';
 }
 
+/// 'zigbee' -> 'Zigbee', from the board's protocol list; '' stays ''.
+String protocolLabel(Map board, String key) {
+  if (key.isEmpty) return '';
+  for (final p in (board['protocols'] as List?) ?? const []) {
+    if ((p as Map)['key'] == key) return '${p['label']}';
+  }
+  return key;
+}
+
+/// How a device connects, for its tile: "via Hub (Zigbee)", or for a hub
+/// "3 connected"; '' for neither.
+String linkLine(Map board, Map d) {
+  final via = '${d['via'] ?? ''}';
+  final pr = protocolLabel(board, '${d['protocol'] ?? ''}');
+  final n = ((d['linked'] as List?) ?? const []).length;
+  return [
+    if (via.isNotEmpty) 'via $via${pr.isEmpty ? '' : ' ($pr)'}',
+    if (n > 0) '$n connected',
+  ].join('  ·  ');
+}
+
+/// What the "Connects via" picker offers, in order: none, the board's hubs,
+/// then every other networked device; keys are Device names (what home.csv
+/// Via holds), values what the list shows. A current hub not in either list
+/// is kept, so the picker can show it.
+Map<String, String> hubChoices(Map board, Map d) {
+  final devices = ((board['devices'] as List?) ?? const []).cast<Map>();
+  String show(Map x) {
+    final n = '${x['name'] ?? ''}', dev = '${x['device']}';
+    return n.isNotEmpty && n != dev ? '$n ($dev)' : dev;
+  }
+
+  final hubIds = ((board['hubs'] as List?) ?? const []).map((h) => '$h').toSet();
+  final out = <String, String>{'': 'Not linked to a hub'};
+  final hubs = <MapEntry<String, String>>[], others = <MapEntry<String, String>>[];
+  for (final x in devices) {
+    final dev = '${x['device'] ?? ''}';
+    if (dev.isEmpty || x['unnamed'] == true || x['id'] == d['id']) continue;
+    (hubIds.contains('${x['id']}') ? hubs : others).add(MapEntry(dev, show(x)));
+  }
+  int byName(MapEntry<String, String> a, MapEntry<String, String> b) =>
+      a.value.toLowerCase().compareTo(b.value.toLowerCase());
+  hubs.sort(byName);
+  others.sort(byName);
+  for (final e in [...hubs, ...others]) {
+    out.putIfAbsent(e.key, () => e.value);
+  }
+  final via = '${d['via'] ?? ''}';
+  if (via.isNotEmpty) out.putIfAbsent(via, () => via);
+  return out;
+}
+
+/// The board entry with this id, or null.
+Map? boardDevice(Map board, String id) {
+  for (final d in (board['devices'] as List?) ?? const []) {
+    if ((d as Map)['id'] == id) return d;
+  }
+  return null;
+}
+
 bool boardMatch(Map d, String q) {
   if (q.isEmpty) return true;
   final s = q.toLowerCase();
@@ -44,6 +104,8 @@ bool boardMatch(Map d, String q) {
     d['app'],
     d['ip'],
     d['seen_as'],
+    d['via'],
+    d['protocol'],
     ...(d['macs'] as List? ?? []),
   ].any((v) => '${v ?? ''}'.toLowerCase().contains(s));
 }
@@ -107,8 +169,20 @@ Future<bool> editBoardDevice(
   var room = rooms.contains(d['room']) ? '${d['room']}' : '';
   var type = types.contains(d['type']) ? '${d['type']}' : '';
   var app = apps.any((a) => a['key'] == d['app']) ? '${d['app']}' : '';
+  final hubs = hubChoices(board, d);
+  final protocols = <String, String>{
+    '': 'Not set',
+    for (final p in ((board['protocols'] as List?) ?? const []).cast<Map>())
+      '${p['key']}': '${p['label']}',
+  };
+  final via0 = hubs.containsKey(d['via']) ? '${d['via']}' : '';
+  final proto0 = protocols.containsKey(d['protocol']) ? '${d['protocol']}' : '';
+  var via = via0, proto = proto0;
+  // Only a device with a network row of its own can be a hub.
+  final canHost = '${d['device'] ?? ''}'.isNotEmpty && d['unnamed'] != true;
 
-  final go = await showModalBottomSheet<bool>(
+  // true: save. A Map: open that device instead. 'add': add a device under this one.
+  final go = await showModalBottomSheet<Object>(
     context: context,
     isScrollControlled: true,
     showDragHandle: true,
@@ -159,6 +233,26 @@ Future<bool> editBoardDevice(
               '': 'No app',
               for (final a in apps) '${a['key']}': '${a['label']}',
             }, (v) => set(() => app = v)),
+            _picker('Connects via', via, hubs, (v) => set(() => via = v)),
+            _picker('Protocol', proto, protocols, (v) => set(() => proto = v)),
+            if (via.isNotEmpty && '${d['device'] ?? ''}'.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  'No MAC of its own: it shows its hub’s status.',
+                  style: TextStyle(fontSize: 12, color: Brand.offline),
+                ),
+              ),
+            ..._connected(board, d, (x) => Navigator.pop(c, x)),
+            if (canHost)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () => Navigator.pop(c, 'add'),
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                  label: const Text('Add a connected device with no MAC'),
+                ),
+              ),
             const SizedBox(height: 16),
             FilledButton(
               onPressed: () => Navigator.pop(c, true),
@@ -169,7 +263,10 @@ Future<bool> editBoardDevice(
       ),
     ),
   );
-  if (go != true || !context.mounted) return false;
+  if (!context.mounted) return false;
+  if (go is Map) return editBoardDevice(context, api, board, go);
+  if (go == 'add') return addConnectedDevice(context, api, board, d);
+  if (go != true) return false;
 
   var id = '${d['id']}';
   final steps = <(String, Future<WriteResult> Function())>[];
@@ -185,6 +282,9 @@ Future<bool> editBoardDevice(
   }
   if (app != (apps.any((a) => a['key'] == d['app']) ? d['app'] : '')) {
     steps.add(('app', () => api.setApp(id, app)));
+  }
+  if (via != via0 || proto != proto0) {
+    steps.add(('link', () => api.setLink(id, via, proto)));
   }
   if (steps.isEmpty) return false;
 
@@ -209,6 +309,140 @@ Future<bool> editBoardDevice(
     say(context, warnings.isEmpty ? 'Saved' : 'Saved. ${warnings.join(' ')}');
   }
   return true;
+}
+
+/// A hub's "Connected devices" rows (empty for a device nothing connects
+/// through); tapping one calls [open] with it.
+List<Widget> _connected(Map board, Map d, ValueChanged<Map> open) {
+  final linked = ((d['linked'] as List?) ?? const []).cast<Map>();
+  if (linked.isEmpty) return const [];
+  return [
+    const SizedBox(height: 14),
+    Text(
+      'Connected devices (${linked.length})',
+      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+    ),
+    for (final x in linked)
+      InkWell(
+        onTap: () {
+          final full = boardDevice(board, '${x['id']}');
+          if (full != null) open(full);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 7),
+          child: Row(children: [
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: x['status'] == 'online' ? Brand.good : Brand.weak,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: Text('${x['name']}', overflow: TextOverflow.ellipsis)),
+            Text(
+              [
+                protocolLabel(board, '${x['protocol'] ?? ''}'),
+                x['own_mac'] == true ? 'own MAC' : 'no MAC',
+              ].where((t) => t.isNotEmpty).join(' · '),
+              style: TextStyle(fontSize: 12, color: Brand.offline),
+            ),
+          ]),
+        ),
+      ),
+  ];
+}
+
+/// Add a device with no MAC of its own (a Zigbee bulb, a leak sensor) that
+/// connects through [hub]; it starts in the hub's room. True if added.
+Future<bool> addConnectedDevice(
+  BuildContext context,
+  Api api,
+  Map board,
+  Map hub,
+) async {
+  final name = TextEditingController();
+  final protocols = <String, String>{
+    '': 'Not set',
+    for (final p in ((board['protocols'] as List?) ?? const []).cast<Map>())
+      '${p['key']}': '${p['label']}',
+  };
+  var proto = '';
+  final go = await showDialog<bool>(
+    context: context,
+    builder: (c) => StatefulBuilder(
+      builder: (c, set) => AlertDialog(
+        title: Text('Connected to ${hub['name'] ?? hub['device']}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: name,
+              autofocus: true,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'Name',
+                hintText: 'e.g. Kitchen Leak Sensor',
+              ),
+            ),
+            _picker('Protocol', proto, protocols, (v) => set(() => proto = v)),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Add')),
+        ],
+      ),
+    ),
+  );
+  final n = name.text.trim();
+  if (go != true || n.isEmpty || !context.mounted) return false;
+  final r = await api.addLinked(
+    n,
+    '${hub['device']}',
+    protocol: proto,
+    room: '${hub['room'] ?? ''}',
+  );
+  if (!context.mounted) return r.ok;
+  say(context, r.ok ? 'Added $n' : 'Could not add it: ${explainWrite(r)}');
+  return r.ok;
+}
+
+/// A read-only look at how a device connects, for a view-only user: its hub
+/// and protocol, and for a hub what connects through it.
+Future<void> showBoardDevice(BuildContext context, Map board, Map d) async {
+  final other = await showModalBottomSheet<Map>(
+    context: context,
+    showDragHandle: true,
+    builder: (c) => Padding(
+      padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${d['name']}',
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            [
+              '${d['room'] ?? ''}'.isEmpty ? unassigned : '${d['room']}',
+              typeLabel('${d['type'] ?? ''}'),
+              if ('${d['ip'] ?? ''}'.isNotEmpty) '${d['ip']}',
+              if (linkLine(board, d).isNotEmpty) linkLine(board, d),
+            ].join('  ·  '),
+            style: TextStyle(fontSize: 12.5, color: Brand.offline),
+          ),
+          ..._connected(board, d, (x) => Navigator.pop(c, x)),
+          const SizedBox(height: 10),
+          const ViewOnlyNote(),
+        ],
+      ),
+    ),
+  );
+  if (other != null && context.mounted) await showBoardDevice(context, board, other);
 }
 
 Widget _picker(
@@ -398,10 +632,13 @@ class _RoomsTabState extends State<RoomsTab> {
       typeLabel('${d['type'] ?? ''}'),
       if ('${d['app'] ?? ''}'.isNotEmpty) appLabel(widget.board, '${d['app']}'),
       if ('${d['ip'] ?? ''}'.isNotEmpty) '${d['ip']}',
+      if (linkLine(widget.board, d).isNotEmpty) linkLine(widget.board, d),
     ].join('  ·  ');
+    final hasLinks = '${d['via'] ?? ''}'.isNotEmpty ||
+        ((d['linked'] as List?) ?? const []).isNotEmpty;
     return InkWell(
       onTap: !widget.canEdit
-          ? null
+          ? (hasLinks ? () => showBoardDevice(context, widget.board, d) : null)
           : () async {
               if (await editBoardDevice(context, widget.api, widget.board, d)) {
                 widget.onChanged();
