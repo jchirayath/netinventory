@@ -7686,6 +7686,7 @@ function syncFilters(){
  fclear.style.display=filtering()?'':'none'}
 const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const label=d=>d.name||d.device||d.seen_as||d.vendor||'Unknown device';
+const prLabel=k=>((B.protocols||[]).find(p=>p.key==k)||{}).label||k;
 const color=s=>s=='online'?'#34d399':(s=='offline'?'#fbbf24':'#64748b');
 function card(d,col){
  const todo=!d.type||d.type=='TODO';
@@ -7695,8 +7696,12 @@ function card(d,col){
  const tip=[d.unnamed?'unnamed: right-click to name':'',d.name&&d.device&&d.name!=d.device?d.device:'',
   d.seen_as,d.vendor,d.ip,...d.macs,ls].filter(Boolean).join(' · ');
  const sub=d.seen_as&&d.seen_as.toLowerCase()!=label(d).toLowerCase()?`<span class=sub>${esc(d.seen_as)}</span>`:'';
- const nw=d.via&&!d.device?['via '+d.via,d.ip].filter(Boolean)
-  :[d.via?'via '+d.via:'',d.ip,...d.macs].filter(Boolean);
+ // A linked device names its hub and protocol; one with no MAC has no IP of
+ // its own to show. A hub says how many connect through it.
+ const via=d.via?'via '+d.via+(d.protocol?' ('+prLabel(d.protocol)+')':''):'';
+ const nl=(d.linked||[]).length,hubN=nl?'⇄ '+nl+' connected':'';
+ const nw=d.via&&!d.device?[via,hubN].filter(Boolean)
+  :[via,d.ip,...d.macs,hubN].filter(Boolean);
  if(ls)nw.unshift(ls);
  if(mode()!='room')nw.unshift(d.room?'⌂ '+d.room:'⌂ no room');
  if(mode()!='app')nw.push(appLabel(d.app));
@@ -7718,7 +7723,7 @@ function portalLink(c){const a=mode()=='app'&&appOf(c);if(!a||!a.portal)return '
 function render(){
  syncFilters();
  const shown=B.devices.filter(d=>passF(d)&&(!Q||[label(d),d.device,d.type,d.seen_as,d.vendor,d.via,d.ip,...d.macs,
-  ...Object.values(d.apps||{}),appLabel(d.app)].join(' ').toLowerCase().includes(Q)));
+  d.protocol&&prLabel(d.protocol),...Object.values(d.apps||{}),appLabel(d.app)].join(' ').toLowerCase().includes(Q)));
  const all=cols(),by={};all.forEach(c=>by[c]=[]);
  shown.forEach(d=>colsOf(d).forEach(c=>(by[c]||by[all[0]]).push(d)));
  Object.values(by).forEach(l=>l.sort((a,b)=>label(a).localeCompare(label(b))));
@@ -7880,10 +7885,11 @@ function showCard(d){const lu=localUrl(d);
   meta:[d.type&&d.type!='TODO'?d.type.replace('_',' '):'',d.room?'⌂ '+d.room:'no room',appLabel(d.app)],
   facts:[['Status',esc(d.status||'unknown')+(d.status!='online'&&d.last_seen_at?' · last seen '+esc(seenAt(d.last_seen_at)):'')],
    ['Device',d.device&&d.device!=label(d)?esc(d.device):''],['Seen on the network as',esc(d.seen_as||'')],
-   ['Vendor',esc(d.vendor||'')],['IP',esc(d.ip||'')],['Connects via',esc(d.via||'')],
+   ['Vendor',esc(d.vendor||'')],['IP',esc(d.ip||'')],
    ['In apps',an],['Its own page',lu?`<a href="${esc(lu)}" target=_blank rel=noopener>${esc(lu)}</a>`:'']],
   macs:d.macs||[],mac:d.last_mac,
-  nomac:d.via?`It has no network address of its own; it reaches the network through ${d.via}.`:''})}
+  nomac:d.via&&!d.device?`It has no MAC or IP of its own; it reaches the network through ${d.via}`+
+   (d.hub_ip?` (${d.hub_ip})`:'')+'.':''})}
 g.addEventListener('click',e=>{const b=e.target.closest('.ty');if(!b||!WRITABLE)return;
  e.stopPropagation();const d=B.devices.find(x=>x.id==b.closest('.dev').dataset.id);if(!d)return;
  const r=b.getBoundingClientRect();showMenu(d.id,typeList(d),r.left,r.bottom+2)});
@@ -8255,6 +8261,7 @@ dialog#hv{border-radius:12px;padding:0;width:min(52rem,calc(100vw - 32px));max-h
 #hv dl.facts{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0 0 12px}
 #hv dl.facts dt{color:var(--muted);align-self:center}
 #hv dl.facts select,#hv dl.facts input{padding:3px 6px;border-radius:5px;max-width:100%}#hv dl.facts dd{margin:0;overflow-wrap:anywhere}
+#hv .lkadd{margin-top:6px}#hv .lkadd input{width:14em}
 #hv .macs{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px}
 #hv .mc{border:1px solid var(--line);border-radius:12px;padding:2px 9px;cursor:pointer;
  font:11.5px ui-monospace,Menlo,monospace;color:var(--muted)}
@@ -8346,6 +8353,24 @@ function haBlock(d){const box=document.getElementById('hvha');if(!box||!d)return
   ['Connected via',esc(d.via)],
   ['Home Assistant',`${reach} · ${esc(d.integration)}`+(d.unavailable&&d.available?` · ${d.unavailable} of ${d.entities} entities unavailable`:'')]];
  box.innerHTML=`<dl class=facts>${rows.filter(r=>r[1]).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${v}</dd>`).join('')}</dl>`}
+// The #hv dialog's info for one /api/board device (opening a hub's or a
+// connected device's card from another card).
+function boardInfo(x,G){const lbl=x.name||x.device||x.seen_as||'Unknown device';
+ return {title:lbl,status:x.status,device:x.device||'',board:x.id,
+  meta:[x.type&&x.type!='TODO'?x.type.replace(/_/g,' '):'',x.room?'⌂ '+x.room:'no room'],
+  facts:[['IP',esc(x.ip||'')]],macs:x.macs||[],mac:x.last_mac,
+  nomac:x.via&&!x.device?`It has no MAC or IP of its own; it reaches the network through ${x.via}`+
+   (x.hub_ip?` (${x.hub_ip})`:'')+'.':''}}
+// The "connects via" choices: none, the hubs, then every other networked device.
+function viaOptions(G,d){const lbl=x=>x.name||x.device;
+ const hubs=(G.hubs||[]).filter(id=>id!=d.id),net=G.devices.filter(x=>x.device&&!x.unnamed&&x.id!=d.id&&!hubs.includes(x.id))
+  .sort((a,b)=>lbl(a).localeCompare(lbl(b)));
+ const name=id=>{const x=G.devices.find(y=>y.id==id);return x?(x.name&&x.name!=x.device?`${x.name} (${x.device})`:x.device):id};
+ const out=[['','Not linked to a hub']];
+ if(d.via&&!hubs.includes(d.via)&&!net.some(x=>x.device==d.via))out.push([d.via,d.via]);
+ if(hubs.length){out.push([null,null,'Hubs']);hubs.forEach(id=>{const x=G.devices.find(y=>y.id==id);out.push([x?x.device:id,name(id)])});out.push([null])}
+ if(net.length){out.push([null,null,'Other devices']);net.forEach(x=>out.push([x.device,name(x.id)]));out.push([null])}
+ return out}
 // Its name, room, type and app (the Rooms board's own calls): editors change them here.
 async function deviceEditor(info){const box=document.getElementById('hved');if(!box)return;
  let G;try{const r=await fetch('api/board');if(!r.ok)throw r.status;G=await r.json()}catch(e){box.remove();return}
@@ -8353,8 +8378,24 @@ async function deviceEditor(info){const box=document.getElementById('hved');if(!
  const tyl=t=>(!t||t=='TODO')?'TODO':t.replace(/_/g,' '),apps=G.apps||[];
  const appl=k=>k?((apps.find(a=>a.key==k)||{}).label||k):'No app';
  const cur=d.name||d.device||'';
+ // How it connects: the hub it goes through and the protocol, and for a
+ // hub, what connects through it (some with a MAC of their own, some none).
+ const prl=k=>k?((G.protocols||[]).find(p=>p.key==k)||{}).label||k:'';
+ const byId=id=>G.devices.find(x=>x.id==id);
+ const devLink=(id,txt)=>`<a href=# data-open="${esc(id)}">${esc(txt)}</a>`;
+ const viaTxt=d.via?(d.via_id?devLink(d.via_id,d.via):esc(d.via))+(d.protocol?' · '+esc(prl(d.protocol)):''):'';
+ const isHub=(d.linked||[]).length||(G.hubs||[]).includes(d.id);
+ const conn=(d.linked||[]).map(x=>`<div>${hvDot(x.status)}${devLink(x.id,x.name)}`+
+  `<span class=dim>${[x.protocol?prl(x.protocol):'',x.own_mac?'own MAC':'no MAC'].filter(Boolean).map(t=>' · '+esc(t)).join('')}</span></div>`).join('');
+ const addForm=WRITABLE&&d.device&&!d.unnamed?`<div class=lkadd><input data-f=lkname maxlength=30 placeholder="add a device with no MAC (name)"> `+
+  `<select data-f=lkproto><option value="">protocol?</option>${(G.protocols||[]).map(p=>`<option value="${esc(p.key)}">${esc(p.label)}</option>`).join('')}</select> `+
+  `<button class=btn data-f=lkadd type=button>Add</button></div>`:'';
+ const connRows=isHub||conn?`<dt>Connected devices</dt><dd>${conn||'<span class=dim>none yet</span>'}${addForm}</dd>`:'';
+ const wire=()=>{box.querySelectorAll('[data-open]').forEach(a=>a.onclick=e=>{e.preventDefault();
+  const x=byId(a.dataset.open);if(x)showHistory(boardInfo(x,G))})};
  if(!WRITABLE){box.innerHTML=`<dt>Name</dt><dd>${esc(cur||'(unnamed)')}</dd><dt>Room</dt><dd>${esc(d.room||'Unassigned')}</dd>`+
-  `<dt>Type</dt><dd>${esc(tyl(d.type))}</dd><dt>App</dt><dd>${esc(appl(d.app))}</dd>`;return}
+  `<dt>Type</dt><dd>${esc(tyl(d.type))}</dd><dt>App</dt><dd>${esc(appl(d.app))}</dd>`+
+  (viaTxt?`<dt>Connects via</dt><dd>${viaTxt}</dd>`:'')+connRows;wire();return}
  const opt=(v,l,c)=>`<option value="${esc(v)}"${v==c?' selected':''}>${esc(l)}</option>`;
  box.innerHTML=`<dt>Name</dt><dd><input data-f=name value="${esc(cur)}" maxlength=64 placeholder="give it a name"> `+
   `<button class=btn data-f=save type=button>${cur?'Rename':'Name it'}</button></dd>`+
@@ -8362,7 +8403,12 @@ async function deviceEditor(info){const box=document.getElementById('hved');if(!
   `<dt>Room</dt><dd><select data-f=room>${opt('','Unassigned',d.room||'')}${G.rooms.map(r=>opt(r,r,d.room)).join('')}</select></dd>`+
   `<dt>Type</dt><dd><select data-f=type>${opt('','TODO',d.type=='TODO'?'':d.type)}${G.types.map(t=>opt(t,tyl(t),d.type)).join('')}</select></dd>`+
   `<dt>App</dt><dd><select data-f=app>${opt('','No app',d.app||'')}${apps.map(a=>opt(a.key,a.label,d.app)).join('')}</select>`+
-  `${d.app&&!d.app_set?' <span class=dim>(guessed)</span>':''}</dd>`)+`<dt></dt><dd class=dim id=hvsay></dd>`;
+  `${d.app&&!d.app_set?' <span class=dim>(guessed)</span>':''}</dd>`+
+  `<dt>Connects via</dt><dd><select data-f=via>${viaOptions(G,d).map(([v,l,grp])=>grp?`<optgroup label="${esc(grp)}">`:v==null?'</optgroup>':opt(v,l,d.via||'')).join('')}</select>`+
+  ` <select data-f=proto aria-label=protocol>${opt('','Protocol: not set',d.protocol||'')}${(G.protocols||[]).map(p=>opt(p.key,p.label,d.protocol)).join('')}</select>`+
+  `${d.via&&!d.device?'<div class=dim>No MAC of its own: it shows its hub’s status.</div>':''}</dd>`+connRows)+
+  `<dt></dt><dd class=dim id=hvsay></dd>`;
+ wire();
  const say=t=>{const e=document.getElementById('hvsay');if(e)e.textContent=t};
  const send=async(path,body,done)=>{say('saving…');
   try{const r=await apiPost(path,body),j=await r.json().catch(()=>({}));
@@ -8374,6 +8420,13 @@ async function deviceEditor(info){const box=document.getElementById('hved');if(!
  on('room',v=>send('/api/room',{id:d.id,room:v},'Moved to '+(v||'Unassigned')));
  on('type',v=>send('/api/type',{id:d.id,type:v},'Type: '+tyl(v)));
  on('app',v=>send('/api/app',{id:d.id,app:v||'none'},'App: '+appl(v)));
+ const lk=()=>({id:d.id,via:box.querySelector('[data-f=via]').value,protocol:box.querySelector('[data-f=proto]').value});
+ on('via',v=>send('/api/link',lk(),v?'Connects via '+v:'Not linked to a hub'));
+ on('proto',v=>send('/api/link',lk(),'Protocol: '+(prl(v)||'not set')));
+ const lb=box.querySelector('[data-f=lkadd]');
+ if(lb)lb.onclick=async()=>{const nm=box.querySelector('[data-f=lkname]').value.trim();if(!nm)return;
+  const j=await send('/api/link-add',{name:nm,via:d.device,protocol:box.querySelector('[data-f=lkproto]').value,room:d.room||''},
+   `Added '${nm}', connected via ${d.device}`);if(j)setTimeout(()=>deviceEditor(info),300)};
  const inp=box.querySelector('[data-f=name]'),btn=box.querySelector('[data-f=save]');
  const rename=async()=>{const name=inp.value.trim();if(!name||name==cur)return;
   const j=await send('/api/rename',{id:d.id,name},'Renamed');if(!j)return;
@@ -9056,6 +9109,7 @@ def make_server(args):
     # on another machine, so it takes the same gates as an edit.
     WRITE_PATHS = ("/api/name", "/api/forget", "/api/room", "/api/room-add", "/api/rename",
                    "/api/type", "/api/app", "/api/delete", "/api/room-delete",
+                   "/api/link", "/api/link-add",
                    "/api/room-rename", "/api/traffic-run", "/api/carried", "/api/person", "/api/pair-dismiss",
                    "/api/refresh", "/api/source-set", "/api/source-credentials",
                    "/api/source-delete", "/api/source-copy", "/api/push",
@@ -9397,6 +9451,8 @@ def make_server(args):
                     self._rename(req)
                 elif path in ("/api/type", "/api/app", "/api/delete"):
                     self._edit(path, req)
+                elif path in ("/api/link", "/api/link-add"):
+                    self._link(path, req)
                 elif path in CATEGORY_PATHS:
                     self._category(path, req)
                 else:
@@ -9793,6 +9849,33 @@ def make_server(args):
                 return
             home.write_csv(HOME_CSV, home.HOME_FIELDS, rows)
             _send(self, 200, b'{"ok":true}', "application/json")
+
+        def _link(self, path, req):
+            """Board link: the hub a device connects through and its protocol
+            ({"id", "via", "protocol"}), or a new device with no MAC under a
+            hub ({"name", "via", "protocol", "room", "type"})."""
+            import home
+            arg = lambda k: str(req.get(k) or "")  # noqa: E731
+            rows = home.load_home(HOME_CSV)
+            master = list(load_master().values())
+            try:
+                if path == "/api/link-add":
+                    row = home.add_linked(rows, master, arg("name"), arg("via"),
+                                          arg("protocol"), arg("room"), arg("type"),
+                                          home.load_rooms(ROOMS_CSV),
+                                          home.load_types(TYPES_CSV))
+                else:
+                    row = home.set_link(rows, master, arg("id"), arg("via"), arg("protocol"))
+            except ValueError as e:
+                _send(self, 400, _json.dumps({"error": str(e)}).encode(), "application/json")
+                return
+            if row is None:
+                _send(self, 404, b'{"error":"unknown device"}', "application/json")
+                return
+            home.write_csv(HOME_CSV, home.HOME_FIELDS, rows)
+            _send(self, 200, _json.dumps({"ok": True, "id": home._key(row), "via": row["Via"],
+                                          "protocol": row["Protocol"]}).encode(),
+                  "application/json")
 
         def _rename(self, req):
             """Board rename: one friendly name for devices.csv, home.csv and

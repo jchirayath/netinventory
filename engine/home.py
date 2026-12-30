@@ -11,11 +11,33 @@ import store
 
 ROOM_FIELDS = ["Room", "Floor", "Aliases"]
 APP_ROOM_FIELDS = ["App", "Device", "Room", "Id"]   # app_rooms.csv, from `home rooms`
-# Via: the Device of the hub a device connects or pairs through.
+# Via: the Device of the hub a device connects or pairs through. A linked
+# device may have a MAC of its own (a Blink camera on Wi-Fi, paired to its
+# sync module) or none at all (a Zigbee bulb, a Govee leak sensor): then its
+# Device is blank and the board shows it through its hub.
 # AppNames: for a device with no MAC, what each app calls it ('govee=H5054_A00A');
 # devices with a MAC carry theirs in devices.csv, refreshed by cloud runs.
+# Protocol: how it talks to its hub (PROTOCOLS), '' if not known.
 HOME_FIELDS = ["Device", "Room", "Type", "Name", "Description", "Native", "Expose", "Via",
-               "AppNames"]
+               "AppNames", "Protocol"]
+# How a device reaches its hub: (key stored in home.csv, label shown).
+PROTOCOLS = [("zigbee", "Zigbee"), ("z-wave", "Z-Wave"), ("thread", "Thread"),
+             ("bluetooth", "Bluetooth"), ("wifi", "Wi-Fi"), ("ethernet", "Ethernet"),
+             ("rf", "RF (433/900 MHz)"), ("proprietary", "Proprietary")]
+PROTOCOL_KEYS = [k for k, _ in PROTOCOLS]
+
+
+def protocol_key(value):
+    """A typed protocol as its key: 'Z-Wave' -> 'z-wave', 'Wi-Fi' -> 'wifi';
+    '' stays ''. Raises ValueError for one not in PROTOCOLS."""
+    v = (value or "").strip().lower()
+    if not v:
+        return ""
+    for k, label in PROTOCOLS:
+        if v in (k, label.lower(), label.lower().split(" (")[0]) \
+                or v.replace("-", "") == k.replace("-", ""):
+            return k
+    raise ValueError(f"unknown protocol '{value}'; use {', '.join(PROTOCOL_KEYS)}")
 # types.csv and apps.csv hold the board's own edits; until one exists the
 # built-in TYPES / APP_CATALOG below are the list.
 TYPE_FIELDS = ["Type", "Infra"]          # Infra 'yes': never exposed to voice apps
@@ -529,7 +551,8 @@ def new_row(master_row, room):
     typ, native = guess_type(master_row)
     return {"Device": dev, "Room": room, "Type": typ, "Name": "",
             "Description": " ".join(x for x in [master_row.get("Vendor", ""), dev] if x),
-            "Native": native, "Expose": default_expose(typ), "Via": "", "AppNames": ""}
+            "Native": native, "Expose": default_expose(typ), "Via": "", "AppNames": "",
+            "Protocol": ""}
 
 
 # Curly and straight quotes count as the same: a Mac reports
@@ -612,10 +635,16 @@ def board(master_rows, rooms, home, types=None, catalog=None):
         hay = {"Device": h["Device"] or h["Name"], "Hostname": scanned.get("Hostname", ""),
                "Vendor": " ".join([scanned.get("Vendor", ""), h["Description"]])}
         app, app_set = device_app(h.get("Native", ""), reported, hay, catalog)
+        # One with no MAC of its own borrows only the hub's status: the
+        # hub's IP and MACs are the hub's, so they go in hub_ip, not ip.
+        linked_only = not h["Device"] and bool(via)
+        n = net(src, linked_only)
+        if linked_only:
+            n = {**n, "ip": "", "macs": [], "hub_ip": n["ip"]}
         devices.append({"id": key, "device": h["Device"], "name": h["Name"],
                         "type": h["Type"], "room": room_set.get(h["Room"].lower(), ""),
-                        "status": status.get(src, ""),
-                        **net(src, not h["Device"] and bool(via)), "via": via,
+                        "status": status.get(src, ""), **n,
+                        "via": canon(via) if via else "", "protocol": h.get("Protocol", ""),
                         "apps": reported, "app": app, "app_set": app_set})
     for dev in sorted(status):
         if dev not in seen:
@@ -624,6 +653,7 @@ def board(master_rows, rooms, home, types=None, catalog=None):
             devices.append({"id": dev, "device": dev, "name": "",
                             "type": guess_type(first[dev])[0],
                             "room": "", "status": status[dev], **net(dev), "via": "",
+                            "protocol": "",
                             "apps": apps.get(dev, {}), "app": app, "app_set": False})
     # Unnamed MACs the scan still sees, so nothing online is missing; the
     # board asks for a name before one can go in a room.
@@ -639,12 +669,25 @@ def board(master_rows, rooms, home, types=None, catalog=None):
                         "type": guess_type(r)[0], "room": "", "status": r.get("Status", ""),
                         "seen_as": host, "ip": r.get("IP", "").strip(), "macs": [mac],
                         "vendor": r.get("Vendor", "").strip(), "unnamed": True, "via": "",
+                        "protocol": "",
                         "apps": reported, "app": device_app("", reported, r, catalog)[0],
                         "app_set": False})
     # Every app column a device sits in: its own app, then each app that
     # reports it (a Kasa plug also shows under Home Assistant).
     for d in devices:
         d["in_apps"] = list(dict.fromkeys(k for k in [d["app"], *map(app_key, d["apps"])] if k))
+    # Each hub lists what connects through it; each linked device knows its
+    # hub's card (via_id, '' when the hub has none on the board).
+    ids = {same_name(d["id"]): d["id"] for d in devices if not d["id"].startswith("mac:")}
+    linked = {}
+    for d in devices:
+        d["via_id"] = ids.get(same_name(d["via"]), "") if d["via"] else ""
+        if d["via_id"]:
+            linked.setdefault(d["via_id"], []).append(
+                {"id": d["id"], "name": d["name"] or d["device"], "protocol": d["protocol"],
+                 "own_mac": bool(d["device"]), "status": d["status"]})
+    for d in devices:
+        d["linked"] = sorted(linked.get(d["id"], []), key=lambda x: x["name"].lower())
     # The platforms that reported at least one device (from AppNames).
     platforms = sorted({p for d in devices for p in d["apps"]})
     # Every catalog app, then any app a device names that the catalog lacks.
@@ -653,7 +696,14 @@ def board(master_rows, rooms, home, types=None, catalog=None):
     extra = sorted({k for d in devices for k in d["in_apps"] if k not in keys})
     known += [{"key": k, "label": k, "portal": "", "match": "", "extra": True} for k in extra]
     types = default_types() if types is None else types
+    infra = infra_types(types)
+    # What the "connects via" picker offers first: networked hubs and
+    # anything something already connects through. Any other networked
+    # device can still be picked (the client lists those after).
+    hubs = sorted((d["id"] for d in devices if d["device"] and not d.get("unnamed")
+                   and (d["type"] in infra or d["linked"])), key=str.lower)
     return {"rooms": [r["Room"] for r in rooms], "types": type_names(types),
+            "protocols": [{"key": k, "label": lbl} for k, lbl in PROTOCOLS], "hubs": hubs,
             "platforms": platforms, "apps": known, "devices": devices,
             # what the board's edit forms show
             "room_info": [{"room": r["Room"], "floor": r["Floor"], "aliases": r["Aliases"]}
@@ -694,6 +744,74 @@ def set_type(home, master_rows, key, typ, types=None):
         return None
     infra = infra_types(types)
     _retype(row, typ, infra, infra)
+    return row
+
+
+def hub_names(master_rows, home):
+    """Device names a device can connect through: anything with a network
+    row of its own (only those have a status and an address to lend)."""
+    names = {r.get("Device", "").strip() for r in master_rows}
+    return {n for n in names if n} | {h["Device"] for h in home if h["Device"]}
+
+
+def set_link(home, master_rows, key, via, protocol):
+    """Set the hub one device connects through ('' = none) and how it talks
+    to it ('' = not known). A device not yet in home.csv gets a drafted row.
+    Returns the row, or None if the key is unknown; raises ValueError for a
+    hub that is not a networked device, the device itself, or a protocol not
+    in PROTOCOLS."""
+    protocol = protocol_key(protocol)
+    via = same_name(via)
+    if via:
+        hubs = {name_key(n): n for n in hub_names(master_rows, home)}
+        if name_key(via) not in hubs:
+            raise ValueError(f"'{via}' is not a device on the network, so nothing "
+                             "can connect through it")
+        via = hubs[name_key(via)]
+    row = next((h for h in home if _key(h) == key), None)
+    if row is None and set_room(home, master_rows, key, TODO) is not None:
+        row = home[-1]
+    if row is None:
+        return None
+    if via and name_key(via) == name_key(row["Device"]):
+        raise ValueError("a device cannot connect through itself")
+    row["Via"], row["Protocol"] = via, protocol
+    return row
+
+
+def add_linked(home, master_rows, name, via, protocol="", room="", typ="", rooms=(),
+               types=None):
+    """Add a device with no MAC of its own that connects through hub `via`
+    (a Zigbee bulb, a leak sensor): a home.csv row with a blank Device.
+    Returns the new row; raises ValueError for a missing or taken name, an
+    unknown hub, room, type or protocol."""
+    name = " ".join((name or "").split())
+    if not name:
+        raise ValueError("a name is required")
+    if len(name) > MAX_NAME:
+        raise ValueError(f"names are at most {MAX_NAME} characters")
+    taken = {name_key(h["Name"]) for h in home if h["Name"]} \
+        | {name_key(h["Device"]) for h in home if h["Device"]} \
+        | {name_key(n) for n in hub_names(master_rows, home)}
+    if name_key(name) in taken:
+        raise ValueError(f"'{name}' is already a device's name")
+    if not same_name(via):
+        raise ValueError("pick the hub it connects through")
+    canon = {r["Room"].lower(): r["Room"] for r in rooms}
+    if room and room.lower() not in canon:
+        raise ValueError(f"unknown room '{room}'")
+    typ = typ or TODO
+    if typ != TODO and typ not in type_names(types):
+        raise ValueError(f"unknown type '{typ}'")
+    row = {k: "" for k in HOME_FIELDS}
+    row.update({"Room": canon.get(room.lower(), TODO) if room else TODO, "Type": typ,
+                "Name": name, "Expose": default_expose(typ) if typ != TODO else ""})
+    home.append(row)
+    try:
+        set_link(home, master_rows, _key(row), via, protocol)
+    except ValueError:
+        home.pop()
+        raise
     return row
 
 
@@ -1044,6 +1162,11 @@ def check(rooms, home, master_names=None, types=None):
         via = h.get("Via", "")
         if via and master_names is not None and via not in master_names:
             warnings.append(f"{where}: Via hub '{via}' is not in devices.csv")
+        if via and same_name(via) == same_name(h["Device"]):
+            errors.append(f"{where}: Via names the device itself")
+        if h.get("Protocol") and h["Protocol"] not in PROTOCOL_KEYS:
+            errors.append(f"{where}: Protocol '{h['Protocol']}' is not one of "
+                          f"{', '.join(PROTOCOL_KEYS)}")
     return errors, warnings
 
 
