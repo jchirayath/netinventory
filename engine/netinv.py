@@ -4696,12 +4696,17 @@ def set_battery_details(device, req):
     Govee Bluetooth sensor), and 'tracked' turns its battery threshold on
     (20%) or off. Raises ValueError / KeyError. Returns its new details,
     with linked=True when it joined an existing row."""
+    import battery
     import home
     import monitor
     mons = monitor.load(MONITORS_CSV)
     mon = next((m for m in mons if m["Device"] == device), None)
-    if mon is None:
-        raise KeyError(f"'{device}' is not a monitored device")
+    # No monitor: a battery only ever logged by hand (a MyQ door sensor that
+    # emails 'battery low'). It is on the Batteries page, so it can be named
+    # and placed too; there is nothing to track, so 'tracked' is left alone.
+    if mon is None and not any(r["Device"] == device for r in battery.load_log(BATTERY_LOG)) \
+            and not any(h["Device"] == device for h in battery.load_history(BATTERY_HISTORY)):
+        raise KeyError(f"'{device}' is not a battery device")
     rooms, types = home.load_rooms(ROOMS_CSV), home.load_types(TYPES_CSV)
     name = " ".join(str(req.get("name", "")).split())[:home.MAX_NAME + 30]
     room = home.clean_room(str(req.get("room", "")))
@@ -4743,7 +4748,7 @@ def set_battery_details(device, req):
     h["Room"] = canon.get(room.lower(), "") if room else h["Room"]
     h["Type"] = typ or h["Type"]
     home.write_csv(HOME_CSV, home.HOME_FIELDS, rows)
-    if "tracked" in req:
+    if "tracked" in req and mon is not None:
         on = bool(req.get("tracked"))
         if on and not mon["BatteryBelow"]:
             mon["BatteryBelow"] = str(monitor.DEFAULT_BATTERY)
