@@ -504,6 +504,26 @@ class TestSetDetails(unittest.TestCase):
         with self.assertRaises(KeyError):
             netinv.set_battery_details("Not Monitored", {"name": "x"})
 
+    def test_a_battery_logged_only_by_hand_can_be_named_and_placed(self):
+        import battery
+        import home
+        log = []
+        battery.add_entry(log, "Garage Door 1 - Single door sensor", event="checked",
+                          date="2023-01-16", notes="MyQ email: battery running low")
+        battery.save_log(self.paths["BATTERY_LOG"], log)
+        self.assertIn("Garage Door 1 - Single door sensor", self.devices())
+        d = netinv.set_battery_details("Garage Door 1 - Single door sensor",
+                                       {"name": "Garage Door Sensor", "room": "Garage",
+                                        "type": "sensor", "tracked": True})
+        self.assertEqual((d["name"], d["room"], d["type"]), ("Garage Door Sensor", "Garage", "sensor"))
+        self.assertEqual(self.devices()["Garage Door 1 - Single door sensor"]["room"], "Garage")
+        rows = [h for h in home.load_home(self.paths["HOME_CSV"]) if h["Name"] == "Garage Door Sensor"]
+        self.assertEqual(len(rows), 1)
+        # nothing to track: no monitor row appears
+        import monitor
+        self.assertNotIn("Garage Door 1 - Single door sensor",
+                         [m["Device"] for m in monitor.load(self.paths["MONITORS_CSV"])])
+
     def test_api_lists_rooms_and_types_for_the_form(self):
         data = netinv.api_batteries()
         self.assertIn("Office", data["rooms"])
