@@ -20,6 +20,7 @@ import 'help.dart';
 import 'status.dart';
 import 'settings.dart';
 import 'theme.dart';
+import 'tree.dart';
 import 'widgets.dart';
 
 void main() => runApp(const NetInvApp());
@@ -502,6 +503,12 @@ class _HomePageState extends State<HomePage> {
                         error: _boardError,
                         canEdit: _canEdit,
                         onChanged: _refresh),
+                    6 => TreeTab(
+                        api: _api,
+                        board: _board,
+                        error: _boardError,
+                        canEdit: _canEdit,
+                        onChanged: _refresh),
                     2 => BatteriesTab(
                         api: _api,
                         data: _batteries,
@@ -730,9 +737,10 @@ class _HomePageState extends State<HomePage> {
       child: SafeArea(
         top: false,
         child: Row(children: [
-          // the web's order: Devices, Rooms, Batteries, People, then the rest
+          // the web's order: Devices, Rooms, Tree, Batteries, People, then the rest
           item(0, Icons.lan_rounded, 'Devices'),
           item(1, Icons.meeting_room_rounded, 'Rooms'),
+          item(6, Icons.account_tree_rounded, 'Tree'),
           item(2, Icons.battery_std_rounded, 'Batteries',
               badge: lowBatteryCount(((_batteries['devices'] as List?) ?? const [])
                   .where((d) => (d as Map)['tracked'] == true)
