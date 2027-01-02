@@ -8,7 +8,8 @@ macOS + iOS companion for [netinventory](https://github.com/jchirayath/netinvent
 Flutter app over the JSON API served by `netinv serve`. It shows your network
 inventory (a searchable device list you can group, sort and filter by status,
 band, category and signal), a rollup summary, a **Rooms** tab (every device by
-room, as on the web rooms board), a **Batteries** tab for levels and battery
+room, as on the web rooms board), a **Tree** tab (the same devices by room, app,
+type or hub), a **Batteries** tab for levels and battery
 changes, and an **Activity** tab with alerts, monitors and the event history.
 Names, rooms, types, apps and battery entries are written back when the agent
 lets you edit; otherwise the app is view only. The app remembers its agent.
@@ -73,9 +74,15 @@ refresh and, when editing isn't allowed, hides the edit controls and shows
 editable, and a write it refuses shows its reason. A refused write (403
 `{"error", "view_only": true}`) shows the agent's message.
 
-The tabs follow the web pages' order (Devices, Rooms, Batteries, People, then
-Activity and Status), and the strip under the header is the tab's own
+The tabs follow the web pages' order (Devices, Rooms, Tree, Batteries, People,
+then Activity and Status), and the strip under the header is the tab's own
 summary, as each web page has one.
+
+The **Tree** tab branches every device by room, app, type or hub, and again by
+a second one if you like (lights, then by app), as the web's `/tree` does.
+Devices that connect through a hub sit under it; one that belongs on another
+branch is in italics. Tap a chip on a device (an app, type, room or hub) for
+everything there, and the undo arrow to go back; tap the device to open it.
 
 The **Batteries** tab lists battery devices worst first, with level, battery
 type, last change and next expected change. Devices the agent began tracking
