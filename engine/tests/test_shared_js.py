@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from html.parser import HTMLParser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -18,8 +19,28 @@ PAGES = {k: getattr(netinv, k) for k in dir(netinv) if k.endswith("_PAGE") or k 
 SHARED = re.findall(r"^(?:let \w+;)?(?:async )?(?:function|const) (\w+)", netinv._SHARED_JS, re.M)
 
 
+class _Scripts(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.found, self._in = [], False
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self._in = True
+            self.found.append("")
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self._in = False
+
+    def handle_data(self, data):
+        if self._in:
+            self.found[-1] += data
+
+
 def scripts(page):
-    return re.findall(r"<script>(.*?)</script>", netinv.render_page(page, "", True), re.S)
+    return _Scripts(netinv.render_page(page, "", True)).found
 
 
 class TestSharedHelpers(unittest.TestCase):
@@ -41,7 +62,9 @@ class TestSharedHelpers(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_every_page_parses(self):
         for name, page in PAGES.items():
-            p = subprocess.run(["node", "--check", "-"], input="\n;".join(scripts(page)), text=True,
+            found = scripts(page)
+            self.assertGreater(len(found), 1, name)
+            p = subprocess.run(["node", "--check", "-"], input="\n;".join(found), text=True,
                                capture_output=True)
             self.assertEqual(p.returncode, 0, (name, p.stderr[:500]))
 
