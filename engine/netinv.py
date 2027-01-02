@@ -409,7 +409,9 @@ def local_scan(do_sweep=True):
     if do_sweep:
         logs.note(f"ping-sweeping {SUBNET} (nmap -sn)...")
         try:
-            subprocess.run(["nmap", "-sn", "-n", SUBNET],
+            # -T4: on a LAN it finds the same hosts in less time, and slow_sweep
+            # asks the ones it missed again
+            subprocess.run(["nmap", "-sn", "-n", "-T4", SUBNET],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=180)
         except FileNotFoundError:
