@@ -436,12 +436,13 @@ with battery changes marked, every level reading, and every logged change
 
 ## Dashboard and API
 
-`./netinv.py serve` serves three pages on `http://127.0.0.1:8787`:
+`./netinv.py serve` serves these pages (among others) on `http://127.0.0.1:8787`:
 
 | Page | What it shows |
 |---|---|
 | `/` | every device: search, group, sort, rename (with `--allow-write`) |
 | `/rooms` | a board of devices by room, type or app. Drag a device to move it, filter by room/type/app, and add, rename or delete rooms, types and apps. Writes `home.csv`, `rooms.csv`, `types.csv`, `apps.csv` |
+| `/tree` | the same devices as a tree: branch by room, app, type or hub, and again by a second one (lights, then by app). What connects through a hub sits under it; each device's chips (apps, type, room, hub) jump to that branch. The address holds the view: `/tree?app=smartlife`, `/tree?type=light&then=app` |
 | `/batteries` | battery levels, change log and details (see above) |
 
 | Read (GET) | Write (POST, needs `--allow-write`) |

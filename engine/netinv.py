@@ -6562,6 +6562,7 @@ code{background:var(--surface-2);color:var(--accent-soft)}
 # The everyday pages first, then (after a divider) how the data is gathered.
 # The app's bottom bar keeps the same order.
 _PAGE_TABS = (("devices", "./", "Devices"), ("rooms", "rooms", "Rooms"),
+              ("tree", "tree", "Tree"),
               ("batteries", "batteries", "Batteries"), ("people", "people", "People"),
               ("traffic", "traffic", "Traffic"), ("sources", "sources", "Sources"),
               ("status", "status", "Status"), ("help", "help", "Help"))
@@ -6616,7 +6617,8 @@ def render_page(page, active, writable=False, ro_note=None):
             .replace("__AUTHJS__", _AUTH_JS + _SEEN_JS)
             .replace("__HISTCSS__", _HISTORY_CSS)
             .replace("__FLAKY__", str(FLAKY_DROPS))
-            .replace("__HISTJS__", _HISTORY_JS))
+            .replace("__HISTJS__", _HISTORY_JS)
+            .replace("__TREEJS__", _TREE_JS))
     for hint in _RO_HINTS if ro_note is not None else ():
         html = html.replace(hint, ro_note)
     return html
@@ -8212,6 +8214,291 @@ def _lan_ip():
 # Shared by the pages (injected with __AUTHJS__): a last-seen timestamp
 # ('YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM:SS') as "today 10:12", "yesterday 23:15"
 # or "Nov 27 23:15 (3d ago)".
+# Tree: the board's devices as a tree, branching by room, app, type or hub.
+# The model (what goes under what) is pure functions of the board, so
+# tests/test_tree.py can run it in node without a browser.
+_TREE_JS = r"""// ---- the tree's model: /api/board in, nodes out ----
+const label=d=>d.name||d.device||d.seen_as||d.vendor||'Unknown device';
+const nice=t=>(t||'').replace(/_/g,' ');
+const byLabel=(a,b)=>label(a).localeCompare(label(b));
+// The branches a device sits on, per dimension ('' = none). Several for apps:
+// its own app, then every app that also reports it.
+const DIMS={
+ room:{one:'room',none:'Unassigned',of:(B,d)=>[B.rooms.includes(d.room)?d.room:''],
+  order:B=>B.rooms,name:(B,k)=>k},
+ app:{one:'app',none:'No app',of:(B,d)=>d.in_apps.length?d.in_apps:[''],
+  order:B=>B.apps.slice().sort((a,b)=>a.label.localeCompare(b.label)).map(a=>a.key),
+  name:(B,k)=>(B.apps.find(a=>a.key==k)||{label:k}).label},
+ type:{one:'type',none:'No type',of:(B,d)=>[B.types.includes(d.type)?d.type:''],
+  order:B=>B.types,name:(B,k)=>nice(k)}};
+const dimName=(B,dim,k)=>k?DIMS[dim].name(B,k):DIMS[dim].none;
+// F: {room, app, type, hub}, each '*' for all or '' for none; q: search text.
+function matches(B,d,F,q){
+ for(const k in DIMS)if(F[k]!='*'&&!DIMS[k].of(B,d).includes(F[k]))return false;
+ if(F.hub!='*'&&!(F.hub?d.via_id==F.hub||d.id==F.hub:!d.via&&!d.linked.length))return false;
+ if(!q)return true;
+ const pr=(B.protocols||[]).find(p=>p.key==d.protocol);
+ const hay=[label(d),d.device,d.room,nice(d.type),d.seen_as,d.vendor,d.via,label(B.devices.find(x=>x.id==d.via_id)||d),d.ip,...(d.macs||[]),pr&&pr.label,
+  ...Object.values(d.apps||{}),...d.in_apps.map(k=>dimName(B,'app',k))].join(' ').toLowerCase();
+ return q.toLowerCase().split(/\s+/).every(w=>hay.includes(w))}
+// Device nodes for one branch. What connects through a hub goes under it; a
+// linked device that isn't on this branch itself (a camera in another room)
+// still shows under its hub, marked ctx and left out of the counts.
+function nest(B,list,key){
+ const here=new Set(list.map(d=>d.id)),placed=new Set();
+ const mk=(d,k,trail,under)=>{placed.add(d.id);k+='/'+d.id;const t=new Set(trail).add(d.id);
+  return {kind:'dev',key:k,d,ctx:!here.has(d.id),under,
+   kids:B.devices.filter(x=>x.via_id==d.id&&!t.has(x.id)).sort(byLabel).map(x=>mk(x,k,t,true))}};
+ const out=list.filter(d=>!here.has(d.via_id)).sort(byLabel).map(d=>mk(d,key,[],false));
+ // two devices linked to each other have no top: start from either
+ list.forEach(d=>{if(!placed.has(d.id))out.push(mk(d,key,[],false))});
+ return out}
+function branch(B,list,dim,sub,key,only){
+ const by=new Map();
+ list.forEach(d=>DIMS[dim].of(B,d).forEach(k=>{if(only!=null&&only!='*'&&k!=only)return;
+  if(!by.has(k))by.set(k,[]);by.get(k).push(d)}));
+ const known=DIMS[dim].order(B),keys=[...known.filter(k=>by.has(k)),
+  ...[...by.keys()].filter(k=>k&&!known.includes(k)),...(by.has('')?['']:[])];
+ return keys.map(k=>{const l=by.get(k),id=key+'/'+dim+':'+k;
+  return {kind:'group',key:id,dim,val:k,name:dimName(B,dim,k),n:l.length,
+   off:l.filter(d=>d.status=='offline').length,kids:sub&&sub!=dim?branch(B,l,sub,'',id,null):nest(B,l,id)}})}
+// S: {by, then, F, q}
+function buildTree(B,S){
+ const list=B.devices.filter(d=>matches(B,d,S.F,S.q));let kids;
+ if(S.by=='hub'){
+  const on=d=>d.via_id||d.linked.length,linked=list.filter(on),rest=list.filter(d=>!on(d));
+  // a linked device brings its hub along, so it is never shown without it
+  const want=new Set(linked.map(d=>d.id)),hubs=B.devices.filter(d=>!want.has(d.id)
+   &&linked.some(x=>x.via_id==d.id));
+  const keep=new Set([...want,...hubs.map(d=>d.id)]);
+  const mark=n=>{n.ctx=!want.has(n.d.id);n.kids.forEach(mark)};
+  kids=nest(B,B.devices.filter(d=>keep.has(d.id)),'hub');kids.forEach(mark);
+  // hubs that only tag along show what matched, not everything they carry
+  const extra=new Set(hubs.map(d=>d.id));
+  const prune=n=>{if(extra.has(n.d.id))n.kids=n.kids.filter(k=>!k.ctx||k.kids.length);n.kids.forEach(prune)};
+  kids.forEach(prune);
+  if(rest.length){const id='hub/none';kids.push({kind:'group',key:id,dim:'hub',val:'',name:'Not through a hub',
+   n:rest.length,off:rest.filter(d=>d.status=='offline').length,
+   kids:S.then?branch(B,rest,S.then,'',id,null):nest(B,rest,id)})}}
+ else kids=branch(B,list,S.by,S.then,S.by,S.F[S.by]);
+ return {kind:'root',key:'',n:list.length,kids}}
+"""
+
+_TREE_PAGE = r"""<!doctype html><meta charset=utf-8><title>netinventory tree</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+#sum{margin:.2rem 0 .6rem}
+.bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:.6rem}
+.btn{border:1px solid var(--line);border-radius:6px;padding:4px 9px;cursor:pointer;font:13px system-ui;text-decoration:none}
+.bar input,.bar select{padding:5px 8px;font:13px system-ui;border-radius:6px;max-width:13rem}
+.bar select.on{border-color:var(--accent);background:var(--hover)}
+.bar label{color:var(--muted);display:flex;gap:5px;align-items:center}
+#q{width:15rem;max-width:100%}
+.spacer{flex:1}
+.seg{display:inline-flex}.seg .btn{border-radius:0}.seg .btn:first-child{border-radius:6px 0 0 6px}
+.seg .btn:last-child{border-radius:0 6px 6px 0}.seg .btn+.btn{border-left:none}
+#t{position:relative;overflow-x:auto}
+#t svg{position:absolute;left:0;top:0;pointer-events:none}
+#t path{fill:none;stroke:var(--faint);stroke-width:1.5;opacity:.6}
+#t path.link{stroke:var(--accent);opacity:.65}
+#t path.hot{stroke:var(--accent);stroke-width:2.5;opacity:1}
+.n{position:absolute;display:flex;align-items:center;gap:6px;white-space:nowrap}
+.n button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+.n button:focus-visible,.n a:focus-visible{outline:2px solid var(--accent);outline-offset:1px;border-radius:4px}
+.n.root{font-weight:600;color:var(--accent)}
+.n.group{border:1px solid var(--line);border-radius:7px;background:var(--surface-2);padding:0 8px}
+.n.group:hover{border-color:var(--accent)}
+.n.group .tg{flex:1;min-width:0;display:flex;align-items:center;gap:6px;align-self:stretch}
+.n.group .nm{flex:1;font-weight:600}
+.n .nm{overflow:hidden;text-overflow:ellipsis}
+.n .ct{color:var(--muted);font-variant-numeric:tabular-nums}
+.n .off{color:var(--fair);font-size:11px}
+.n .car{width:16px;flex:none;color:var(--muted);text-align:center}
+.n .portal{text-decoration:none}
+#t .n.dev{padding:0 6px;border-radius:6px;background:none}
+#t .n.dev:hover{background:var(--hover)}
+.n.dev .dot{width:8px;height:8px;border-radius:50%;flex:none}
+.n.dev .nm{min-width:5rem;flex:0 1 auto}
+.n.dev .nm:hover{text-decoration:underline}
+.n.dev.ctx .nm{color:var(--muted);font-style:italic}
+#t .n.dev.hot{background:var(--hover);box-shadow:inset 0 0 0 1px var(--accent)}
+.n .tags{display:flex;gap:4px;align-items:center;overflow:hidden;min-width:0;flex:0 100 auto}
+.n .tag{flex:none;font-size:11px;line-height:17px;border:1px solid var(--line);border-radius:9px;padding:0 7px;color:var(--muted)}
+.n button.tag{border:1px solid var(--line);padding:0 7px}
+.n button.tag:hover{color:var(--text);border-color:var(--accent)}
+.n button.tag.own{color:var(--accent)}
+.n button.tag.guess{border-style:dashed}
+.n .tag.proto{border:0;padding:0 2px}
+#t.narrow .n.dev{flex-wrap:wrap;gap:0 6px;align-content:center}
+#t.narrow .n.dev .nm{flex:1}
+#t.narrow .n.dev .tags{flex:0 0 100%;padding-left:36px;height:20px;overflow-x:auto}
+.key{color:var(--muted);font-size:12px;display:flex;gap:4px 14px;flex-wrap:wrap;margin:0 0 .7rem}
+.key .tag{font-size:11px;border:1px solid var(--line);border-radius:9px;padding:0 7px}
+.key .own{color:var(--accent)}.key .guess{border-style:dashed}
+.none{color:var(--muted);padding:12px 0}.dim{color:var(--muted)}
+__HISTCSS__
+__THEME__</style>
+<h1>Tree</h1><div id=sum>loading…</div>
+<div class=bar>
+ <span class=seg id=by role=group aria-label="branch by"><button class=btn data-by=room>By room</button><button class=btn data-by=app>By app</button><button class=btn data-by=type>By type</button><button class=btn data-by=hub>By hub</button></span>
+ <label>then <select id=then></select></label>
+ <span class=spacer></span>
+ <button class=btn id=xall type=button>Expand all</button><button class=btn id=call type=button>Collapse all</button>
+</div>
+<div class=bar>
+ <input id=q type=search placeholder="Search name, app, IP, hub…" aria-label="Search devices">
+ <select id=fapp aria-label="filter by app"></select><select id=ftype aria-label="filter by type"></select>
+ <select id=froom aria-label="filter by room"></select><select id=fhub aria-label="filter by hub"></select>
+ <button class=btn id=clr type=button hidden>Clear filters</button>
+</div>
+<div class=key><span><span class="tag own">app</span> its own app</span><span><span class="tag own guess">app</span> a guess</span><span><span class=tag>app</span> also in this app</span><span><i>italic</i> on another branch, shown here under its hub</span></div>
+<div id=t></div>
+<dialog id=hv><div id=hvb></div></dialog>
+<script>
+const WRITABLE=__WRITABLE__;
+const esc=s=>(''+(s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+const $=id=>document.getElementById(id);
+__AUTHJS__
+__HISTJS__
+__TREEJS__
+// ---- the view: its whole state is in the address, so any view can be
+// bookmarked (tree?by=type&type=light&then=app) and Back undoes a jump ----
+let B=null,raw='',S,open=new Map(),all=null,nodes=[];
+const FK=['app','type','room','hub'];
+function readUrl(){const p=new URLSearchParams(location.search),f=FK.find(k=>p.has(k));
+ const by=p.get('by');
+ S={by:DIMS[by]||by=='hub'?by:f||'room',then:DIMS[p.get('then')]?p.get('then'):'',q:p.get('q')||'',F:{}};
+ FK.forEach(k=>S.F[k]=p.has(k)?p.get(k):'*');$('q').value=S.q}
+function go(ch,replace){Object.assign(S,ch);
+ const p=new URLSearchParams({by:S.by});if(S.then)p.set('then',S.then);
+ FK.forEach(k=>{if(S.F[k]!='*')p.set(k,S.F[k])});if(S.q)p.set('q',S.q);
+ history[replace?'replaceState':'pushState'](null,'',location.pathname+'?'+p);render()}
+const reset=()=>{open=new Map();all=null};
+addEventListener('popstate',()=>{readUrl();reset();render()});
+const filtering=()=>S.q||FK.some(k=>S.F[k]!='*');
+// With little to show, or one branch asked for, branches start open. Hubs
+// and second-level branches always do.
+function isOpen(n,depth,few){if(n.kind=='root')return true;
+ if(open.has(n.key))return open.get(n.key);if(all!=null)return all;
+ return n.kind=='dev'||depth>1||few}
+function pick(sel,key,opts){const cur=S.F[key];
+ if(!opts.some(([v])=>v==cur))opts.push([cur,cur]);
+ const sig=JSON.stringify(opts);if(sel.dataset.sig!=sig){sel.dataset.sig=sig;
+  sel.innerHTML=opts.map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join('')}
+ sel.value=cur;sel.classList.toggle('on',cur!='*')}
+function controls(){
+ document.querySelectorAll('#by .btn').forEach(b=>{const on=b.dataset.by==S.by;
+  b.classList.toggle('on',on);b.setAttribute('aria-pressed',on)});
+ const count=dim=>{const c={};B.devices.forEach(d=>DIMS[dim].of(B,d).forEach(k=>c[k]=(c[k]||0)+1));return c};
+ for(const [dim,word] of [['app','apps'],['type','types'],['room','rooms']]){const c=count(dim);
+  pick($('f'+dim),dim,[['*','All '+word],...DIMS[dim].order(B).filter(k=>c[k]).map(k=>[k,`${dimName(B,dim,k)} (${c[k]})`]),
+   ...(c['']?[['',`${DIMS[dim].none} (${c['']})`]]:[])])}
+ pick($('fhub'),'hub',[['*','All hubs'],...B.devices.filter(d=>d.linked.length).sort(byLabel)
+  .map(d=>[d.id,`${label(d)} (${d.linked.length})`]),['','Not through a hub']]);
+ $('then').innerHTML='<option value="">nothing</option>'+Object.keys(DIMS).filter(k=>k!=S.by)
+  .map(k=>`<option value=${k}>${k}</option>`).join('');
+ $('then').value=S.then==S.by?'':S.then;
+ $('clr').hidden=!filtering()}
+const dotc=s=>s=='online'?'#34d399':s=='offline'?'#fbbf24':'#64748b';
+function devHtml(n,isO){const d=n.d;
+ const shows=k=>n.key.includes('/'+k+':');          // already said by the branch it is on
+ const tags=[];
+ if(n.under&&d.protocol)tags.push(`<span class="tag proto">${esc(((B.protocols||[]).find(p=>p.key==d.protocol)||{}).label||d.protocol)}</span>`);
+ const tag=(dim,v,txt,cls,tip)=>tags.push(`<button class="tag ${cls||''}" data-dim=${dim} data-val="${esc(v)}" title="${esc(tip)}">${esc(txt)}</button>`);
+ d.in_apps.forEach(k=>{const nm=dimName(B,'app',k),as=(d.apps||{})[k]||Object.entries(d.apps||{})
+   .filter(([p])=>k=='smartlife'&&p=='tuya').map(x=>x[1])[0];
+  const own=k==d.app;
+  if((n.key+'/').includes('/app:'+k+'/')&&!n.ctx&&!(own&&!d.app_set))return;   // the branch says it
+  tag('app',k,nm,own?'own'+(d.app_set?'':' guess'):'',
+   (own?(d.app_set?'its own app':'its own app (a guess)'):'also in this app')+(as?`, which calls it “${as}”`:'')+`. Click for everything in ${nm}`)});
+ if(B.types.includes(d.type)&&(!shows('type')||n.ctx))tag('type',d.type,nice(d.type),'','Click for every '+nice(d.type));
+ if(d.room&&(!shows('room')||n.ctx))tag('room',d.room,'⌂ '+d.room,'','Click for everything in '+d.room);
+ if(d.via_id&&!n.under){const u=B.devices.find(x=>x.id==d.via_id),nm=u?label(u):d.via;
+  tag('hub',d.via_id,'via '+nm,'','Click for everything through '+nm)}
+ const car=n.kids.length?`<button class=car data-tg aria-expanded=${isO} aria-label="${n.kids.length} connected to ${esc(label(d))}">${isO?'▾':'▸'}</button>`:'<span class=car></span>';
+ return `${car}<span class=dot style="background:${dotc(d.status)}" title="${esc(d.status||'status unknown')}"></span>`+
+  `<button class=nm data-dev title="${esc([label(d),d.seen_as,d.ip,...(d.macs||[])].filter(Boolean).join(' · '))}">${esc(label(d))}</button>`+
+  (n.kids.length?`<span class=ct title="connected through it">⇄ ${n.kids.length}</span>`:'')+`<span class=tags>${tags.join('')}</span>`}
+function groupHtml(n,isO){
+ const a=n.dim=='app'&&B.apps.find(x=>x.key==n.val);
+ const portal=a&&/^https?:/.test(a.portal||'')?`<a class=portal href="${esc(a.portal)}" target=_blank rel=noopener title="open ${esc(a.label)}">↗</a>`:'';
+ return `<button class=tg data-tg aria-expanded=${isO} title="${esc(n.name)}"><span class=car>${isO?'▾':'▸'}</span><span class=nm>${esc(n.name)}</span>`+
+  (n.off?`<span class=off>${n.off} offline</span>`:'')+`<span class=ct>${n.n}</span></button>${portal}`}
+// Wide: branches run left to right, a parent level with its first child.
+// Narrow (a phone): everything is indented under its parent. What connects
+// through a hub is always indented under the hub.
+function render(){
+ if(!B)return;controls();
+ const tree=buildTree(B,S),W=$('t').clientWidth,narrow=W<760;
+ const groups=tree.kids.filter(k=>k.kind=='group');
+ const few=groups.length<=2&&S.by!='hub'||tree.n<=40;
+ const GW=Math.min(narrow?W-20:256,W-20),GAP=34,H=30,DH=narrow?50:30,MIN=narrow?250:440;
+ nodes=[];const paths=[];let y=4,maxW=W;
+ const place=(n,x,depth,parent)=>{
+  const h=n.kind=='dev'?DH:H,w=n.kind=='root'?70:n.kind=='group'?GW:Math.max(MIN,W-x-2);
+  Object.assign(n,{x,y,w,h,parent,o:n.kids.length>0&&isOpen(n,depth,few)});
+  nodes.push(n);maxW=Math.max(maxW,x+w);
+  if(!n.o){y+=h+4;return}
+  const side=!narrow&&n.kind!='dev';
+  if(!side)y+=h+4;
+  n.kids.forEach(k=>{const kx=side?x+w+GAP:x+(narrow?18:26);
+   place(k,kx,depth+1,n);
+   const cy=k.y+k.h/2,cls=n.kind=='dev'?'link':'';let p;
+   const to=kx+(k.kind!='dev'?0:k.kids.length?4:24);   // a device with no ▸ gets its line up to its dot
+   if(side){const mx=x+w+GAP/2,py=n.y+n.h/2;
+    p=Math.abs(cy-py)<1?`M${x+w} ${py}H${to}`:`M${x+w} ${py}H${mx-6}q6 0 6 6V${cy-6}q0 6 6 6H${to}`}
+   else{const tx=x+(n.kind=='dev'?14:12);p=`M${tx} ${n.y+n.h-(n.kind=='dev'?7:0)}V${cy-6}q0 6 6 6H${to}`}
+   paths.push(`<path class="${cls}" data-i=${nodes.indexOf(k)} d="${p}"></path>`)});
+  if(n.kind=='group')y+=6};
+ place(tree,0,0,null);
+ const act=document.activeElement,keep=act&&$('t').contains(act)&&act.closest('.n');
+ const fk=keep&&nodesKey(keep),fs=keep&&(act.matches('[data-tg]')?'[data-tg]':act.matches('[data-dev]')?'[data-dev]':'');
+ $('t').className=narrow?'narrow':'';
+ $('t').style.height=y+20+'px';
+ $('t').innerHTML=tree.n?`<svg width=${maxW} height=${y} aria-hidden=true>${paths.join('')}</svg>`+nodes.map((n,i)=>
+  `<div class="n ${n.kind}${n.ctx?' ctx':''}" data-i=${i} data-key="${esc(n.key)}" style="left:${n.x}px;top:${n.y}px;width:${n.w}px;height:${n.h}px">`+
+  (n.kind=='root'?'⌂ Home':n.kind=='group'?groupHtml(n,n.o):devHtml(n,n.o))+'</div>').join('')
+  :'<div class=none>No devices match.</div>';
+ if(fk!=null&&fs){const el=[...$('t').querySelectorAll('.n')].find(e=>nodesKey(e)==fk);
+  const b=el&&el.querySelector(fs);if(b)b.focus({preventScroll:true})}
+ const hubs=B.devices.filter(d=>d.linked.length).length,ln=B.devices.filter(d=>d.via_id).length;
+ $('sum').textContent=(filtering()?`${tree.n} of ${B.devices.length} devices`:`${B.devices.length} devices`)+
+  ` · ${ln} linked through ${hubs} hubs`+(S.by=='app'?' · a device shows under every app that has it':'')}
+const nodesKey=el=>el.dataset.key;
+// Point at a device: light the way back to Home, its hub, and its other places.
+function hot(el){$('t').querySelectorAll('.hot').forEach(x=>x.classList.remove('hot'));
+ const n=el&&nodes[el.dataset.i];if(!n)return;
+ for(let p=n;p;p=p.parent){const e=$('t').querySelector(`path[data-i="${nodes.indexOf(p)}"]`);if(e)e.classList.add('hot')}
+ if(n.kind=='dev')nodes.forEach((m,i)=>{if(m.kind=='dev'&&(m.d.id==n.d.id||m.d.id==n.d.via_id))
+  $('t').querySelector(`.n[data-i="${i}"]`).classList.add('hot')})}
+$('t').addEventListener('mouseover',e=>hot(e.target.closest('.n')));
+$('t').addEventListener('mouseleave',()=>hot(null));
+$('t').addEventListener('focusin',e=>hot(e.target.closest('.n')));
+$('t').addEventListener('click',e=>{const el=e.target.closest('.n');if(!el)return;const n=nodes[el.dataset.i];
+ const tag=e.target.closest('button.tag');
+ if(tag){const k=tag.dataset.dim,F={app:'*',type:'*',room:'*',hub:'*',[k]:tag.dataset.val};
+  reset();$('q').value='';go({by:k,then:S.then==k?'':S.then,q:'',F});scrollTo(0,0);return}
+ if(e.target.closest('[data-tg]')){open.set(n.key,!n.o);render();return}
+ if(e.target.closest('[data-dev]'))showHistory(boardInfo(n.d,B))});
+$('by').addEventListener('click',e=>{const b=e.target.closest('[data-by]');if(!b||b.dataset.by==S.by)return;
+ reset();go({by:b.dataset.by,then:S.then==b.dataset.by?'':S.then})});
+$('then').onchange=e=>{reset();go({then:e.target.value})};
+// Choosing an app, type, room or hub also branches by it: that is the view asked for.
+for(const k of FK)$('f'+k).onchange=e=>{const v=e.target.value;reset();
+ go({F:{...S.F,[k]:v},...(v!='*'?{by:k,then:S.then==k?'':S.then}:{})})};
+let qt;$('q').addEventListener('input',()=>{clearTimeout(qt);qt=setTimeout(()=>{reset();go({q:$('q').value.trim()},true)},150)});
+$('clr').onclick=()=>{reset();$('q').value='';go({q:'',F:{app:'*',type:'*',room:'*',hub:'*'}})};
+$('xall').onclick=()=>{open=new Map();all=true;render()};
+$('call').onclick=()=>{open=new Map();all=false;render()};
+let lastW=innerWidth;addEventListener('resize',()=>{if(innerWidth!=lastW){lastW=innerWidth;render()}});
+const onDeviceChange=()=>load();
+async function load(){
+ try{const r=await fetch('api/board');if(!r.ok)throw r.status;const txt=await r.text();
+  if(txt!=raw){raw=txt;B=JSON.parse(txt);render()}}
+ catch(e){if(!B)$('sum').textContent='The device list could not be loaded; retrying.'}}
+readUrl();load();setInterval(load,15000)</script>"""
+
 _SEEN_JS = """
 function seenAt(s){if(!s)return '';
  const t=new Date(s.length>10?s:s+'T00:00:00'),n=new Date();
@@ -9049,6 +9336,7 @@ def export_site(out):
     import json as _json
     note = f"Read-only snapshot taken {now_stamp()}; changes are made at home."
     pages = {"index.html": (_DASHBOARD, "devices"), "rooms/index.html": (_ROOMS_PAGE, "rooms"),
+             "tree/index.html": (_TREE_PAGE, "tree"),
              "batteries/index.html": (_BATTERY_PAGE, "batteries"),
              "traffic/index.html": (_TRAFFIC_PAGE, "traffic"),
              "people/index.html": (_PEOPLE_PAGE, "people"),
@@ -9215,6 +9503,7 @@ def make_server(args):
                 return
             page = {"/": (_DASHBOARD, "devices"), "/index.html": (_DASHBOARD, "devices"),
                     "/rooms": (_ROOMS_PAGE, "rooms"), "/batteries": (_BATTERY_PAGE, "batteries"),
+                    "/tree": (_TREE_PAGE, "tree"),
                     "/traffic": (_TRAFFIC_PAGE, "traffic"),
                     "/people": (_PEOPLE_PAGE, "people"),
                     "/status": (_STATUS_PAGE, "status"),

@@ -126,7 +126,8 @@ A device sits in its own app's column and in every app that reports it (a
 Kasa plug also shows under Home Assistant). Where its app is only a guess the
 card says so; drag it to the right column, or right-click > App, to set
 `Native`. Every tab filters by room, type and app (the filters are kept per
-browser, and `/rooms?type=camera&app=blink#room` links to a filtered view).
+browser, and `/rooms?type=camera&app=blink#room` links to a filtered view). The **Tree** page (`/tree`) shows the same devices
+as branches by room, app, type or hub, with linked devices under their hub.
 
 ## Editing the lists
 
