@@ -457,7 +457,7 @@ class TestRunTrafficLock(unittest.TestCase):
         self.assertIn("api/traffic", files)
         page = open(os.path.join(out, "traffic/index.html")).read()
         self.assertIn('<base href="../">', page)
-        self.assertNotIn("setInterval(load", page)
+        self.assertNotIn("poll(load", page)
 
 
 def dhcp_client(client, msgtype, requested=None):

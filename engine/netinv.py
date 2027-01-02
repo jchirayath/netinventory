@@ -26,6 +26,8 @@ Usage:
 import argparse
 import csv
 import datetime as dt
+import gzip
+import hashlib
 import http.cookiejar
 import io
 import json
@@ -1308,7 +1310,6 @@ def _oui_db():
         return _OUI_DB
     _OUI_DB = {}
     import glob
-    import gzip
 
     def _ingest(lines):
         for line in lines:
@@ -1377,6 +1378,17 @@ def prune_events():
         return
     cutoff = dt.date.today() - dt.timedelta(days=EVENTS_RETENTION_DAYS)
     try:
+        # It runs after every scan. The file is oldest first: when its first
+        # event is recent enough and today's trim is done, don't read the rest.
+        if EVENTS_DETAIL_DAYS <= 0 or _COMPACTED[0] == dt.date.today().isoformat():
+            with open(EVENTS_LOG, newline="") as f:
+                f.readline()
+                first = f.readline()[:10]
+            try:
+                if dt.date.fromisoformat(first) >= cutoff:
+                    return
+            except ValueError:
+                pass                     # unreadable: go through them all
         with open(EVENTS_LOG, newline="") as f:
             rows = list(csv.reader(f, delimiter=";"))
     except OSError:
@@ -1987,49 +1999,94 @@ def group_rssi(rows):
     return min(vals) if vals else None
 
 
-_LAST_EVENT = {"key": None, "map": {}}
+
+
+def _event_index():
+    """events.csv by MAC, kept in memory: {"by": {MAC: [row tuples]}, "last":
+    {MAC: latest Timestamp}, "head": column names}. The file only grows at
+    its end, so a later call parses just what was added. It is read whole again
+    when what was last read is no longer where it was (pruned, replaced by a
+    sync)."""
+    ix = _EVENTS
+    with _EVENTS_LOCK:
+        try:
+            st = os.stat(EVENTS_LOG)
+            key = (EVENTS_LOG, st.st_mtime_ns, st.st_size)
+            if ix.get("key") == key:
+                return ix
+            with open(EVENTS_LOG, "rb") as f:
+                st = os.fstat(f.fileno())
+                key = (EVENTS_LOG, st.st_mtime_ns, st.st_size)
+                pos, mark = ix.get("pos", 0), ix.get("mark", b"")
+                data = b""
+                if pos and ix["key"][0] == EVENTS_LOG and st.st_size >= pos:
+                    f.seek(pos - len(mark))
+                    data = f.read()
+                if pos and data.startswith(mark) and len(data) >= len(mark):
+                    data = data[len(mark):]
+                else:
+                    f.seek(0)
+                    data, pos, mark = f.read(), 0, b""
+        except OSError:
+            ix.clear()
+            return {"by": {}, "last": {}, "head": []}
+        # a line still being written waits for the next call
+        data = data[:data.rfind(b"\n") + 1]
+        rows = csv.reader(io.StringIO(data.decode("utf-8", "replace"), newline=""), delimiter=";")
+        if pos:
+            head, by, last = ix["head"], ix["by"], ix["last"]
+        else:
+            head, by, last = next(rows, []), {}, {}
+        try:
+            at_mac, at_ts = head.index("MAC"), head.index("Timestamp")
+        except ValueError:               # not an events file
+            ix.clear()
+            return {"by": {}, "last": {}, "head": []}
+        for r in rows:
+            if len(r) <= max(at_mac, at_ts) or not r[at_mac]:
+                continue
+            mac, ts = norm_mac(r[at_mac]), r[at_ts]
+            by.setdefault(mac, []).append(tuple(map(sys.intern, r)))
+            if ts > last.get(mac, ""):
+                last[mac] = ts
+        ix.update(key=key, pos=pos + len(data), mark=(mark + data)[-300:], head=head,
+                  by=by, last=last)
+        return ix
+
+
+_EVENTS, _EVENTS_LOCK = {}, threading.Lock()
 
 
 def last_event_times():
-    """MAC -> timestamp of its latest join/leave/update in events.csv. Cached
-    on the file's size and mtime, so a dashboard refresh doesn't re-read it."""
-    try:
-        st = os.stat(EVENTS_LOG)
-    except OSError:
-        return {}
-    key = (st.st_mtime_ns, st.st_size)
-    if _LAST_EVENT["key"] != key:
-        m = {}
-        with open(EVENTS_LOG, newline="") as f:
-            for r in csv.DictReader(f, delimiter=";"):
-                mac, ts = (r.get("MAC") or "").upper(), r.get("Timestamp") or ""
-                if mac and ts > m.get(mac, ""):
-                    m[mac] = ts
-        _LAST_EVENT.update(key=key, map=m)
-    return _LAST_EVENT["map"]
+    """MAC -> timestamp of its latest join/leave/update in events.csv."""
+    return _event_index()["last"]
 
 
-_DROPS = {"key": None, "map": {}, "day": None}
+_DROPS = {"key": None, "map": {}}
 
 
 def drops_7d():
     """MAC -> how many times it dropped off (leave events) in the last 7
-    days. Cached on events.csv's size and mtime (and the date)."""
-    try:
-        st = os.stat(EVENTS_LOG)
-    except OSError:
-        return {}
-    key = (st.st_mtime_ns, st.st_size, dt.date.today())
-    if _DROPS["key"] != key:
+    days. Cached until events.csv (or the date) changes."""
+    ix = _event_index()
+    key = (ix.get("key"), dt.date.today())
+    if _DROPS["key"] != key or key[0] is None:
         since = (dt.datetime.now() - dt.timedelta(days=7)).isoformat(timespec="seconds")
         m = {}
-        with open(EVENTS_LOG, newline="") as f:
-            for r in csv.DictReader(f, delimiter=";"):
-                if r.get("Event") in _DOWN_EVENTS and (r.get("Timestamp") or "") >= since:
-                    mac = (r.get("MAC") or "").upper()
-                    m[mac] = m.get(mac, 0) + 1
+        for mac, seen in list(ix["last"].items()):
+            if seen < since:
+                continue                 # nothing at all in the last 7 days
+            n = sum(1 for r in _rows_of(ix, mac)
+                    if r.get("Event") in _DOWN_EVENTS and r["Timestamp"] >= since)
+            if n:
+                m[mac] = n
         _DROPS.update(key=key, map=m)
     return _DROPS["map"]
+
+
+def _rows_of(ix, mac):
+    """One MAC's event rows as dicts, in file order."""
+    return [dict(zip(ix["head"], r)) for r in list(ix["by"].get(mac, ()))]
 
 
 def gateway_refresh(master, creds):
@@ -2230,18 +2287,10 @@ _DOWN_EVENTS = ("leave", "offline")
 
 
 def events_by_mac(macs):
-    """{MAC: its events.csv rows, oldest first} for these MACs, in one read."""
-    want = {norm_mac(m) for m in macs}
-    out = {m: [] for m in want}
-    if os.path.exists(EVENTS_LOG):
-        with open(EVENTS_LOG, newline="") as f:
-            for r in csv.DictReader(f, delimiter=";"):
-                m = norm_mac(r.get("MAC") or "")
-                if m in out:
-                    out[m].append(r)
-    for evs in out.values():
-        evs.sort(key=lambda r: r.get("Timestamp") or "")
-    return out
+    """{MAC: its events.csv rows, oldest first} for these MACs."""
+    ix = _event_index()
+    return {m: sorted(_rows_of(ix, m), key=lambda r: r.get("Timestamp") or "")
+            for m in {norm_mac(m) for m in macs}}
 
 
 def online_spans(events, status, start):
@@ -3975,6 +4024,30 @@ def credential_stored(src, field):
     return bool(connectors.kc_get(src, field))
 
 
+_STORED = {}                             # (kind, src, field) -> (when, Keychain state, answer)
+
+
+def _remembered(kind, src, field, ask):
+    """ask(src, field) for the pages that poll. On a Mac each answer costs a
+    `security` process (Sources needs about 50), so it is kept until the
+    Keychain changes, 10 minutes at most; a 'no' for one minute, because a
+    locked Keychain says that too. Never given a secret to keep."""
+    import connectors
+    if not connectors._keychain():
+        return ask(src, field)
+    try:
+        st = os.stat(os.path.expanduser("~/Library/Keychains/login.keychain-db"))
+        state = (connectors.KC_CHANGES[0], st.st_mtime_ns, st.st_size)
+    except OSError:
+        state = (connectors.KC_CHANGES[0],)
+    now, had = time.monotonic(), _STORED.get((kind, src, field))
+    if had and had[1] == state and now - had[0] < (600 if had[2] else 60):
+        return had[2]
+    got = ask(src, field)
+    _STORED[(kind, src, field)] = (now, state, got)
+    return got
+
+
 def _credential_value(src, field):
     """A stored non-secret field (an account email, a URL)."""
     import connectors
@@ -4036,7 +4109,7 @@ def node_info():
     setup = {}
     for p, fl in provs.items():
         try:
-            setup[p] = [f for f, _s, _x in fl if credential_stored(p, f)]
+            setup[p] = [f for f, _s, _x in fl if _remembered("stored", p, f, credential_stored)]
         except Exception:  # noqa: BLE001  (a locked Keychain says nothing is stored)
             setup[p] = []
     lan = _on_home_network()
@@ -4252,7 +4325,7 @@ def api_sources(local=False, editor=False, relay=None):
                           ready(fields, mine)),
             "setup_here": ready(fields, mine),
             "fields": [dict({"name": f, "secret": s, "prompt": p, "set": f in mine},
-                            **({"value": _credential_value(src, f)}
+                            **({"value": _remembered("value", src, f, _credential_value)}
                                if local and not s and f in mine else {}))
                        for f, s, p in fields],
             "state": sources.state(row), "paused_until": row.get("PausedUntil", ""),
@@ -5185,7 +5258,6 @@ def cmd_agent_token(args):
     """Show whether an agent token is set (never the token), or --generate one.
     Copy it to the other side with creds-export --only agent | creds-import."""
     import connectors
-    import hashlib
     import secrets
     if args.generate:
         connectors.kc_set("agent", "token", secrets.token_urlsafe(32))
@@ -6108,6 +6180,8 @@ def store_router_creds(user, pw):
     """The gateway login into the Keychain (an internet-password for
     ROUTER_HOST), replacing one stored under another user. Raises
     RuntimeError if the Keychain refuses."""
+    import connectors
+    connectors.KC_CHANGES[0] += 1
     old = keychain_creds()[0]
     if old and old != user:
         subprocess.run(["security", "delete-internet-password", "-s", ROUTER_HOST, "-a", old],
@@ -6691,7 +6765,14 @@ def render_page(page, active, writable=False, ro_note=None):
            f'runs; Status says whether it is the latest">{ver}</a>' if ver else "")
     # Theme: the device's setting, or light / dark picked here (remembered in
     # this browser). Set before the page draws, so it doesn't flash.
-    theme = ("<script>(()=>{let t='';try{t=localStorage.getItem('netinv.theme')||''}catch(e){}"
+    # poll(f, ms): a page's refresh. Not in a tab nobody is looking at; one
+    # that comes back into view after missing some refreshes at once.
+    theme = ("<script>function poll(f,ms){let at=Date.now();"
+             "const go=()=>{at=Date.now();f()};"
+             "setInterval(()=>{if(!document.hidden)go()},ms);"
+             "document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-at>=ms)go()})}"
+             "</script>"
+             "<script>(()=>{let t='';try{t=localStorage.getItem('netinv.theme')||''}catch(e){}"
              "if(t)document.documentElement.dataset.theme=t;"
              "const L={'':'theme: system','light':'theme: light','dark':'theme: dark'};"
              "addEventListener('DOMContentLoaded',()=>{const b=document.getElementById('thm');if(!b)return;"
@@ -7065,7 +7146,7 @@ async function load(){D=await (await fetch('api/devices')).json();
  if(!ST.built){buildFilters();ST.built=true}render();renderFlaky();renderMap()}
 load().then(()=>{const m=(new URLSearchParams(location.search).get('device')||'').toUpperCase();
  if(m&&D.some(x=>x.MAC==m))showDevice(m)});
-setInterval(load,15000);loadPairs()</script>"""
+poll(load,15000);loadPairs()</script>"""
 
 
 # People: who's home, from their phones and watches (people.py).
@@ -7148,7 +7229,7 @@ newp.addEventListener('submit',e=>{e.preventDefault();if(np.value.trim()&&nd.val
 hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 const onDeviceChange=()=>load();
 async function load(){[P,DEV]=await Promise.all([fetch('api/people').then(r=>r.json()),fetch('api/devices').then(r=>r.json())]);render()}
-load();setInterval(load,60000)</script>"""
+load();poll(load,60000)</script>"""
 
 
 _STATUS_PAGE = """<!doctype html><meta charset=utf-8><title>netinventory status</title>
@@ -7253,7 +7334,7 @@ async function check(src){busy[src]=1;render();
 document.addEventListener('click',e=>{const b=e.target.closest('[data-src]');if(b){check(b.dataset.src);return}
  if(e.target.id=='all')check('*')});
 async function load(){S=await (await fetch('api/status')).json();render()}
-load();setInterval(load,30000)</script>"""
+load();poll(load,30000)</script>"""
 
 
 
@@ -7484,7 +7565,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('button[data-act]
 document.addEventListener('change',e=>{const s=e.target.closest('select[data-act]');if(s)act(s.dataset.src,s.dataset.act=='pause'?'pause':'runs',s.value)});
 $('q').addEventListener('input',render);
 async function load(){S=await (await fetch('api/sources')).json();if(!$('dlg').open)render()}
-load();setInterval(load,30000)</script>"""
+load();poll(load,30000)</script>"""
 
 
 # Help: the repo's own docs, rendered in the page as DOM nodes (never as an
@@ -7645,7 +7726,7 @@ async function ask(apply){
  busy=false;load()}
 document.addEventListener('click',e=>{if(e.target.id=='pv')ask(false);if(e.target.id=='ap')ask(true)});
 async function load(){S=await (await fetch('api/push')).json();if(!$('app'))form();list()}
-load();setInterval(load,10000)</script>"""
+load();poll(load,10000)</script>"""
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
 # Room in home.csv. Same look as _DASHBOARD; writes need --allow-write.
@@ -8089,7 +8170,7 @@ addEventListener('hashchange',render);
 const onDeviceChange=()=>load(true);
 async function load(force){if(!force&&(dragId!=null||editing||menu.style.display=='block'))return;
  B=await (await fetch('api/board')).json();render()}
-load();setInterval(load,15000)</script>"""
+load();poll(load,15000)</script>"""
 
 
 class MissGuard:
@@ -8247,6 +8328,8 @@ def can_edit(addr, headers):
 # Sent with every response from serve. No CORS header (see _send). The pages
 # keep their scripts inline, hence 'unsafe-inline'; everything else stays on
 # this origin, and no other site may frame the pages (clickjacking an edit).
+# Sent gzipped to a client that takes it: 7 times smaller for the inventory.
+_PACKED = ("text/html", "application/json", "text/plain", "text/css")
 _CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
         "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'")
@@ -8612,7 +8695,7 @@ async function load(){
  try{const r=await fetch('api/board');if(!r.ok)throw r.status;const txt=await r.text();
   if(txt!=raw){raw=txt;board=JSON.parse(txt);render()}}
  catch(e){if(!board)$('sum').textContent='The device list could not be loaded; retrying.'}}
-readUrl();load();setInterval(load,15000)</script>"""
+readUrl();load();poll(load,15000)</script>"""
 
 _SEEN_JS = """
 function seenAt(s){if(!s)return '';
@@ -9178,7 +9261,7 @@ dv.addEventListener('click',ev=>{if(ev.target===dv)dv.close()});
 q.addEventListener('input',render);
 gb.addEventListener('change',()=>{store('netinvBattGroup',gb.value);render()});
 async function load(){B=await (await fetch('api/batteries')).json();if(form.style.display!='block')render()}
-load();setInterval(load,60000)</script>"""
+load();poll(load,60000)</script>"""
 
 
 # Traffic (traffic.py): the last sample of the network. Same look as _BATTERY_PAGE.
@@ -9346,7 +9429,7 @@ $('run').addEventListener('click',async()=>{
   if(j.queued){say(`Asked ${j.on}, which runs the capture: it starts at its next check (within a few minutes).`);$('run').disabled=false;return}
   pending=Date.now()+15000;say(`Listening for ${j.seconds} s…`);render();schedule()}
  catch(e){say('Not started: '+e.message,true);$('run').disabled=false}});
-load();setInterval(load,60000)</script>"""
+load();poll(load,60000)</script>"""
 
 
 # The Help page's docs: id -> title and path from the engine folder. A copy
@@ -9470,7 +9553,7 @@ def export_site(out):
         # Every page says it's a snapshot (the dashboard has no read-only
         # hint to replace), and none polls for news that can't come.
         html = html.replace("</style>", "</style>" + banner, 1)
-        html = re.sub(r"setInterval\(load\w*,\d+\)", "0", html)
+        html = re.sub(r"\bpoll\(load\w*,\d+\)", "0", html)
         if "/" in rel:
             html = html.replace("<meta charset=utf-8>", '<meta charset=utf-8><base href="../">', 1)
         files[rel] = html.encode()
@@ -9567,8 +9650,30 @@ def make_server(args):
         # isn't a browser, so a CORS header would only let other websites open
         # in a browser on the LAN read the inventory through this machine's IP.
         self._status = code              # for the audit line (see do_POST)
+        etag = ""
+        if code == 200 and self.command == "GET":
+            # A client that sends back the tag of what it has gets no body
+            # when nothing changed (browsers do it by themselves).
+            etag = 'W/"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+            if etag in (self.headers.get("If-None-Match") or ""):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "private, no-cache")
+                _security_headers(self)
+                self.end_headers()
+                return
+        packed = (len(body) > 1400 and ctype.split(";")[0] in _PACKED
+                  and "gzip" in (self.headers.get("Accept-Encoding") or ""))
+        if packed:
+            body = gzip.compress(body, 5)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        if etag:
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, no-cache")     # ask every time
+        if packed:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         _security_headers(self)
         self.end_headers()
@@ -10114,7 +10219,6 @@ def make_server(args):
             return True
 
         def _agent_sync(self, raw):
-            import gzip
             import zlib
             import sync
             try:

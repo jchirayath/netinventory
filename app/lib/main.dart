@@ -225,6 +225,8 @@ class _HomePageState extends State<HomePage> {
   // --dart-define=NETINV_TAB=n opens on tab n (screenshots)
   int _tab = const int.fromEnvironment('NETINV_TAB');
   Timer? _timer;
+  AppLifecycleListener? _life;
+  int _asked = 0; // refreshes started; only the newest one's answer is shown
 
   // Devices-table view state (group / sort / quick filters)
   String _groupBy = ''; // '', band, category, Status, signal
@@ -240,7 +242,23 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    // No polling while nobody can see it; fresh data on coming back.
+    _life = AppLifecycleListener(
+      onHide: () => _timer?.cancel(),
+      onShow: () {
+        if (_timer == null) return; // still starting
+        _refresh();
+        _poll();
+      },
+    );
     _start();
+  }
+
+  void _poll() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (!_loading) _refresh(); // a slow one is still under way
+    });
   }
 
   Future<void> _start() async {
@@ -253,7 +271,7 @@ class _HomePageState extends State<HomePage> {
       // no preferences store (tests): this session uses the default host
     }
     _refresh();
-    _timer = Timer.periodic(const Duration(seconds: 15), (_) => _refresh());
+    if (mounted) _poll();
   }
 
   /// Point the client at the saved host. A host that publishes sign-in
@@ -304,6 +322,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     _timer?.cancel();
+    _life?.dispose();
     super.dispose();
   }
 
@@ -323,9 +342,13 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     setState(() => _loading = true);
     final api = _api;
+    // Started later wins: an answer from before an edit must not undo what
+    // the refresh after it shows.
+    final n = ++_asked;
+    bool current() => mounted && api == _api && n == _asked;
     try {
-      final core =
-          await Future.wait([api.summary(), api.devices(), api.alerts()]);
+      // all at once: none needs another's answer
+      final first = Future.wait([api.summary(), api.devices(), api.alerts()]);
       final b = _optional(api.batteries, <String, dynamic>{});
       final bd = _optional(api.board, <String, dynamic>{});
       final m = _optional(api.monitors, <dynamic>[]);
@@ -335,6 +358,7 @@ class _HomePageState extends State<HomePage> {
       final hl = _optional(api.health, <dynamic>[]);
       // a failed /api/me keeps what we knew; the server still has the say
       final me = api.me().then<Me?>((m) => m).catchError((_) => null);
+      final core = await first;
       final (bat, batErr) = await b;
       final (board, boardErr) = await bd;
       final (mons, _) = await m;
@@ -343,7 +367,7 @@ class _HomePageState extends State<HomePage> {
       final (pairs, _) = await pr;
       final (health, _) = await hl;
       final who = await me;
-      if (!mounted || api != _api) return; // the host changed meanwhile
+      if (!current()) return;
       setState(() {
         _summary = core[0] as Map<String, dynamic>;
         _devices = core[1] as List<dynamic>;
@@ -366,16 +390,16 @@ class _HomePageState extends State<HomePage> {
         _loadedAt = DateTime.now();
       });
     } on SignInRequired {
-      if (mounted && api == _api) {
+      if (current()) {
         setState(() {
           _needSignIn = true;
           _error = null;
         });
       }
     } catch (e) {
-      if (mounted && api == _api) setState(() => _error = '$e');
+      if (current()) setState(() => _error = '$e');
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && n == _asked) setState(() => _loading = false);
     }
   }
 
