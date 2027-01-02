@@ -81,7 +81,7 @@ FILES = {
 def parse(text):
     if not text:
         return [], []
-    rd = csv.DictReader(io.StringIO(text), delimiter=";")
+    rd = store.csv_reader(text)
     header = rd.fieldnames or []
     return header, [{k: (r.get(k) or "") for k in header} for r in rd]
 
@@ -209,6 +209,11 @@ def merge_file(name, base_text, mine_text, theirs_text, mine_newer=True, scanner
     hb, base = parse(base_text)
     hm, mine = parse(mine_text)
     ht, theirs = parse(theirs_text)
+    # A file without its key (or its names) would read as every row blank or
+    # deleted, and spread that: leave both copies as they are.
+    need = (*cols[:1], *(fields or ())[:1])
+    if any(h and not set(need) <= set(h) for h in (hm, ht)):
+        return mine_text, theirs_text, base_text
     header = _header(hm, ht, hb)
     if not header:
         return mine_text, theirs_text, base_text

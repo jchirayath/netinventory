@@ -32,6 +32,8 @@ import subprocess
 import urllib.error
 import urllib.request
 
+import store
+
 # --------------------------------------------------------------------------- #
 # The website (PUBLIC_ONLY, set by netinv there) fetches a URL from a stored
 # account only over https to public addresses: an editor's account URL must
@@ -205,23 +207,37 @@ def _cred_file():
     return os.path.expanduser(os.environ.get("NETINV_CREDENTIALS", "~/.netinv/credentials.json"))
 
 
-def _cred_load():
+_cred_warned = [None]
+
+
+def _cred_load(to_change=False):
+    """The credential store. One that exists but can't be read counts as empty
+    (with a warning) for a reader; to_change=True raises ValueError instead,
+    because saving over it would lose every login in it."""
+    path = _cred_file()
     try:
-        with open(_cred_file()) as f:
+        with open(path) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+        if not isinstance(d, dict) or not all(isinstance(v, dict) for v in d.values()):
+            raise ValueError("not a credential store")
+        return d
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        why = f"{path} can't be read ({type(e).__name__})"
+        if to_change:
+            raise ValueError(f"{why}; not saving over it. Restore it from a backup, or move "
+                             "it away and set the accounts up again") from None
+        if _cred_warned[0] != why:       # once, not on every lookup
+            _cred_warned[0] = why
+            print(f"  ! WARN {why}: no account on this copy works until it is fixed", flush=True)
         return {}
 
 
 def _cred_save(d):
     path = _cred_file()
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump(d, f, indent=1, sort_keys=True)
-    os.chmod(tmp, 0o600)           # the mode above only applies to a new file
-    os.replace(tmp, path)
+    store.write_text(path, json.dumps(d, indent=1, sort_keys=True), mode=0o600)
 
 
 # Cached login tokens (Blink's, the Govee app's) live next to the credential
@@ -257,15 +273,13 @@ def save_token(provider, text):
     """Write provider's login token, owner-only."""
     path = token_path(provider)
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        f.write(text)
-    os.chmod(path, 0o600)      # the mode above only applies to a new file
+    store.write_text(path, text, mode=0o600)
     return path
 
 
 def kc_set(provider, account, secret):
     if not _keychain():
-        d = _cred_load()
+        d = _cred_load(to_change=True)
         d.setdefault(provider, {})[account] = secret
         _cred_save(d)
         return
@@ -278,7 +292,7 @@ def kc_set(provider, account, secret):
 
 def kc_delete(provider, account):
     if not _keychain():
-        d = _cred_load()
+        d = _cred_load(to_change=True)
         if account in d.get(provider, {}):
             del d[provider][account]
             _cred_save(d)
@@ -329,8 +343,7 @@ def discover_tuya(c):
     except ImportError:
         print("  ! tuya: `pip install tinytuya` first")
         return []
-    cloud = tinytuya.Cloud(apiRegion=c["region"], apiKey=c["access_id"],
-                           apiSecret=c["access_secret"])
+    cloud = _tuya_cloud(c)
     resp = cloud.getdevices(True)  # verbose -> raw {'result': [...], ...}
     devs = resp.get("result", []) if isinstance(resp, dict) else resp
     if not isinstance(devs, list):
@@ -372,8 +385,33 @@ def discover_tuya(c):
     return out
 
 
+class _TimedRequests:
+    """The requests library as tinytuya's Cloud calls it, with a time limit.
+    tinytuya sets none, so one stalled answer would hold up every source that
+    runs after it, for good."""
+    TIMEOUT = (10, 30)                   # seconds to connect, and between bytes
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def get(self, *a, **k):
+        return self._real.get(*a, **{"timeout": self.TIMEOUT, **k})
+
+    def request(self, *a, **k):
+        return self._real.request(*a, **{"timeout": self.TIMEOUT, **k})
+
+
 def _tuya_cloud(c):
+    import sys
+
     import tinytuya
+    mod = sys.modules.get("tinytuya.Cloud")      # the module; tinytuya.Cloud is the class
+    real = getattr(mod, "requests", None)
+    if real is not None and not isinstance(real, _TimedRequests):
+        mod.requests = _TimedRequests(real)
     return tinytuya.Cloud(apiRegion=c["region"], apiKey=c["access_id"],
                           apiSecret=c["access_secret"])
 
