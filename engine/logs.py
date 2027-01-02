@@ -8,6 +8,7 @@ it imports can't import its log(); they use this one.
 """
 import datetime as dt
 import os
+import subprocess
 import sys
 import threading
 import traceback
@@ -44,7 +45,15 @@ def why(e):
     "KeyError: 'room' (netinv.py:9450 payload < netinv.py:9760 _do_get)"."""
     at = [f"{os.path.basename(f.filename)}:{f.lineno} {f.name}"
           for f in traceback.extract_tb(e.__traceback__)[-3:][::-1]]
-    text = " ".join(f"{type(e).__name__}: {e}".split())[:300]
+    if isinstance(e, subprocess.SubprocessError) and getattr(e, "cmd", None):
+        # its own text is the whole command line, which can hold a password
+        cmd = e.cmd if isinstance(e.cmd, str) else str(e.cmd[0])
+        how = getattr(e, "returncode", None)
+        said = f"{os.path.basename(cmd.split()[0])} " + (
+            "timed out" if how is None else f"ended with status {how}")
+    else:
+        said = str(e)
+    text = " ".join(f"{type(e).__name__}: {said}".split())[:300]
     return text + (f" ({' < '.join(at)})" if at else "")
 
 

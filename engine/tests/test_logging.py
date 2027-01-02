@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -53,6 +54,22 @@ class ServiceMode(unittest.TestCase):
         self.assertRegex(out, DATED + r"ERROR speed check died: KeyError: 'room' "
                                       r"\(test_logging.py:\d+ boom < ")
         self.assertEqual(out.count("\n"), 1)
+
+
+    def test_a_command_line_is_never_logged(self):
+        for e in (subprocess.CalledProcessError(44, ["/usr/bin/security", "-w", "hunter22"]),
+                  subprocess.TimeoutExpired("security -w hunter22", 5)):
+            self.assertNotIn("hunter22", logs.why(e))
+            self.assertIn("security", logs.why(e))
+
+    def test_a_refused_keychain_save_keeps_the_secret(self):
+        refused = subprocess.CompletedProcess([], 36, "", "locked: hunter22")
+        with mock.patch.object(connectors, "_keychain", lambda: True), \
+                mock.patch.object(connectors.subprocess, "run", return_value=refused):
+            with self.assertRaises(OSError) as got:
+                connectors.kc_set("wyze", "password", "hunter22")
+        self.assertNotIn("hunter22", str(got.exception) + logs.why(got.exception))
+        self.assertIn("status 36", str(got.exception))
 
 
 class NameLookups(unittest.TestCase):

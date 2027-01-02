@@ -58,8 +58,17 @@ class Unreachable implements Exception {
 
 /// A failed request, in the device's console: which one, and why. Never the
 /// query, the body or a token.
-void _logFailure(String method, String path, Object why) =>
-    debugPrint('netinv-api: $method ${path.split('?').first} failed: ${'$why'.split('\n').first}');
+/// Of an exception only its message, without addresses: the text of a
+/// ClientException ends with the full URL, device names included.
+void _logFailure(String method, String path, Object why) {
+  final text = why is String
+      ? why
+      : why is http.ClientException
+          ? why.message
+          : '${why.runtimeType}';
+  final safe = text.split('\n').first.replaceAll(RegExp(r'(https?://|uri=)\S+'), '…');
+  debugPrint('netinv-api: $method ${path.split('?').first} failed: $safe');
+}
 
 /// The "error" of a JSON answer, or ''.
 String _errorIn(String body) {

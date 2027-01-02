@@ -4248,7 +4248,10 @@ def set_credentials(src, values):
     else:
         for k in names:                 # in field order
             if k in vals:
-                connectors.kc_set(src, k, vals[k])
+                try:
+                    connectors.kc_set(src, k, vals[k])
+                except OSError as e:
+                    raise ValueError(f"not stored: {e}") from e
     write_node_info()
     return [k for k in names if k in vals]
 

@@ -29,12 +29,12 @@ void main() {
         'HTTP 502 from /api/board');
     expect(await why((a) => a.board(), (_) async => http.Response('{"error": "its log says what"}', 500)),
         'its log says what');
-    expect(await why((a) => a.battery('Back Door'), (_) async => throw http.ClientException('no route')),
+    expect(await why((a) => a.battery('Back Door'), (r) async => throw http.ClientException('no route', r.url)),
         'could not reach the agent (/api/battery)');
     expect(lines, [
       'netinv-api: GET /api/board failed: HTTP 502',
       'netinv-api: GET /api/board failed: HTTP 500',
-      'netinv-api: GET /api/battery failed: ClientException: no route', // no device name
+      'netinv-api: GET /api/battery failed: no route', // no device name
     ]);
   });
 
@@ -57,6 +57,14 @@ void main() {
       await read();
       expect(lines, hasLength(2));
     }, () => MockClient((_) async => down ? throw http.ClientException('no route') : http.Response('[]', 200)));
+  });
+
+  test('no address, name or MAC in the console', () async {
+    await why((a) => a.history('00:00:5E:00:53:10'),
+        (r) async => throw http.ClientException('failed for ${r.url}', r.url));
+    await why((a) => a.battery('Back Door'), (r) async => throw StateError('at ${r.url}'));
+    expect(lines, ['netinv-api: GET /api/history failed: failed for …',
+      'netinv-api: GET /api/battery failed: StateError']);
   });
 
   test('writes', () async {

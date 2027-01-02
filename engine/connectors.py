@@ -288,11 +288,14 @@ def kc_set(provider, account, secret):
         d.setdefault(provider, {})[account] = secret
         _cred_save(d)
         return
-    subprocess.run(
+    r = subprocess.run(
         ["security", "add-generic-password", "-s", _service(provider),
          "-a", account, "-w", secret, "-U",
          "-l", f"netinv {provider} {account}"],
-        check=True, capture_output=True, text=True)
+        capture_output=True, text=True)
+    if r.returncode:             # not check=True: that error's text has the secret in it
+        raise OSError(f"the Keychain refused {provider} {account} (status {r.returncode}): "
+                      + (r.stderr or "").strip().replace(secret, "***")[:200])
 
 
 def kc_delete(provider, account):
