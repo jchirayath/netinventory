@@ -207,7 +207,6 @@ def subnet_prefix(subnet=None):
 # Light'), refreshed by cloud runs; it can differ from the friendly Device name.
 FIELDS = ["Device", "MAC", "IP", "Vendor", "Hostname", "Link", "Status",
           "FirstSeen", "LastSeen", "Source", "Notes", "RSSI", "AppNames", "Forgotten"]
-TODAY = dt.date.today().isoformat()
 
 
 def now_stamp():
@@ -311,16 +310,15 @@ def load_master():
     rows = OrderedDict()  # MAC -> dict
     if not os.path.exists(MASTER):
         return rows
-    with open(MASTER, newline="") as f:
-        for r in csv.DictReader(f, delimiter=";"):
-            mac = norm_mac(r.get("MAC", ""))
-            if not mac:
-                continue
-            rows[mac] = {k: (r.get(k) or "").strip() for k in FIELDS}
-            rows[mac]["MAC"] = mac
-            # backfill FirstSeen for rows that predate first-seen tracking
-            if not rows[mac]["FirstSeen"]:
-                rows[mac]["FirstSeen"] = rows[mac]["LastSeen"]
+    for r in store.read_table(MASTER, need=("MAC", "Device")):
+        mac = norm_mac(r.get("MAC", ""))
+        if not mac:
+            continue
+        rows[mac] = {k: (r.get(k) or "").strip() for k in FIELDS}
+        rows[mac]["MAC"] = mac
+        # backfill FirstSeen for rows that predate first-seen tracking
+        if not rows[mac]["FirstSeen"]:
+            rows[mac]["FirstSeen"] = rows[mac]["LastSeen"]
     return rows
 
 
@@ -1171,7 +1169,7 @@ def merge(master, sightings, guard=True):
     for mac, row in master.items():
         if online_now[mac]:
             row["Status"] = "online"
-            row["LastSeen"] = dt.date.today().isoformat()   # not TODAY: a watch runs for days
+            row["LastSeen"] = dt.date.today().isoformat()   # asked each time: a watch runs for days
             row["Forgotten"] = ""        # forgotten, but it came back: show it again
             seen_now.add(mac)
         elif not (merge.partial and row["Status"] == "online"):
@@ -1925,7 +1923,7 @@ ALERT_RULES = [
      "Unidentified device online (no vendor, unnamed)",
      lambda r: r["Status"] == "online" and not r["Vendor"] and not r["Device"]),
     ("new-today", "high", "Device first seen today",
-     lambda r: (r.get("FirstSeen") or "")[:10] == TODAY),
+     lambda r: (r.get("FirstSeen") or "")[:10] == dt.date.today().isoformat()),
     ("unnamed-online", "med", "Online device with no friendly name",
      lambda r: r["Status"] == "online" and not r["Device"]),
     ("named-offline", "low", "Known device is offline",
@@ -2480,6 +2478,24 @@ def ha_device_info(mac="", name=""):
     return max(hits, key=lambda d: bool(d.get("available")), default=None)   # the live copy
 
 
+def names_follow(master, olds, new):
+    """After devices.csv gave `new` to MACs that were called `olds`: a device
+    renamed in full keeps its owner, room, type and links. One that still has
+    a MAC under its old name keeps its rows, and a cleared name moves nothing."""
+    import home
+    gone = [o for o in dict.fromkeys(olds)
+            if o and o != new and not any(r["Device"] == o for r in master.values())]
+    if not new or not gone:
+        return
+    rows, app = home.load_home(HOME_CSV), home.load_app_rooms(APP_ROOMS_CSV)
+    if any([home.follow_rename(rows, app, o, new) for o in gone]):
+        home.write_csv(HOME_CSV, home.HOME_FIELDS, rows)
+        if app:
+            home.write_csv(APP_ROOMS_CSV, home.APP_ROOM_FIELDS, app)
+    for o in gone:
+        people_follow_rename(o, new)
+
+
 def people_follow_rename(old, new):
     """A device renamed everywhere keeps its owner in people.csv."""
     import people
@@ -2922,6 +2938,16 @@ def write_xlsx(master):
 
 
 def write_reports(master):
+    """The reports made from the inventory. They can be made again, so one that
+    can't be written (a full disk, a file held open) is a warning: it must not
+    cost the caller what it does next, like logging who joined."""
+    try:
+        _write_reports(master)
+    except Exception as e:  # noqa: BLE001
+        warn(f"reports not written: {type(e).__name__}: {e}")
+
+
+def _write_reports(master):
     prune_events()   # keep the join history bounded
     master = shown(master)
     # group by device (unnamed -> each MAC is its own group)
@@ -2956,7 +2982,7 @@ def write_reports(master):
     total = len(master)
     online = sum(1 for r in master.values() if r["Status"] == "online")
     with open(REPORT_MD, "w") as f:
-        f.write(f"# Network inventory — {TODAY}\n\n")
+        f.write(f"# Network inventory — {dt.date.today().isoformat()}\n\n")
         f.write(f"- Total MACs tracked: **{total}**  ·  online now: **{online}**  ·  "
                 f"named devices: **{len(named)}**  ·  unnamed MACs: **{len(unnamed)}**\n\n")
         f.write("## Named devices\n\n")
@@ -3142,12 +3168,12 @@ def cmd_update(args):
             print(f"  fingerprinting {len(todo)} device(s) (active nmap)...")
             fingerprint_rows(todo, fast=args.fp_fast, apply_notes=True, verbose=False)
     save_master(master, base)
-    write_reports(master)
     # an imported export isn't a real "join", so only flag new devices when we
     # actually looked at the live network this run
     if do_local or args.router:
         report_new(master, before, do_notify=args.notify)
         report_presence(master, before_status)
+    write_reports(master)
     print(f"\n  {len(master)} MACs in {MASTER}  ·  {len(seen)} online this run")
     unnamed = sum(1 for r in master.values() if not r["Device"])
     if unnamed:
@@ -3241,7 +3267,6 @@ def cmd_watch(args):
             carry_names(master)
             auto_name(master)
             save_master(master, base)
-            write_reports(master)
             new = report_new(master, before, do_notify=args.notify)
             left, back = report_presence(master, before_status)
             changes = report_changes(master, before_detail)
@@ -3249,6 +3274,7 @@ def cmd_watch(args):
                 f"{len(changes)} changed, {len(left)} left, {len(back)} back")
             if args.email:
                 email_events(master, new, changes, long_absent(back, before_seen))
+            write_reports(master)
         force = refresh_requests_pass(master)
         if not args.no_monitor:
             monitor_pass(master, seen, do_email=args.email, do_notify=args.notify,
@@ -5466,7 +5492,7 @@ def cmd_wifi_scan(args):
                 continue
             row = {k: "" for k in FIELDS}
             row.update({"MAC": i["bssid"], "Vendor": "", "Source": "wifi-scan",
-                        "LastSeen": TODAY, "Link": "Wi-Fi",
+                        "LastSeen": dt.date.today().isoformat(), "Link": "Wi-Fi",
                         "Notes": f"Wi-Fi radio seen in scan ({i['ssid'] or 'hidden'})"})
             if i["match"]:
                 row["Device"] = master[i["match"]]["Device"]
@@ -5766,8 +5792,10 @@ def apply_name(master, macs, device, *, create=True):
 
 def cmd_name(args):
     master = load_master()
+    olds = [master[m]["Device"] for m in map(norm_mac, args.macs) if m in master]
     changed = apply_name(master, args.macs, args.device)
     save_master(master)
+    names_follow(master, olds, (args.device or "").strip()[:MAX_NAME_LEN])
     write_reports(master)
     print(f"  set Device='{args.device}' on {changed} MAC(s)")
 
@@ -6911,11 +6939,11 @@ function upSum(v){sum.innerHTML=`<b>${v}</b> shown · ${shownTotal.total} total 
  const u=document.getElementById('unn');if(u)u.onclick=()=>tog('unnamed')}
 function tog(f){ST[f]=!ST[f];({weak:cw,off:co,unnamed:cu,def:cd,guest:cg})[f].classList.toggle('on',ST[f]);renderBody()}
 async function rename(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
- const name=prompt('Device name for '+mac+' (blank to clear):',d.Device||'');
- if(name==null)return;
+ const name=prompt('Device name for '+mac+' (blank to clear):',d.home_name||d.Device||'');
+ if(name==null||name===(d.home_name||d.Device||''))return;
  try{const r=await apiPost('/api/name',{mac,name});
   if(!r.ok){const e=await r.json().catch(()=>({}));alert('Rename failed: '+(e.error||r.status));return}
-  const j=await r.json();d.Device=j.name;renderBody()}
+  await load()}
  catch(e){alert('Rename failed: '+e)}}
 async function forget(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
  const label=d.Device||d.Hostname||mac;
@@ -10349,18 +10377,15 @@ def make_server(args):
                       "application/json")
                 return
             master = load_master()
-            olds = {master[norm_mac(m)]["Device"] for m in macs if norm_mac(m) in master}
+            olds = [master[norm_mac(m)]["Device"] for m in macs if norm_mac(m) in master]
             # create=False: the UI only renames devices the scanner already knows
             if apply_name(master, macs, name, create=False) != len(macs):
                 _send(self, 404, b'{"error":"unknown MAC"}', "application/json")
                 return
             save_master(master)
-            write_reports(master)
-            # a device renamed in full keeps its owner
-            for old in olds - {"", name.strip()}:
-                if name.strip() and not any(r["Device"] == old for r in master.values()):
-                    people_follow_rename(old, name.strip())
             row = master[norm_mac(macs[0])]
+            names_follow(master, olds, row["Device"])
+            write_reports(master)
             _send(self, 200,
                   _json.dumps({"ok": True, "mac": row["MAC"], "name": row["Device"],
                                "macs": [master[norm_mac(m)]["MAC"] for m in macs]}).encode(),

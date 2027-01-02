@@ -936,6 +936,38 @@ def rename(home, master_rows, app_rooms, key, new):
     return old, (new if is_device else "name:" + new)
 
 
+def follow_rename(home, app_rooms, old, new):
+    """Every MAC of the device `old` is now called `new` in devices.csv (the
+    Devices page, `netinv name`, linking two MACs as one device): take its
+    home.csv row, what connects through it and its app rooms along. When
+    `new` already has a row, that one stays and only fills its gaps from the
+    old one. Mutates the lists; True if anything changed."""
+    hit = False
+    for h in home:
+        if h.get("Via") == old:
+            h["Via"], hit = new, True
+    for a in app_rooms:
+        if a["Device"] == old:
+            a["Device"], hit = new, True
+    row = next((h for h in home if h["Device"] == old), None)
+    kept = next((h for h in home if h["Device"] == new), None)
+    if row is not None and row is not kept:
+        hit = True
+        if kept is None:
+            kept = row
+            row["Device"] = new
+            if not any(h is not row and name_key(h["Name"]) == name_key(new) for h in home):
+                row["Name"] = new
+        else:
+            for f in HOME_FIELDS:
+                if kept.get(f, "") in ("", TODO) and row.get(f):
+                    kept[f] = row[f]
+            home.remove(row)
+    if kept is not None and kept.get("Via") == new:
+        kept["Via"], kept["Protocol"] = "", ""       # linked to its own hub: now one device
+    return hit
+
+
 def push_plan(app, app_rooms, home, app_names):
     """[(id, app name, wanted name)] for each device linked in app_rooms.csv
     whose name in the app differs from its home.csv Name. Only a Name the

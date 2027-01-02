@@ -52,10 +52,35 @@ def write_rows(path, fields, rows):
     write_text(path, rows_text(fields, rows))
 
 
+def csv_reader(text):
+    """A DictReader over a data file's text. A spreadsheet that saved it may
+    have put a byte-order mark in front (the first column would then read as
+    empty in every row) or used ',' or a tab between the columns."""
+    text = text.removeprefix("\ufeff")
+    first = text.split("\n", 1)[0]
+    sep = next((s for s in ";,\t" if s in first), ";")
+    return csv.DictReader(io.StringIO(text, newline=""), delimiter=sep)
+
+
+def read_table(path, need=()):
+    """csv_reader over the file at path. ValueError if it has a header without
+    the columns in need: read as it is, every row would look blank, and the
+    next save (and sync) would make that true."""
+    with open(path, newline="", encoding="utf-8") as f:
+        rd = csv_reader(f.read())
+    missing = [c for c in need if rd.fieldnames and c not in rd.fieldnames]
+    if missing:
+        raise ValueError(f"{path}: no {' or '.join(missing)} column in its first line; "
+                         "left as it is (was it saved by another program?)")
+    return rd
+
+
 def read_rows(path, fields):
     """Rows of a CSV as dicts with exactly these fields, stripped; [] if absent."""
     if not os.path.exists(path):
         return []
-    with open(path, newline="", encoding="utf-8") as f:
-        return [{k: (r.get(k) or "").strip() for k in fields}
-                for r in csv.DictReader(f, delimiter=";")]
+    rd = read_table(path)
+    if rd.fieldnames and not set(rd.fieldnames) & set(fields):
+        raise ValueError(f"{path}: none of its columns are known; left as it is "
+                         "(was it saved by another program?)")
+    return [{k: (r.get(k) or "").strip() for k in fields} for r in rd]
