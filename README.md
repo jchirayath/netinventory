@@ -206,7 +206,7 @@ sync to the Mac.
 
 | Part | What it is |
 |---|---|
-| [`engine/`](engine/) | Python scanner, CLI and dashboard server (`netinv serve`): JSON API `/api/devices·summary·alerts·events·monitors·board·batteries` and pages `/`, `/rooms`, `/batteries` |
+| [`engine/`](engine/) | Python scanner, CLI and dashboard server (`netinv serve`): JSON API `/api/devices·summary·alerts·events·monitors·board·batteries` and pages `/`, `/rooms`, `/tree`, `/batteries` |
 | [`app/`](app/) | Flutter macOS/iOS companion, a viewer and editor over the engine's API |
 | [`deploy.sh`](deploy.sh) | installs or updates the engine on a Pi over ssh |
 | [`scan-jobs.sh`](scan-jobs.sh) | keeps the watch and the dashboard running on a Mac (LaunchAgents) |

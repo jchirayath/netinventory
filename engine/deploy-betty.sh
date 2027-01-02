@@ -58,7 +58,7 @@ probe() {  # path [header] [POST body] -> "code redirect"
 # never data.
 gated() {
   local p h out bad=0
-  for p in / /index.html /rooms /batteries /api/board /api/devices /api/events \
+  for p in / /index.html /rooms /tree /batteries /api/board /api/devices /api/events \
            /api/summary /api/alerts /api/monitors /api/batteries "/api/battery?device=x" \
            "/api/history?mac=x" \
            //api/batteries /%61pi/batteries /api/agent/../batteries; do
