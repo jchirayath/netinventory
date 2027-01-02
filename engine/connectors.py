@@ -32,6 +32,7 @@ import subprocess
 import urllib.error
 import urllib.request
 
+import logs
 import store
 
 # --------------------------------------------------------------------------- #
@@ -346,14 +347,9 @@ def discover_tuya(c):
     try:
         import tinytuya
     except ImportError:
-        print("  ! tuya: `pip install tinytuya` first")
-        return []
+        raise RuntimeError("needs `pip install tinytuya`") from None
     cloud = _tuya_cloud(c)
-    resp = cloud.getdevices(True)  # verbose -> raw {'result': [...], ...}
-    devs = resp.get("result", []) if isinstance(resp, dict) else resp
-    if not isinstance(devs, list):
-        print(f"  ! tuya: unexpected response: {str(resp)[:160]}")
-        return []
+    devs = _tuya_devices(cloud)
 
     # The cloud gives the app name but no LAN MAC (and only a public IP). WiFi
     # devices broadcast their id + LAN IP locally, so scan the LAN to map
@@ -367,7 +363,7 @@ def discover_tuya(c):
             if did:
                 id2ip[did] = ip
     except Exception as e:  # noqa: BLE001
-        print(f"  ! tuya: local scan failed ({e}); using id-embedded MACs only")
+        logs.problem(f"tuya: local scan failed ({e}); using id-embedded MACs only")
     ip2mac = _resolve_arp(set(id2ip.values()))
     factory = _tuya_factory_macs(cloud, [d.get("id", "") for d in devs
                                          if not ip2mac.get(id2ip.get(d.get("id", ""), ""))])
@@ -421,6 +417,18 @@ def _tuya_cloud(c):
                           apiSecret=c["access_secret"])
 
 
+def _tuya_devices(cloud):
+    """The account's device list. tinytuya returns an error as a dict like any
+    answer, which read as an account with no devices; raise it instead."""
+    resp = cloud.getdevices(True)  # verbose -> raw {'result': [...], ...}
+    devs = resp.get("result") if isinstance(resp, dict) else resp
+    if not isinstance(devs, list):
+        said = (resp.get("msg") or resp.get("Payload") or resp.get("Error")
+                if isinstance(resp, dict) else "") or resp
+        raise RuntimeError(f"Smart Life answered: {str(said)[:160]}")
+    return devs
+
+
 def tuya_rooms(c):
     """{room name: [(device name, device id)]} from the Tuya/SmartLife app's
     homes and rooms. Rooms with no devices are kept (empty list); devices in
@@ -431,7 +439,7 @@ def tuya_rooms(c):
     for home_id in sorted({d.get("owner_id") for d in devs if d.get("owner_id")}):
         resp = cloud.cloudrequest(f"/v1.0/homes/{home_id}/rooms")
         if not resp.get("success"):
-            print(f"  ! tuya: rooms for home {home_id}: {resp.get('msg', resp)}")
+            logs.problem(f"tuya: rooms for home {home_id}: {resp.get('msg', resp)}")
             continue
         for room in resp["result"].get("rooms", []):
             rd = cloud.cloudrequest(f"/v1.0/homes/{home_id}/rooms/{room['room_id']}/devices")
@@ -535,7 +543,7 @@ def _tuya_factory_macs(cloud, ids):
             r = cloud.cloudrequest("/v1.0/iot-03/devices/factory-infos",
                                    query={"device_ids": ",".join(ids[n:n + 20])})
         except Exception as e:  # noqa: BLE001
-            print(f"  ! tuya: factory MACs failed ({e})")
+            logs.problem(f"tuya: factory MACs failed ({e})")
             continue
         for f in (r or {}).get("result") or []:
             mac = (f.get("mac") or "").strip()
@@ -612,23 +620,17 @@ def discover_wyze(c):
     """Wyze via wyze-sdk. Returns nickname + MAC per device."""
     try:
         from wyze_sdk import Client
-        from wyze_sdk.errors import WyzeApiError
     except ImportError:
-        print("  ! wyze: `pip install wyze-sdk` first")
-        return []
-    try:
-        client = Client(email=c["email"], password=c["password"],
-                        key_id=c["key_id"], api_key=c["api_key"])
-        out = []
-        for d in client.devices_list():
-            out.append(_item("wyze", getattr(d, "nickname", "") or getattr(d, "name", ""),
-                             mac=getattr(d, "mac", ""),
-                             model=getattr(d, "product_model", ""),
-                             online=bool(getattr(d, "is_online", True))))
-        return out
-    except WyzeApiError as e:  # noqa: BLE001
-        print(f"  ! wyze: {e}")
-        return []
+        raise RuntimeError("needs `pip install wyze-sdk`") from None
+    client = Client(email=c["email"], password=c["password"],
+                    key_id=c["key_id"], api_key=c["api_key"])
+    out = []
+    for d in client.devices_list():
+        out.append(_item("wyze", getattr(d, "nickname", "") or getattr(d, "name", ""),
+                         mac=getattr(d, "mac", ""),
+                         model=getattr(d, "product_model", ""),
+                         online=bool(getattr(d, "is_online", True))))
+    return out
 
 
 def blink_login_interactive():
@@ -687,7 +689,7 @@ def blink_login_interactive():
 
 def blink_run(c, work):
     """Log in to Blink (cached token, else credentials) and return
-    `await work(blink)`, or None if login fails.
+    `await work(blink)`. Raises, saying why, if that isn't possible.
 
     2FA: Blink sends a code on first login from a new client. Pass it via the
     NETINV_BLINK_2FA env var (not a stdin prompt, so it works headless). The
@@ -699,8 +701,7 @@ def blink_run(c, work):
         from blinkpy.auth import Auth, BlinkTwoFARequiredError
         from blinkpy.helpers.util import json_load
     except ImportError:
-        print("  ! blink: `pip install blinkpy aiohttp` first")
-        return None
+        raise RuntimeError("needs `pip install blinkpy aiohttp`") from None
     token_file = token_path("blink")
     code = os.environ.get("NETINV_BLINK_2FA", "").strip()
 
@@ -717,27 +718,21 @@ def blink_run(c, work):
                 ok = await blink.start()
             except BlinkTwoFARequiredError:
                 if not code:
-                    print("  ! blink: 2FA required. Run `netinv blink-login` in a "
-                          "terminal (or re-run with NETINV_BLINK_2FA=<code>)")
-                    return None
+                    raise RuntimeError("2FA required. Run `netinv blink-login` in a terminal "
+                                       "(or re-run with NETINV_BLINK_2FA=<code>)") from None
                 ok = await blink.send_2fa_code(code)
             if not ok:
-                print("  ! blink: login or setup failed; run `netinv blink-login`")
-                return None
+                raise RuntimeError("login or setup failed; run `netinv blink-login`")
             try:
                 os.makedirs(os.path.dirname(token_file), mode=0o700, exist_ok=True)
                 await blink.save(token_file)  # refreshed token -> no 2FA next time
                 os.chmod(token_file, 0o600)
             except OSError as e:
-                print(f"  ! blink: couldn't save the login token to {token_file} ({e}); "
+                logs.problem(f"blink: couldn't save the login token to {token_file} ({e}); "
                       "the next run will ask for 2FA again")
             return await work(blink)
 
-    try:
-        return asyncio.run(_run())
-    except Exception as e:  # noqa: BLE001
-        print(f"  ! blink: {e}")
-        return None
+    return asyncio.run(_run())
 
 
 async def _blink_mac_ip(blink, cam):
@@ -768,7 +763,7 @@ def discover_blink(c):
             out.append(_item("blink", name, mac=mac, ip=ip,
                              model=(getattr(cam, "attributes", {}) or {}).get("type", "")))
         return out
-    return blink_run(c, work) or []
+    return blink_run(c, work)
 
 
 # Mini ('owl') cameras stay on Wi-Fi, so waking one changes nothing a sweep sees.
@@ -870,7 +865,11 @@ def blink_locate(c, sweep, only=None, wait=45, settle=90, poll=2, log=print,
                 await asyncio.sleep(poll)
         return results
 
-    return blink_run(c, work) or []
+    try:
+        return blink_run(c, work)
+    except Exception as e:  # noqa: BLE001
+        log(f"  ! blink: {e}")
+        return []
 
 
 SMARTTHINGS_401 = ("SmartThings refused the token (401). Its personal access tokens now "
@@ -999,7 +998,7 @@ def govee_lan_scan(timeout=4.0):
         tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
     except OSError as e:
-        print(f"  ! govee: LAN scan unavailable ({e})")
+        logs.problem(f"govee: LAN scan unavailable ({e})")
         return found
     msg = json.dumps({"msg": {"cmd": "scan", "data": {"account_topic": "reserve"}}}).encode()
     end, next_tx = time.time() + timeout, 0
@@ -1050,8 +1049,7 @@ def _govee_cloud_devices(key):
                 return pick(json.loads(r.read().decode("utf-8", "replace")))
         except Exception as e:  # noqa: BLE001
             err = e
-    print(f"  ! govee: {err}")
-    return []
+    raise RuntimeError(f"Govee's cloud: {err}")
 
 
 def _mac_from_govee_id(device_id):
@@ -1110,25 +1108,20 @@ def discover_apple(c):
     try:
         from pyicloud import PyiCloudService
     except ImportError:
-        print("  ! apple: `pip install pyicloud` first")
-        return []
-    try:
-        api = PyiCloudService(c["apple_id"], c["password"])
-        if api.requires_2fa:
-            code = input("  Apple 2FA code: ").strip()
-            api.validate_2fa_code(code)
-            if not api.is_trusted_session:
-                api.trust_session()
-        out = []
-        for d in api.devices:
-            content = getattr(d, "content", {}) or {}
-            name = content.get("name", "")
-            model = content.get("deviceDisplayName") or content.get("modelDisplayName", "")
-            out.append(_item("apple", name, model=model))
-        return out
-    except Exception as e:  # noqa: BLE001
-        print(f"  ! apple: {e}")
-        return []
+        raise RuntimeError("needs `pip install pyicloud`") from None
+    api = PyiCloudService(c["apple_id"], c["password"])
+    if api.requires_2fa:
+        code = input("  Apple 2FA code: ").strip()
+        api.validate_2fa_code(code)
+        if not api.is_trusted_session:
+            api.trust_session()
+    out = []
+    for d in api.devices:
+        content = getattr(d, "content", {}) or {}
+        name = content.get("name", "")
+        model = content.get("deviceDisplayName") or content.get("modelDisplayName", "")
+        out.append(_item("apple", name, model=model))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1193,7 +1186,7 @@ def kasa_discover(timeout=3, broadcast="255.255.255.255", arp=None):
     for d in sorted(found.values(), key=lambda d: d["ip"]):
         (ok if d["mac"] and arp.get(d["ip"]) == d["mac"] else dropped).append(d)
     for d in dropped:
-        print(f"  ! kasa: ignoring {d['ip']}: claims MAC {d['mac'] or '?'}, "
+        logs.problem(f"kasa: ignoring {d['ip']}: claims MAC {d['mac'] or '?'}, "
               f"ARP says {arp.get(d['ip']) or 'nothing'}")
     return ok
 
@@ -1503,11 +1496,7 @@ def ha_battery_history(c, entity_ids, days=10, now=None):
 
 def discover_ha(c):
     """Home Assistant device names, by MAC where HA knows one."""
-    try:
-        devs, _ = ha_registry(c)
-    except Exception as e:  # noqa: BLE001
-        print(f"  ! ha: {e}")
-        return []
+    devs, _ = ha_registry(c)
     # Only devices with a MAC: HA also lists hundreds of entity-only and Zigbee
     # devices that would flood cloud_devices.csv with no way to match them.
     return [_item("ha", d["name"], mac=d["mac"], model=d["model"])
@@ -1538,13 +1527,8 @@ def flume_devices(c):
 def discover_flume(c):
     """Flume names for the cloud reference list (the bridge is on Wi-Fi with
     no MAC in the API; the meter sensor is radio-only)."""
-    try:
-        devs = flume_devices(c)
-    except Exception as e:  # noqa: BLE001
-        print(f"  ! flume: {e}")
-        return []
     return [_item("flume", _flume_name(d), model="bridge" if d.get("type") == 1 else "sensor",
-                  online=bool(d.get("connected", True))) for d in devs]
+                  online=bool(d.get("connected", True))) for d in flume_devices(c)]
 
 
 def _flume_name(d):
@@ -1624,8 +1608,7 @@ def _tuya_level(status):
 def battery_tuya(c):
     """Tuya/Smart Life battery devices (locks, door and flood sensors). The
     device list carries each one's status, so this is a single call."""
-    resp = _tuya_cloud(c).getdevices(True)
-    devs = resp.get("result", []) if isinstance(resp, dict) else []
+    devs = _tuya_devices(_tuya_cloud(c))
     out = []
     for d in devs:
         level = _tuya_level(d.get("status"))
@@ -1664,7 +1647,7 @@ def battery_blink(c):
                                 model=d.get("type", "") + (f" {bars}/3 bars" if bars else ""),
                                 seen=d.get("updated_at", "")))
         return out
-    return blink_run(c, work) or []
+    return blink_run(c, work)
 
 
 def battery_flume(c):
@@ -1793,7 +1776,7 @@ def battery_ble(_c=None, seconds=30, keep=()):
     try:
         asyncio.run(scan())
     except Exception as e:  # noqa: BLE001
-        print(f"  ! bluetooth scan: {e}")
+        logs.problem(f"bluetooth scan: {e}")
         return None
     if not heard:
         return None
@@ -1816,7 +1799,21 @@ BATTERY_READERS = {"ha": battery_ha, "tuya": battery_tuya, "blink": battery_blin
                    "waterguru": battery_waterguru}
 
 
-def batteries(providers=None, log=print, ble=True, report=None, ble_keep=()):
+# Fields of an account that must not travel in an error message: the message
+# is logged, and synced to everyone who can see the Status page.
+_PRIVATE = re.compile(r"pass|token|secret|key|user|mail|apple_id|client|access", re.I)
+
+
+def _why(e, c):
+    """What a failed read says, without anything from the account."""
+    text = str(e).strip() or type(e).__name__
+    for k, v in (c or {}).items():
+        if isinstance(v, str) and len(v) >= 4 and _PRIVATE.search(k):
+            text = text.replace(v, "***")
+    return text
+
+
+def batteries(providers=None, ble=True, report=None, ble_keep=()):
     """Battery/online readings from every configured cloud that has them,
     plus this Mac's Bluetooth scan. One failing source is reported and
     skipped, never fatal. A scan that heard nothing adds no readings, so any
@@ -1838,8 +1835,8 @@ def batteries(providers=None, log=print, ble=True, report=None, ble_keep=()):
             _guard_account(c, p)
             got = BATTERY_READERS[p](c)
         except Exception as e:  # noqa: BLE001
-            log(f"  ! {p} batteries: {e}")
-            report(p, False, None, str(e))
+            logs.problem(f"{p} batteries: {_why(e, c)}")
+            report(p, False, None, _why(e, c))
             continue
         report(p, True, len(got), "")
         out += got
@@ -1849,7 +1846,7 @@ def batteries(providers=None, log=print, ble=True, report=None, ble_keep=()):
     if ble and sources.runs_here("ble"):
         got = battery_ble(keep=ble_keep)
         if got is None:
-            log("  ! bluetooth: scan unavailable (pip install bleak; allow Bluetooth "
+            logs.problem("bluetooth: scan unavailable (pip install bleak; allow Bluetooth "
                 "for this Python in System Settings > Privacy)")
             report("ble", False, None, "Bluetooth scan unavailable")
         else:
@@ -1886,16 +1883,16 @@ def discover(providers=None, report=None):
     for p in providers:
         c = creds(p)
         if c is None:
-            print(f"  ! {p}: not configured (run ./netinv.py set-cloud {p})")
+            logs.problem(f"{p}: not configured (run ./netinv.py set-cloud {p})")
             continue
         try:
             _guard_account(c, p)
             got = DISCOVERERS[p](c)
         except Exception as e:  # noqa: BLE001
-            print(f"  ! {p}: {e}")
-            report(p, False, None, str(e))
+            logs.problem(f"{p}: {_why(e, c)}")
+            report(p, False, None, _why(e, c))
             continue
         report(p, True, len(got), "")
-        print(f"  {p}: {len(got)} devices")
+        logs.note(f"{p}: {len(got)} devices")
         items += got
     return items

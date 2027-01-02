@@ -1,7 +1,9 @@
 // Client for the JSON API served by `netinv serve`.
+import 'dart:async' show TimeoutException;
 import 'dart:convert';
 import 'dart:io' show HttpClient;
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
@@ -36,10 +38,37 @@ class SignInRequired implements Exception {
 /// version) from a real failure that the user should see.
 class ApiError implements Exception {
   final int status;
-  const ApiError(this.status);
+  final String path;
+
+  /// The agent's own words, when it gave any.
+  final String said;
+  const ApiError(this.status, [this.path = '', this.said = '']);
   bool get notFound => status == 404;
   @override
-  String toString() => 'HTTP $status';
+  String toString() => said.isNotEmpty ? said : 'HTTP $status${path.isEmpty ? '' : ' from $path'}';
+}
+
+/// A read that got no answer at all.
+class Unreachable implements Exception {
+  final String path, why;
+  const Unreachable(this.path, this.why);
+  @override
+  String toString() => '$why ($path)';
+}
+
+/// A failed request, in the device's console: which one, and why. Never the
+/// query, the body or a token.
+void _logFailure(String method, String path, Object why) =>
+    debugPrint('netinv-api: $method ${path.split('?').first} failed: ${'$why'.split('\n').first}');
+
+/// The "error" of a JSON answer, or ''.
+String _errorIn(String body) {
+  try {
+    final j = jsonDecode(body);
+    return j is Map && j['error'] is String ? j['error'] as String : '';
+  } on FormatException {
+    return ''; // a proxy's HTML page
+  }
 }
 
 /// Who the server says this user is, from GET /api/me.
@@ -104,16 +133,40 @@ class Api {
   static bool _refused(http.Response r) =>
       r.statusCode == 401 && r.body.contains('"$signInAgain"');
 
+  /// Reads that fail now, and why: an outage is logged once per path, not at
+  /// every refresh.
+  final Map<String, String> _failing = {};
+  void _readFailed(String path, Object why) {
+    if (_failing[path] == '$why') return;
+    _failing[path] = '$why';
+    _logFailure('GET', path, why);
+  }
+
   Future<dynamic> _get(String path) async {
-    final r = await _read(path).timeout(const Duration(seconds: 6));
+    final what = path.split('?').first;
+    final http.Response r;
+    try {
+      r = await _read(path).timeout(const Duration(seconds: 6));
+    } on TimeoutException {
+      _readFailed(path, 'no answer in 6 s');
+      throw Unreachable(what, 'no answer in 6 seconds');
+    } on SignInRequired {
+      rethrow;
+    } catch (e) {
+      _readFailed(path, e);
+      throw Unreachable(what, 'could not reach the agent');
+    }
     if (_refused(r)) {
       await onSignInRefused?.call();
       throw const SignInRequired();
     }
+    if (r.statusCode < 400) _failing.remove(path);
     final had = _had[path];
     if (r.statusCode == 304 && had != null) return jsonDecode(had.$2);
     if (r.statusCode != 200) {
-      throw ApiError(r.statusCode);
+      // a 404 is an older agent without that page, not a failure
+      if (r.statusCode != 404) _readFailed(path, 'HTTP ${r.statusCode}');
+      throw ApiError(r.statusCode, what, _errorIn(r.body));
     }
     final tag = r.headers['etag'];
     if (tag != null && !path.contains('?')) _had[path] = (tag, r.body);
@@ -138,10 +191,16 @@ class Api {
       } on FormatException {
         // not JSON (a proxy's HTML error page): the status alone tells the caller
       }
+      if (r.statusCode >= 400) _logFailure('POST', path, 'HTTP ${r.statusCode}');
       return WriteResult(r.statusCode, j);
     } on SignInRequired {
       return const WriteResult(401, {'error': signInAgain});
-    } catch (_) {
+    } on TimeoutException {
+      _logFailure('POST', path, 'no answer in 8 s');
+      // it may have been saved all the same: say what is known
+      return const WriteResult(0, {'error': 'no answer in 8 seconds; check whether it was saved'});
+    } catch (e) {
+      _logFailure('POST', path, e);
       return const WriteResult(0, {'error': 'could not reach the agent'});
     }
   }

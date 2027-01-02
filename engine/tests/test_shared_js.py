@@ -102,7 +102,7 @@ const notes=[];stale=t=>notes.push(t);console.error=()=>{};
         self.assertEqual(got["color"], ["var(--good)", "var(--fair)"] + ["var(--faint)"] * 3)
         self.assertEqual(got["low"], [True, False, True, False, True])
         self.assertEqual(got["post"], {"path": "api/x", "body": {"a": 1}})
-        self.assertEqual(got["why"][:3], ["view only", "the server answered 500", "the server answered 500"])
+        self.assertEqual(got["why"][:3], ["view only"] + ["the server answered 500 to bare"] * 2)
         self.assertIn("sign-in has expired", got["why"][3])
         self.assertIn("sign-in may have expired", got["why"][4])
         self.assertEqual(got["drawn"], ["new", "newer"])
