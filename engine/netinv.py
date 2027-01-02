@@ -221,6 +221,42 @@ def now_stamp():
 # One-off commands keep plain print(): that output is for the person typing.
 def log(msg, level="INFO"):
     print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {level:<5} {msg.strip()}", flush=True)
+    trim_log()
+
+
+# launchd never rotates the Mac's log files, so the process trims its own:
+# past LOG_MAX bytes only the newest LOG_KEEP stay (over a week of the watch).
+LOG_MAX, LOG_KEEP = 10_000_000, 5_000_000
+_TRIM_LOCK = threading.Lock()
+
+
+def trim_log(fd=None):
+    """Cut the log this process writes to (stdout) once it is too big. Only a
+    file opened the way launchd does, read-write and appending: a terminal, a
+    pipe (journald, docker) or someone's own `> file` is left alone. Lines
+    written during the cut itself can be lost. Returns True if it was cut."""
+    try:
+        import fcntl
+        import stat
+        fd = sys.stdout.fileno() if fd is None else fd
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= LOG_MAX:
+            return False
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if not flags & os.O_APPEND or flags & os.O_ACCMODE != os.O_RDWR:
+            return False
+        with _TRIM_LOCK:
+            size = os.fstat(fd).st_size
+            if size <= LOG_MAX:          # another thread just did it
+                return False
+            tail = os.pread(fd, LOG_KEEP, size - LOG_KEEP)
+            tail = tail[tail.find(b"\n") + 1:]
+            os.ftruncate(fd, 0)
+            with open(os.dup(fd), "ab", closefd=True) as f:
+                f.write(tail)
+        return True
+    except (ImportError, OSError, ValueError, AttributeError):
+        return False                     # no such file descriptor: nothing to trim
 
 
 def warn(msg):
@@ -2158,6 +2194,36 @@ def device_history(query):
         if q in hay:
             out.append(r)
     return out
+
+
+# What /api/events answers with unless asked for more: the app polls it every
+# 15 s and shows this many, and the whole history runs to megabytes.
+EVENTS_SHOWN = 200
+
+
+def recent_events(limit=EVENTS_SHOWN):
+    """The last `limit` rows of events.csv, oldest first (0 = all of them),
+    read from the end of the file so the cost doesn't grow with the history."""
+    if limit <= 0:
+        return device_history("")
+    try:
+        with open(EVENTS_LOG, "rb") as f:
+            head = f.readline()
+            start, size = f.tell(), f.seek(0, os.SEEK_END)
+            span = limit * 200
+            while True:
+                at = max(start, size - span)
+                f.seek(at)
+                lines = f.read(size - at).splitlines()
+                if at > start:
+                    lines = lines[1:]    # most likely cut in the middle
+                if at == start or len(lines) >= limit:
+                    break
+                span *= 2
+    except OSError:
+        return []
+    text = [b.decode("utf-8", "replace") for b in [head.rstrip(b"\r\n"), *lines[-limit:]]]
+    return list(csv.DictReader(text, delimiter=";"))
 
 
 # Which logged events put a device on the network and which take it off.
@@ -9307,7 +9373,7 @@ def api_payload(path):
     if path == "/api/alerts":
         return evaluate_alerts(master)
     if path == "/api/events":
-        return device_history("")  # all
+        return recent_events()
     if path == "/api/monitors":
         return api_monitors()
     if path == "/api/batteries":
@@ -9591,6 +9657,10 @@ def make_server(args):
             if path == "/api/sources":   # this Mac's own page sees stored account names
                 data = api_sources(local=_local_client(self.client_address[0], self.headers),
                                    editor=self._may_edit(), relay=relay_view())
+            elif path == "/api/events":  # ?limit=N; 0 is the whole history
+                from urllib.parse import parse_qs, urlsplit
+                n = (parse_qs(urlsplit(self.path).query).get("limit") or [""])[0]
+                data = recent_events(int(n)) if n.isascii() and n.isdigit() else payload(path)
             else:
                 data = payload(path)
             if data is None:

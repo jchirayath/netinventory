@@ -447,7 +447,7 @@ with battery changes marked, every level reading, and every logged change
 
 | Read (GET) | Write (POST, needs `--allow-write`) |
 |---|---|
-| `/api/devices`, `/api/summary`, `/api/alerts`, `/api/events` | `/api/name`, `/api/rename`, `/api/delete` |
+| `/api/devices`, `/api/summary`, `/api/alerts`, `/api/events` (the last 200; `?limit=N` for more, `0` for all) | `/api/name`, `/api/rename`, `/api/delete` |
 | `/api/monitors` (live status) | `/api/room`, `/api/room-add`, `/api/room-edit`, `/api/room-rename`, `/api/room-delete` |
 | `/api/board` (the rooms board), `/api/history?mac=` (one device's online periods and events, 30 days) | `/api/type`, `/api/type-add`, `/api/type-edit`, `/api/type-delete` (and the same for `app`), `/api/link` (a device's hub and protocol), `/api/link-add` (a device with no MAC, under a hub) |
 | `/api/batteries`, `/api/battery?device=` | `/api/battery-log`, `/api/battery-edit`, `/api/battery-delete`, `/api/battery-device` |
