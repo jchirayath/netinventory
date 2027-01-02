@@ -217,6 +217,11 @@ class _HomePageState extends State<HomePage> {
   String _filter = '';
   String? _error;
   bool _loading = false;
+  // This host's data is on screen. From then on a failed refresh is a line
+  // above the tab, never a page in its place: that would close an edit sheet's
+  // tab under it, and its Save would go nowhere.
+  bool _loaded = false;
+  DateTime? _loadedAt;
   // --dart-define=NETINV_TAB=n opens on tab n (screenshots)
   int _tab = const int.fromEnvironment('NETINV_TAB');
   Timer? _timer;
@@ -343,19 +348,22 @@ class _HomePageState extends State<HomePage> {
         _summary = core[0] as Map<String, dynamic>;
         _devices = core[1] as List<dynamic>;
         _alerts = core[2] as List<dynamic>;
-        _batteries = bat;
+        // a tab whose own request failed keeps what it had
+        if (batErr == null || _batteries.isEmpty) _batteries = bat;
         _batteryError = batErr;
-        _board = board;
+        if (boardErr == null || _board.isEmpty) _board = board;
         _boardError = boardErr;
         _monitors = mons;
         _events = events;
-        _people = people;
+        if (peopleErr == null || _people.isEmpty) _people = people;
         _peopleError = peopleErr;
         _pairs = pairs;
         _health = health;
         if (who != null) _canEdit = who.canEdit;
         _error = null;
         _needSignIn = false;
+        _loaded = true;
+        _loadedAt = DateTime.now();
       });
     } on SignInRequired {
       if (mounted && api == _api) {
@@ -450,7 +458,13 @@ class _HomePageState extends State<HomePage> {
     if (v == '!signout') {
       await _auth?.signOut();
       if (!mounted) return;
-      setState(() => _needSignIn = true);
+      setState(() {
+        // a new client: an answer still on its way is dropped, not shown
+        _api = Api(_api.base,
+            bearer: _auth?.token, onSignInRefused: _auth?.invalidate);
+        _clearData();
+        _needSignIn = true;
+      });
       return;
     }
     final pick = v.startsWith('@');
@@ -463,17 +477,63 @@ class _HomePageState extends State<HomePage> {
     } else {
       _api = Api(host);
     }
-    setState(() {
-      _error = null;
-      _board = {};
-      _monitors = [];
-      _events = [];
-      _people = [];
-      _pairs = [];
-      _health = [];
-      _canEdit = true;
-    });
+    setState(_clearData);
     _refresh();
+  }
+
+  /// Forget everything fetched, before another host (or nobody signed in):
+  /// a row left from the old host would send its edit to the new one.
+  void _clearData() {
+    _summary = {};
+    _devices = [];
+    _alerts = [];
+    _batteries = {};
+    _board = {};
+    _monitors = [];
+    _events = [];
+    _people = [];
+    _pairs = [];
+    _health = [];
+    _batteryError = _boardError = _peopleError = _error = null;
+    _canEdit = true;
+    _loaded = false;
+    _loadedAt = null;
+  }
+
+  /// Why the tab on screen shows older data than it should, or null.
+  String? get _staleReason =>
+      _error ??
+      switch (_tab) {
+        1 || 6 when _board.isNotEmpty => _boardError,
+        2 when _batteries.isNotEmpty => _batteryError,
+        4 when _people.isNotEmpty => _peopleError,
+        _ => null,
+      };
+
+  Widget _staleBar() {
+    final t = _loadedAt;
+    final at = t == null
+        ? ''
+        : ' Showing ${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}.';
+    return Container(
+      width: double.infinity,
+      color: Brand.fair.withValues(alpha: .12),
+      padding: const EdgeInsets.fromLTRB(14, 2, 6, 2),
+      child: Row(children: [
+        Expanded(
+          child: Text(
+              _needSignIn
+                  ? _signInError ?? 'Your sign-in has expired.$at'
+                  : "Couldn't refresh.$at\n$_staleReason",
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12)),
+        ),
+        TextButton(
+            onPressed: _needSignIn ? _signIn : _refresh,
+            child: Text(_needSignIn ? 'Sign in' : 'Retry')),
+      ]),
+    );
   }
 
   int get _weakCount =>
@@ -488,25 +548,28 @@ class _HomePageState extends State<HomePage> {
       body: SafeArea(
         child: Column(children: [
           _header(),
-          if (_error == null) _statStrip(),  // this tab's summary, like the web's
+          if (_loaded) _statStrip(),  // this tab's summary, like the web's
           const Divider(),
+          if (_loaded && (_needSignIn || _staleReason != null)) _staleBar(),
           Expanded(
-            child: _needSignIn
-                ? _signInView()
-                : _error != null
-                ? _errorView()
+            child: !_loaded
+                ? _needSignIn
+                    ? _signInView()
+                    : _error != null
+                        ? _errorView()
+                        : const Center(child: CircularProgressIndicator())
                 : switch (_tab) {
                     0 => _deviceList(),
                     1 => RoomsTab(
                         api: _api,
                         board: _board,
-                        error: _boardError,
+                        error: _board.isEmpty ? _boardError : null,
                         canEdit: _canEdit,
                         onChanged: _refresh),
                     6 => TreeTab(
                         api: _api,
                         board: _board,
-                        error: _boardError,
+                        error: _board.isEmpty ? _boardError : null,
                         canEdit: _canEdit,
                         onChanged: _refresh),
                     2 => BatteriesTab(
@@ -520,7 +583,7 @@ class _HomePageState extends State<HomePage> {
                         api: _api,
                         people: _people,
                         devices: _devices,
-                        error: _peopleError,
+                        error: _people.isEmpty ? _peopleError : null,
                         canEdit: _canEdit,
                         onChanged: _refresh),
                     _ => ActivityTab(
@@ -825,6 +888,7 @@ class _HomePageState extends State<HomePage> {
     final ctrl = TextEditingController(text: '${d['Device'] ?? ''}');
     // On the rooms board too: room, type and app can be edited with the name.
     final b = boardDeviceForMac(_board, '${d['MAC']}');
+    final api = _api, board = _board; // an edit goes to the host it came from
     showDialog(
       context: context,
       builder: (c) => AlertDialog(
@@ -885,7 +949,7 @@ class _HomePageState extends State<HomePage> {
                     labelText: 'Device name',
                     hintText: 'e.g. Living Room TV',
                   ),
-                  onSubmitted: (v) => _rename(c, d, v),
+                  onSubmitted: (v) => _rename(c, api, d, v),
                 ),
               ],
             ],
@@ -900,24 +964,24 @@ class _HomePageState extends State<HomePage> {
             FilledButton(
                 onPressed: () async {
                   Navigator.pop(c);
-                  if (await editBoardDevice(context, _api, _board, b)) {
+                  if (await editBoardDevice(context, api, board, b)) {
                     _refresh();
                   }
                 },
                 child: const Text('Edit'))
           else
             FilledButton(
-                onPressed: () => _rename(c, d, ctrl.text),
+                onPressed: () => _rename(c, api, d, ctrl.text),
                 child: const Text('Save name')),
         ],
       ),
     );
   }
 
-  Future<void> _rename(BuildContext dialogCtx, Map<String, dynamic> d,
+  Future<void> _rename(BuildContext dialogCtx, Api api, Map<String, dynamic> d,
       String name) async {
     Navigator.pop(dialogCtx);
-    final r = await _api.setName('${d['MAC']}', name.trim());
+    final r = await api.setName('${d['MAC']}', name.trim());
     if (!mounted) return;
     if (r.ok) {
       setState(() => d['Device'] = name.trim()); // optimistic

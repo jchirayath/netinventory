@@ -263,7 +263,9 @@ Future<bool> editBoardDevice(
       ),
     ),
   );
-  if (!context.mounted) return false;
+  // Save goes through even if the page behind the sheet is gone; only what
+  // opens or says something more needs it.
+  if (go != true && !context.mounted) return false;
   if (go is Map) return editBoardDevice(context, api, board, go);
   if (go == 'add') return addConnectedDevice(context, api, board, d);
   if (go != true) return false;
@@ -290,7 +292,6 @@ Future<bool> editBoardDevice(
 
   final warnings = <String>[];
   for (final (what, send) in steps) {
-    if (!context.mounted) return true;
     final r = await send();
     if (!r.ok) {
       if (context.mounted) {
