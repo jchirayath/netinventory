@@ -83,6 +83,8 @@ a second one if you like (lights, then by app), as the web's `/tree` does.
 Devices that connect through a hub sit under it; one that belongs on another
 branch is in italics. Tap a chip on a device (an app, type, room or hub) for
 everything there, and the undo arrow to go back; tap the device to open it.
+The appliances Sense detects show here too (a ring instead of a status dot),
+from the agent's `/api/board`; the **Sense appliances** chip hides them.
 
 The **Batteries** tab lists battery devices worst first, with level, battery
 type, last change and next expected change. Devices the agent began tracking

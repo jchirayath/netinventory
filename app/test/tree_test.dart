@@ -33,6 +33,17 @@ Map<String, dynamic> board() => {
   ],
 };
 
+/// The same with a Sense monitor ('Thing') and three loads.
+Map<String, dynamic> senseBoard() {
+  final b = board();
+  final m = (b['devices'] as List).cast<Map>().firstWhere((d) => d['id'] == 'Thing');
+  m..['app'] = 'sense'..['in_apps'] = ['sense'];
+  return b..['sense'] = [
+    for (final (n, room, un) in [('Heat 12', '', true), ('Microwave', 'Den', false), ('Dryer', '', false)])
+      {'id': 'sense:$n', 'name': n, 'room': room, 'via_id': 'Thing', 'unidentified': un},
+  ];
+}
+
 /// 'Name (n)' for a branch, 'name' for a device, '~name' for one shown only
 /// under its hub; children in brackets.
 String show(TreeView v, [Map? b]) {
@@ -85,6 +96,16 @@ void main() {
     }
     expect(show(const TreeView(by: 'app', filters: {'app': 'kasa'}), b), 'Kasa (1)[Plug]');
   });
+  test('Sense appliances: under the monitor, in their rooms, unidentified last', () {
+    final b = senseBoard(), s = withSense(b);
+    expect(show(const TreeView(by: 'app', filters: {'app': 'sense'}), s),
+        'sense (4)[Thing[Dryer, Microwave, Heat 12]]');
+    expect(show(const TreeView(filters: {'room': 'Den'}), s), 'Den (3)[Den Bulb, Microwave, Plug]');
+    expect((b['devices'] as List).length, 5); // the board itself is not changed
+    expect(show(const TreeView(), b), isNot(contains('Microwave')));
+    final old = board();
+    expect(identical(withSense(old), old), isTrue); // an older agent sends none
+  });
   test('rails say which lines carry on below', () {
     final rows = flatten(buildTree(board(), const TreeView()).$1, (_, _) => true);
     expect(rows.map((r) => r.node.name).take(4), ['Office', 'Bridge', 'Den Bulb', 'Office Bulb']);
@@ -124,6 +145,31 @@ void main() {
     await tester.tap(find.text('Office Bulb')); // view only: its read-only sheet
     await tester.pumpAndSettle();
     expect(find.textContaining('via Bridge (Zigbee)'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('tab: Sense appliances show, explain themselves, and can be hidden', (tester) async {
+    tester.view.physicalSize = const Size(390, 1400);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: TreeTab(api: Api('http://192.0.2.1:9'), board: senseBoard(), onChanged: () async {}),
+      ),
+    ));
+    expect(find.text('5 devices + 3 Sense appliances'), findsOneWidget);
+    await tester.tap(find.text('Microwave').first);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('from its power use'), findsOneWidget); // not the edit sheet
+    expect(find.text('Save'), findsNothing);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    final chip = find.widgetWithText(FilterChip, 'Sense appliances');
+    await tester.ensureVisible(chip);
+    await tester.tap(chip);
+    await tester.pumpAndSettle();
+    expect(find.text('5 devices'), findsOneWidget);
+    expect(find.text('Microwave'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

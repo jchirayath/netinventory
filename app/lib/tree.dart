@@ -23,10 +23,62 @@ String boardLabel(Map d) {
 List<Map> _maps(dynamic l) => ((l as List?) ?? const []).cast<Map>();
 List<String> _strings(dynamic l) =>
     ((l as List?) ?? const []).map((x) => '$x').toList();
-int _byLabel(Map a, Map b) =>
-    boardLabel(a).toLowerCase().compareTo(boardLabel(b).toLowerCase());
+
+/// By name, with the Sense loads nobody has identified last.
+int _byLabel(Map a, Map b) {
+  final ua = a['unidentified'] == true ? 1 : 0, ub = b['unidentified'] == true ? 1 : 0;
+  return ua != ub
+      ? ua - ub
+      : boardLabel(a).toLowerCase().compareTo(boardLabel(b).toLowerCase());
+}
 String _viaId(Map d) => '${d['via_id'] ?? ''}';
 bool _isHub(Map d) => _maps(d['linked']).isNotEmpty;
+
+/// The board with the appliances Sense detects (board['sense'], absent on an
+/// older agent) as devices connected through the Sense monitor. They exist only
+/// in the tree, marked 'load'; [board] itself is not changed.
+Map<String, dynamic> withSense(Map<String, dynamic> board) {
+  final sense = _maps(board['sense']);
+  if (sense.isEmpty) return board;
+  final loads = [
+    for (final s in sense)
+      <String, dynamic>{
+        'id': s['id'],
+        'name': s['name'],
+        'device': '',
+        'room': s['room'],
+        'type': 'appliance',
+        'app': 'sense',
+        'app_set': true,
+        'in_apps': ['sense'],
+        'via_id': s['via_id'],
+        'via': switch (boardDevice(board, '${s['via_id']}')) {
+          final Map hub => boardLabel(hub),
+          _ => '',
+        },
+        'load': true,
+        'unidentified': s['unidentified'] == true,
+      },
+  ];
+  return {
+    ...board,
+    'devices': [
+      for (final d in _maps(board['devices']))
+        if (loads.any((l) => l['via_id'] == d['id']))
+          {
+            ...d,
+            'linked': [
+              ..._maps(d['linked']),
+              for (final l in loads)
+                if (l['via_id'] == d['id']) {'id': l['id'], 'name': l['name']},
+            ],
+          }
+        else
+          d,
+      ...loads,
+    ],
+  };
+}
 
 /// The apps a device is in: its own, then each that also reports it.
 List<String> inApps(Map d) {
@@ -320,6 +372,10 @@ class TreeTab extends StatefulWidget {
 }
 
 class _TreeTabState extends State<TreeTab> {
+  bool _sense = true; // show the appliances Sense detects
+
+  /// What the tree is drawn from; the sheets use widget.board, the inventory.
+  Map<String, dynamic> _b = const {};
   TreeView _v = const TreeView();
   final List<TreeView> _back = [];
   final Map<String, bool> _open = {};
@@ -358,15 +414,20 @@ class _TreeTabState extends State<TreeTab> {
         ),
       );
     }
-    final (tree, count) = buildTree(widget.board, _v);
+    _b = _sense ? withSense(widget.board) : widget.board;
+    final (tree, count) = buildTree(_b, _v);
     // With little to show, or one branch asked for, branches start open. Hubs
-    // and second-level branches always do.
-    final few = count <= 30 || (_v.by != 'hub' && tree.length <= 2);
+    // and second-level branches always do, but one with a lot connected (the
+    // Sense monitor) waits for a tap.
+    final few = count <= 30 ||
+        (_v.by != 'hub' && tree.length <= 2) ||
+        (_v.filters['hub'] ?? '').isNotEmpty;
     final rows = flatten(
       tree,
-      (n, depth) => _open[n.key] ?? _all ?? (n.d != null || depth > 0 || few),
+      (n, depth) => _open[n.key] ?? _all ?? (few || (n.d != null ? n.kids.length <= 12 : depth > 0)),
     );
     final total = _maps(widget.board['devices']).length;
+    final loads = _maps(_b['devices']).length - total;
     final narrowed = _v.q.trim().isNotEmpty || _v.filters.isNotEmpty;
     return Column(
       children: [
@@ -389,7 +450,10 @@ class _TreeTabState extends State<TreeTab> {
                         count == 0
                             ? 'Nothing matches'
                             : [
-                                narrowed ? '$count of $total devices' : '$total devices',
+                                if (narrowed)
+                                  '$count of ${total + loads} ${loads > 0 ? 'shown' : 'devices'}'
+                                else
+                                  '$total devices${loads > 0 ? ' + $loads Sense appliances' : ''}',
                                 if (_v.by == 'app') 'each under every app that has it',
                               ].join('  ·  '),
                         style: muted.copyWith(fontSize: 12),
@@ -499,6 +563,8 @@ class _TreeTabState extends State<TreeTab> {
                   _v.filters.containsKey(e.key),
                   () => _pickFilter(e.key, e.value),
                 ),
+              if (_maps(widget.board['sense']).isNotEmpty)
+                chip('Sense appliances', _sense, () => setState(() => _sense = !_sense)),
               if (narrowed)
                 TextButton(
                   onPressed: () => _go(_v.copy(q: '', filters: {})),
@@ -514,7 +580,7 @@ class _TreeTabState extends State<TreeTab> {
   String _keyName(String dim, String key) {
     if (dim != 'hub') return branchName(widget.board, dim, key);
     if (key.isEmpty) return 'Not through a hub';
-    final d = boardDevice(widget.board, key);
+    final d = boardDevice(_b, key);
     return d == null ? key : boardLabel(d);
   }
 
@@ -561,7 +627,7 @@ class _TreeTabState extends State<TreeTab> {
 
   Future<void> _pickFilter(String dim, String word) async {
     const all = '*';
-    final devices = _maps(widget.board['devices']);
+    final devices = _maps(_b['devices']);
     final List<(String, String)> opts;
     if (dim == 'hub') {
       final hubs = devices.where(_isHub).toList()..sort(_byLabel);
@@ -664,7 +730,13 @@ class _TreeTabState extends State<TreeTab> {
                             height: 8,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              color: status == 'online'
+                              // a ring: Sense can't say whether it is online
+                              border: d['load'] == true
+                                  ? Border.all(color: Brand.offline, width: 1.5)
+                                  : null,
+                              color: d['load'] == true
+                                  ? null
+                                  : status == 'online'
                                   ? Brand.good
                                   : status == 'offline'
                                   ? Brand.fair
@@ -717,7 +789,7 @@ class _TreeTabState extends State<TreeTab> {
   /// What a device is part of, leaving out what its branch already says. A tap
   /// shows everything there.
   List<Widget> _chips(TreeNode n) {
-    final d = n.d!, b = widget.board;
+    final d = n.d!, b = _b;
     bool said(String dim, [String? key]) =>
         !n.ctx && '${n.key}/'.contains(key == null ? '/$dim:' : '/$dim:$key/');
     Widget chip(String text, String dim, String key, {bool own = false, bool guess = false}) =>
@@ -748,6 +820,14 @@ class _TreeTabState extends State<TreeTab> {
     final type = branchesOf(b, d, 'type').first, room = branchesOf(b, d, 'room').first;
     final hub = _viaId(d).isEmpty || n.under ? null : boardDevice(b, _viaId(d));
     return [
+      if (d['unidentified'] == true)
+        Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: Text(
+            'not identified yet',
+            style: TextStyle(fontSize: 11.5, color: Brand.offline),
+          ),
+        ),
       if (n.under && pr.isNotEmpty)
         Padding(
           padding: const EdgeInsets.only(right: 8),
@@ -769,9 +849,47 @@ class _TreeTabState extends State<TreeTab> {
   }
 
   Future<void> _openDevice(Map d) async {
+    if (d['load'] == true) return _showLoad(d);
     if (!widget.canEdit) return showBoardDevice(context, widget.board, d);
     if (await editBoardDevice(context, widget.api, widget.board, d)) widget.onChanged();
   }
+
+  /// An appliance Sense detects has nothing to edit here.
+  Future<void> _showLoad(Map d) => showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    builder: (c) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              boardLabel(d),
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              [
+                '${d['room'] ?? ''}'.isEmpty ? unassigned : '${d['room']}',
+                if ('${d['via']}'.isNotEmpty) 'via ${d['via']}',
+                if (d['unidentified'] == true) 'not identified yet',
+              ].join('  ·  '),
+              style: TextStyle(fontSize: 12.5, color: Brand.offline),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Sense found this appliance from its power use. It is not a networked '
+              'device, so it has no online status and is not in the inventory. Its name '
+              'comes from the Sense app and its room from Home Assistant.',
+              style: TextStyle(fontSize: 13.5, height: 1.4),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 /// A row's share of the tree's lines: the ones passing by, the elbow to this
