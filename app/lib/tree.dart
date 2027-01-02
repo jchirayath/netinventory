@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'api.dart';
 import 'board.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure view logic (unit-tested without a running app) -------------------
 
@@ -380,12 +381,10 @@ class _TreeTabState extends State<TreeTab> {
   final List<TreeView> _back = [];
   final Map<String, bool> _open = {};
   bool? _all; // Expand all / Collapse all, until the view changes
-  final _q = TextEditingController();
   final _scroll = ScrollController();
 
   @override
   void dispose() {
-    _q.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -395,7 +394,6 @@ class _TreeTabState extends State<TreeTab> {
     _v = v;
     _open.clear();
     _all = null;
-    if (_q.text.trim() != v.q.trim()) _q.text = v.q;
     if (_scroll.hasClients) _scroll.jumpTo(0);
   });
 
@@ -403,16 +401,10 @@ class _TreeTabState extends State<TreeTab> {
   Widget build(BuildContext context) {
     final muted = TextStyle(color: Brand.offline);
     if (widget.error != null) {
-      return Center(child: Text('Could not load the tree: ${widget.error}', style: muted));
+      return MessageView('Could not load the tree: ${widget.error}', onRetry: widget.onChanged);
     }
     if (widget.board.isEmpty) {
-      return Center(
-        child: Text(
-          'This agent has no rooms board (update netinventory on it).',
-          textAlign: TextAlign.center,
-          style: muted,
-        ),
-      );
+      return const MessageView('This agent has no rooms board (update netinventory on it).');
     }
     _b = _sense ? withSense(widget.board) : widget.board;
     final (tree, count) = buildTree(_b, _v);
@@ -529,14 +521,9 @@ class _TreeTabState extends State<TreeTab> {
           child: Row(
             children: [
               Expanded(
-                child: TextField(
-                  controller: _q,
-                  style: const TextStyle(fontSize: 13),
-                  decoration: const InputDecoration(
-                    prefixIcon: Icon(Icons.search_rounded, size: 17),
-                    prefixIconConstraints: BoxConstraints(minWidth: 34, minHeight: 30),
-                    hintText: 'Search name, app, hub…',
-                  ),
+                child: SearchField(
+                  text: _v.q,
+                  hint: 'Search name, app, hub…',
                   onChanged: (s) => _go(_v.copy(q: s), remember: false),
                 ),
               ),
@@ -694,7 +681,7 @@ class _TreeTabState extends State<TreeTab> {
         ),
       );
     } else {
-      final d = n.d!, status = '${d['status'] ?? ''}';
+      final d = n.d!;
       final chips = _chips(n);
       body = InkWell(
         onTap: () => _openDevice(d),
@@ -725,24 +712,10 @@ class _TreeTabState extends State<TreeTab> {
                       height: 36,
                       child: Row(
                         children: [
-                          Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              // a ring: Sense can't say whether it is online
-                              border: d['load'] == true
-                                  ? Border.all(color: Brand.offline, width: 1.5)
-                                  : null,
-                              color: d['load'] == true
-                                  ? null
-                                  : status == 'online'
-                                  ? Brand.good
-                                  : status == 'offline'
-                                  ? Brand.fair
-                                  : Brand.offline,
-                            ),
-                          ),
+                          // a ring: Sense can't say whether it is online
+                          d['load'] == true
+                              ? StatusDot(Brand.offline, ring: true)
+                              : StatusDot.of(d['status']),
                           const SizedBox(width: 9),
                           Flexible(
                             child: Text(

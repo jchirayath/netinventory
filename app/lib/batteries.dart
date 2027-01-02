@@ -6,6 +6,7 @@ import 'api.dart';
 import 'edit.dart';
 import 'history.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure view logic (unit-tested without a running app) -------------------
 
@@ -665,15 +666,7 @@ class _BatteriesTabState extends State<BatteriesTab> {
     );
   }
 
-  Widget _kv(String k, String v) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        child: Row(children: [
-          SizedBox(
-              width: 100,
-              child: Text(k, style: TextStyle(color: Brand.offline, fontSize: 12.5))),
-          Expanded(child: Text(v.isEmpty ? '—' : v, style: const TextStyle(fontSize: 13))),
-        ]),
-      );
+  Widget _kv(String k, String v) => KeyValue(k, v, labelWidth: 100);
 
   Widget _levelBar(Map s, {double width = 64}) {
     final p = batteryPct(s);
@@ -705,30 +698,14 @@ class _BatteriesTabState extends State<BatteriesTab> {
   }
 
   Widget _groupHeader(String label, List<Map> items) {
-    final cs = Theme.of(context).colorScheme;
     final id = '$_groupBy:$label';
     final low = lowBatteryCount(items);
-    return InkWell(
+    return GroupHeader(
+      label: label,
+      count: '${items.length} device${items.length == 1 ? '' : 's'}',
+      alert: low > 0 ? '$low low' : null,
+      collapsed: _collapsed.contains(id),
       onTap: () => setState(() => _collapsed.contains(id) ? _collapsed.remove(id) : _collapsed.add(id)),
-      child: Container(
-        color: Brand.surfaceAlt,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        child: Row(children: [
-          Icon(_collapsed.contains(id) ? Icons.chevron_right_rounded : Icons.expand_more_rounded,
-              size: 18),
-          const SizedBox(width: 4),
-          Text(label, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
-          const SizedBox(width: 10),
-          Text('${items.length} device${items.length == 1 ? '' : 's'}',
-              style: TextStyle(fontSize: 12, color: cs.onSurface.withValues(alpha: .55))),
-          if (low > 0) ...[
-            const SizedBox(width: 8),
-            Text('$low low',
-                style: TextStyle(
-                    fontSize: 12, color: Brand.weak, fontWeight: FontWeight.w600)),
-          ],
-        ]),
-      ),
     );
   }
 
@@ -742,11 +719,9 @@ class _BatteriesTabState extends State<BatteriesTab> {
         padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
         child: Row(children: [
           Expanded(
-            child: TextField(
-              decoration: const InputDecoration(
-                  isDense: true,
-                  prefixIcon: Icon(Icons.search_rounded, size: 18),
-                  hintText: 'Search batteries…'),
+            child: SearchField(
+              text: _q,
+              hint: 'Search batteries…',
               onChanged: (v) => setState(() => _q = v),
             ),
           ),
@@ -781,19 +756,11 @@ class _BatteriesTabState extends State<BatteriesTab> {
       const Divider(),
       Expanded(
         child: rows.isEmpty
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(
-                      widget.error != null
-                          ? "Couldn't load batteries (${widget.error}).\nRefresh to try again."
-                          : _devices.isEmpty
-                              ? 'No battery devices yet.\nOn the agent: netinv monitor suggest --apply'
-                              : 'No batteries match',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: Brand.offline, fontSize: 13)),
-                ),
-              )
+            ? widget.error != null
+                ? MessageView("Couldn't load batteries: ${widget.error}", onRetry: widget.onChanged)
+                : MessageView(_devices.isEmpty
+                    ? 'No battery devices yet.\nOn the agent: netinv monitor suggest --apply'
+                    : 'No batteries match')
             : RefreshIndicator(
                 onRefresh: widget.onChanged,
                 child: ListView.separated(
@@ -885,14 +852,6 @@ class _Tag extends StatelessWidget {
   final bool muted;
   const _Tag(this.text, {this.muted = false});
   @override
-  Widget build(BuildContext context) {
-    final c = muted ? Brand.offline : Brand.teal;
-    return Container(
-      margin: const EdgeInsets.only(left: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-      decoration: BoxDecoration(
-          color: c.withValues(alpha: .15), borderRadius: BorderRadius.circular(8)),
-      child: Text(text, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: c)),
-    );
-  }
+  Widget build(BuildContext context) => Padding(
+      padding: const EdgeInsets.only(left: 6), child: Tag(text, muted ? Brand.offline : Brand.teal));
 }

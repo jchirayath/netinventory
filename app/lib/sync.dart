@@ -7,8 +7,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'api.dart';
+import 'edit.dart';
 import 'history.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure helpers (unit-tested) ----------------------------------------------
 
@@ -112,8 +114,9 @@ class _SyncSheetState extends State<_SyncSheet> {
     if (!mounted) return;
     setState(() => _busy = false);
     final ok = r.status == 200 || r.status == 202;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(ok ? (apply ? 'Asked to apply; the result appears below' : 'Asked for a preview; it appears below') : r.error)));
+    say(context, ok
+        ? (apply ? 'Asked to apply; the result appears below' : 'Asked for a preview; it appears below')
+        : 'Not asked: ${explainWrite(r)}');
     if (ok) _load();
   }
 
@@ -121,7 +124,7 @@ class _SyncSheetState extends State<_SyncSheet> {
   Widget build(BuildContext context) {
     final info = _info;
     if (_error != null) {
-      return Padding(padding: const EdgeInsets.all(20), child: Text(_error!, style: TextStyle(color: Brand.weak)));
+      return MessageView(_error!, onRetry: _load);
     }
     if (info == null) return const Center(child: CircularProgressIndicator());
     final apps = (info['apps'] as List? ?? const []).cast<Map>();

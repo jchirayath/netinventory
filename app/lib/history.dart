@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure helpers (unit-tested) ----------------------------------------------
 
@@ -287,12 +288,7 @@ class _DeviceHistoryState extends State<DeviceHistory> {
                       '${'${e['Timestamp']}'.length >= 16 ? '${e['Timestamp']}'.substring(11, 16) : ''}',
               style: const TextStyle(fontSize: 11.5)),
         ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-          decoration:
-              BoxDecoration(color: c.withValues(alpha: .15), borderRadius: BorderRadius.circular(8)),
-          child: Text(label, style: TextStyle(fontSize: 10.5, color: c, fontWeight: FontWeight.w600)),
-        ),
+        Tag(label, c),
         const SizedBox(width: 8),
         Expanded(
             child: Text('${e['IP'] ?? ''}',

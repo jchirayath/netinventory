@@ -64,25 +64,6 @@ void main() {
     });
   });
 
-  group('health', () {
-    final h = [
-      {'source': 'scan', 'label': 'Network scan', 'state': 'ok', 'last_ok': '2026-11-30T17:58:00', 'count': 98},
-      {'source': 'gateway', 'label': 'Gateway', 'state': 'idle', 'last_try': '2026-11-22T10:00:00'},
-      {
-        'source': 'smartthings', 'label': 'SmartThings', 'state': 'failing',
-        'failing_since': '2026-11-29T14:24:00', 'last_ok': '2026-11-28T10:00:00', 'message': '401'
-      },
-    ];
-    test('failing first, then idle; ok left out', () {
-      expect(troubledSources(h).map((x) => x['source']), ['smartthings', 'gateway']);
-    });
-    test('lines', () {
-      expect(healthLine(h[2], now), 'failing since yesterday 14:24 (last worked Nov 28 10:00 (2d ago))');
-      expect(healthLine(h[1], now), 'not read since Nov 22 10:00 (8d ago): its data is old');
-      expect(healthLine(h[0], now), 'OK, today 17:58 · 98 found');
-    });
-  });
-
   test('pairs: carried names and look-alikes', () {
     final p = parsePairs([
       {
@@ -150,7 +131,7 @@ void main() {
     expect(batteryDue({'forecast': {'date': '2026-12-05', 'days': 5}}, '2026-11-30'), isTrue);
   });
 
-  testWidgets('People, health and matches render at phone width', (tester) async {
+  testWidgets('People and matches render at phone width', (tester) async {
     tester.view.physicalSize = const Size(390 * 3, 844 * 3);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -169,10 +150,6 @@ void main() {
         theme: buildTheme(Brightness.dark),
         home: Scaffold(
           body: Column(children: [
-            HealthBanner(health: [
-              {'source': 'gateway', 'label': 'Gateway', 'state': 'failing',
-                'failing_since': '2026-11-29T14:24:00'}
-            ]),
             PairsBanner(
                 api: Api('http://127.0.0.1:1'),
                 pairs: [
@@ -194,7 +171,6 @@ void main() {
           ]),
         ),
       ));
-      expect(find.textContaining('Gateway'), findsOneWidget);
       expect(find.textContaining('1 possible match'), findsOneWidget);
       expect(find.text('Home now: Alex'), findsOneWidget);
       expect(find.text('Add person'), edit ? findsOneWidget : findsNothing);

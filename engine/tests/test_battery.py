@@ -664,7 +664,7 @@ class TestServer(_ServerCase):
         self.start()
         for page in ("/", "/rooms", "/batteries"):
             html = self.get(page)
-            self.assertIn("function apiPost", html, page)
+            self.assertIn("function postJSON", html, page)
             self.assertNotIn("__AUTHJS__", html, page)
             self.assertNotIn("__WRITABLE__", html, page)
             # relative links and reads, so a proxy prefix (/netinv/) keeps working

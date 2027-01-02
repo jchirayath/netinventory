@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure view logic (unit-tested without a running app) -------------------
 
@@ -197,22 +198,6 @@ class _ActivityTabState extends State<ActivityTab> {
     );
   }
 
-  Widget _tag(String text, Color color) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-    decoration: BoxDecoration(
-      color: color.withValues(alpha: .16),
-      borderRadius: BorderRadius.circular(4),
-    ),
-    child: Text(
-      text,
-      style: TextStyle(
-        fontSize: 10.5,
-        color: color,
-        fontWeight: FontWeight.w600,
-      ),
-    ),
-  );
-
   Widget _alerts() {
     if (widget.alerts.isEmpty) {
       return _empty(
@@ -241,7 +226,7 @@ class _ActivityTabState extends State<ActivityTab> {
                 if (a['rssi'] != null) '${a['rssi']} dBm',
               ].join('  ·  '),
             ].where((s) => s.isNotEmpty).join('\n'),
-            trailing: _tag('${a['rule']}', cl('${a['severity']}')),
+            trailing: Tag('${a['rule']}', cl('${a['severity']}')),
           ),
       ],
     );
@@ -286,8 +271,8 @@ class _ActivityTabState extends State<ActivityTab> {
                   'seen ${ago('${m['last_ok']}', now)}',
               ].join('  ·  '),
               trailing: alerting
-                  ? _tag('alert', Brand.weak)
-                  : (!on ? _tag('off', Brand.offline) : null),
+                  ? Tag('alert', Brand.weak)
+                  : (!on ? Tag('off', Brand.offline) : null),
             );
           }(),
       ],

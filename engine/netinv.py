@@ -6725,6 +6725,11 @@ dialog::backdrop{background:rgba(2,6,14,.6)}
 #ed{background:rgba(2,6,14,.6)}
 code{background:var(--surface-2);color:var(--accent-soft)}
 ::selection{background:rgba(45,212,191,.3)}
+#toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:99;max-width:min(560px,92vw);padding:9px 14px;
+ border-radius:8px;border:1px solid var(--line);background:var(--surface-2);color:var(--text);font:13px system-ui;
+ box-shadow:0 6px 24px rgba(0,0,0,.35);cursor:pointer}
+#toast.bad{border-color:var(--weak);color:var(--weak)}#toast[hidden],#stale[hidden]{display:none}
+#stale{margin:0 0 .6rem;padding:6px 12px;border-radius:6px;background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--fair);font:13px system-ui}
 """
 
 # The everyday pages first, then (after a divider) how the data is gathered.
@@ -6754,9 +6759,9 @@ def render_page(page, active, writable=False, ro_note=None):
     # Batteries the tracked devices at or below their low level.
     badge = ("<script>(()=>{const put=(id,n,t)=>{const b=document.getElementById(id);"
              "if(n&&b){b.textContent=n;b.title=t;b.hidden=false}};"
-             "fetch('api/health').then(r=>r.json()).then(H=>{const n=H.filter(h=>h.state=='failing'||h.state=='idle').length;"
+             "getJSON('api/health').then(H=>{const n=H.filter(h=>h.state=='failing'||h.state=='idle').length;"
              "put('navbad',n,n+' data source'+(n>1?'s':'')+' failing or out of date')}).catch(()=>{});"
-             "fetch('api/batteries').then(r=>r.json()).then(B=>{const n=(B.devices||[]).filter(s=>s.tracked&&s.pct!=null&&s.pct<=(s.threshold||20)).length;"
+             "getJSON('api/batteries').then(B=>{const n=(B.devices||[]).filter(s=>s.tracked&&batteryLow(s)).length;"
              "put('navbat',n,n+' batter'+(n>1?'ies':'y')+' low')}).catch(()=>{})})()</script>")
     # which code this copy runs, on every page (Status explains the rest)
     import html as _h
@@ -6765,13 +6770,7 @@ def render_page(page, active, writable=False, ro_note=None):
            f'runs; Status says whether it is the latest">{ver}</a>' if ver else "")
     # Theme: the device's setting, or light / dark picked here (remembered in
     # this browser). Set before the page draws, so it doesn't flash.
-    # poll(f, ms): a page's refresh. Not in a tab nobody is looking at; one
-    # that comes back into view after missing some refreshes at once.
-    theme = ("<script>function poll(f,ms){let at=Date.now();"
-             "const go=()=>{at=Date.now();f()};"
-             "setInterval(()=>{if(!document.hidden)go()},ms);"
-             "document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-at>=ms)go()})}"
-             "</script>"
+    theme = (f"<script>{_SHARED_JS}</script>"
              "<script>(()=>{let t='';try{t=localStorage.getItem('netinv.theme')||''}catch(e){}"
              "if(t)document.documentElement.dataset.theme=t;"
              "const L={'':'theme: system','light':'theme: light','dark':'theme: dark'};"
@@ -6789,7 +6788,6 @@ def render_page(page, active, writable=False, ro_note=None):
             .replace("<title>", icon + "<title>", 1)
             .replace("</style>", "</style>" + header, 1)
             .replace("__WRITABLE__", "true" if writable else "false")
-            .replace("__AUTHJS__", _AUTH_JS + _SEEN_JS)
             .replace("__HISTCSS__", _HISTORY_CSS)
             .replace("__FLAKY__", str(FLAKY_DROPS))
             .replace("__HISTJS__", _HISTORY_JS)
@@ -6819,7 +6817,7 @@ table{border-collapse:collapse;width:100%}
 th,td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
 thead th{background:var(--head);color:var(--text);position:sticky;top:0;cursor:pointer;z-index:2;user-select:none}
 th .ar{font-size:10px;opacity:.95}
-th .pri{font-size:9px;background:var(--surface)fff3d;border-radius:6px;padding:0 4px;margin-left:2px}
+th .pri{font-size:9px;background:var(--warn-bg);border-radius:6px;padding:0 4px;margin-left:2px}
 tr.f th{position:sticky;top:26px;background:var(--surface-2);z-index:1;padding:2px 6px}
 tr.f input,tr.f select{width:100%;min-width:70px;padding:2px 4px;font:12px system-ui;border:1px solid var(--line);border-radius:4px}
 tbody tr:hover{background:var(--hover)}
@@ -6891,7 +6889,6 @@ __THEME__</style>
 <dialog id=hv><div id=hvb></div></dialog>
 <script>
 const WRITABLE=__WRITABLE__;
-__AUTHJS__
 const COLS=[
  {k:'Status',l:'Status',t:'status'},
  {k:'IP',l:'IP',t:'ip'},
@@ -6913,12 +6910,9 @@ const ST={q:'',group:'',sorts:[{k:'IP',dir:1}],filt:{},weak:false,off:false,unna
 let D=[];
 const val=(d,c)=>c.g?c.g(d):(c.k==='signal'?d.rssi:d[c.k]);
 const ipn=ip=>(''+ (ip||'')).split('.').reduce((a,p)=>a*256+(parseInt(p,10)||0),0);
-const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 function sig(d){if(d.rssi==null)return '<span class=dim>—</span>';
  const b={good:'▂▄▆',fair:'▂▄_',weak:'▂__'}[d.signal]||'';
  return `<span class=sig-${d.signal} title="${d.rssi} dBm">${b} ${d.rssi}<span style=font-size:11px> dBm</span></span>`}
-function dot(s){const c=s=='online'?'#34d399':(s=='defunct'?'#64748b':'#fbbf24');
- return `<span class=dot style=background:${c}></span>`}
 function cmp1(a,b,c){
  if(c.t=='ip')return (!a.IP)-(!b.IP)||ipn(a.IP)-ipn(b.IP);
  if(c.t=='num')return (+val(a,c)||0)-(+val(b,c)||0);
@@ -6952,7 +6946,7 @@ function pass(d){
  return true}
 function seen(d){return d.Status=='online'?'now':seenAt(d.last_seen_at||d.LastSeen)}
 function cell(d,c){
- if(c.t=='status')return dot(d.Status)+esc(d.Status)+(d.guest?' <span class=pill title="probably a visitor: unnamed and only seen for a few days">guest</span>':'')+(WRITABLE&&d.Status=='defunct'
+ if(c.t=='status')return statusDot(d.Status)+esc(d.Status)+(d.guest?' <span class=pill title="probably a visitor: unnamed and only seen for a few days">guest</span>':'')+(WRITABLE&&d.Status=='defunct'
   ?` <span class=forget title="forget this device: hide it everywhere until it shows up again" data-mac="${esc(d.MAC)}">forget</span>`:'');
  if(c.t=='sig')return sig(d);
  if(c.t=='mac')return `<span class=pill>${esc(d.MAC)}</span>`;
@@ -6974,18 +6968,17 @@ function renderHead(){
   const pri=(i>=0&&ST.sorts.length>1)?`<span class=pri>${i+1}</span>`:'';
   return `<th data-k="${c.k}">${c.l}${ar}${pri}</th>`}).join('')}
 function buildFilters(){
- const distinct=k=>[...new Set(D.map(d=>''+ (d[k]||'')).filter(Boolean))].sort();
- fr.innerHTML=COLS.map(c=>{
-  if(c.t=='enum'||c.t=='status'){
-   const opts=(c.t=='status'?['online','offline','defunct']:distinct(c.k))
-     .map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('');
-   return `<th><select data-k=${c.k}><option value="">all</option>${opts}</select></th>`}
-  if(c.t=='sig'){const opts=['good','fair','weak','~none']
-    .map(v=>`<option value="${v}">${v=='~none'?'(none)':v}</option>`).join('');
-   return `<th><select data-k=${c.k}><option value="">all</option>${opts}</select></th>`}
-  return `<th><input data-k=${c.k} placeholder="filter"></th>`}).join('');
+ fr.innerHTML=COLS.map(c=>['enum','status','sig'].includes(c.t)?`<th><select data-k=${c.k}></select></th>`
+  :`<th><input data-k=${c.k} placeholder="filter"></th>`).join('');
  fr.querySelectorAll('[data-k]').forEach(el=>el.addEventListener('input',e=>{
   ST.filt[e.target.dataset.k]=e.target.value;renderBody()}))}
+// The lists follow the devices: a new room or vendor shows up in them.
+function syncFilters(){
+ const distinct=k=>[...new Set(D.map(d=>''+ (d[k]||'')).filter(Boolean))].sort();
+ for(const c of COLS){const el=fr.querySelector(`select[data-k="${c.k}"]`);if(!el)continue;
+  const vals=c.t=='status'?['online','offline','defunct']:c.t=='sig'?['good','fair','weak','~none']:distinct(c.k);
+  const got=fillSelect(el,[['','all'],...vals.map(v=>[v,v=='~none'?'(none)':v])],ST.filt[c.k]||'');
+  if(got!=(ST.filt[c.k]||''))ST.filt[c.k]=got}}
 function renderBody(){
  let rows=D.filter(pass).sort(cmp);
  let html='',n=0;
@@ -7022,17 +7015,12 @@ function tog(f){ST[f]=!ST[f];({weak:cw,off:co,unnamed:cu,def:cd,guest:cg})[f].cl
 async function rename(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
  const name=prompt('Device name for '+mac+' (blank to clear):',d.home_name||d.Device||'');
  if(name==null||name===(d.home_name||d.Device||''))return;
- try{const r=await apiPost('/api/name',{mac,name});
-  if(!r.ok){const e=await r.json().catch(()=>({}));alert('Rename failed: '+(e.error||r.status));return}
-  await load()}
- catch(e){alert('Rename failed: '+e)}}
+ if(await attempt('Rename failed','/api/name',{mac,name}))await load()}
 async function forget(mac){const d=D.find(x=>x.MAC==mac);if(!d)return;
  const label=d.Device||d.Hostname||mac;
  if(!confirm(`Forget '${label}' (${mac})?\n\nIt is hidden from every page and report. If it ever shows up on the network again it comes back, with its name.`))return;
- try{const r=await apiPost('/api/forget',{mac});
-  if(!r.ok){const e=await r.json().catch(()=>({}));alert('Forget failed: '+(e.error||r.status));return}
-  D=D.filter(x=>x!==d);shownTotal.total=Math.max(0,shownTotal.total-1);renderBody()}
- catch(e){alert('Forget failed: '+e)}}
+ if(!await attempt('Forget failed','/api/forget',{mac}))return;
+ D=D.filter(x=>x!==d);shownTotal.total=Math.max(0,shownTotal.total-1);renderBody()}
 function reset(){ST.q='';ST.group='';ST.sorts=[{k:'IP',dir:1}];ST.filt={};ST.weak=ST.off=ST.unnamed=ST.def=ST.guest=false;
  ST.collapsed={};q.value='';gb.value='';[cw,co,cu,cd,cg].forEach(c=>c.classList.remove('on'));
  fr.querySelectorAll('[data-k]').forEach(el=>el.value='');render()}
@@ -7063,7 +7051,7 @@ function renderFlaky(){
 const PKEY='netinv.pairs.dismissed';
 function dismissed(){try{return JSON.parse(localStorage.getItem(PKEY)||'[]')}catch(e){return []}}
 const psig=p=>p.macs.slice().sort().join(',');
-async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}catch(e){return}
+async function loadPairs(){let P;try{P=await getJSON('api/pairs')}catch(e){return}
  const no=dismissed();P=P.filter(p=>!no.includes(psig(p)));
  if(!P.length){pairs.hidden=true;return}
  const open=pairs.querySelector('details')?.open;
@@ -7083,21 +7071,17 @@ async function loadPairs(){let P;try{P=await (await fetch('api/pairs')).json()}c
  pairs.querySelectorAll('.pg').forEach(el=>{const p=P[+el.dataset.i];
   if(p.kind=='carried'){el.querySelectorAll('[data-act=confirm],[data-act=undo]').forEach(b=>b.onclick=async()=>{
     b.disabled=true;
-    try{const r=await apiPost('/api/carried',{mac:p.macs[0],action:b.dataset.act});
-     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));b.disabled=false;return}
-     await load();loadPairs()}catch(e){alert('Failed: '+e);b.disabled=false}});return}
+    if(!await attempt('Failed','/api/carried',{mac:p.macs[0],action:b.dataset.act})){b.disabled=false;return}
+    await load();loadPairs()});return}
   el.querySelector('[data-act=no]').onclick=async()=>{
-   if(WRITABLE){try{const r=await apiPost('/api/pair-dismiss',{macs:p.macs});
-     if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));return}}
-    catch(e){alert('Failed: '+e);return}}
+   if(WRITABLE){if(!await attempt('Failed','/api/pair-dismiss',{macs:p.macs}))return}
    else{try{localStorage.setItem(PKEY,JSON.stringify([...dismissed(),psig(p)]))}catch(e){}}
    loadPairs()};
   const b=el.querySelector('[data-act=link]');if(!b)return;
   b.onclick=async()=>{const name=el.querySelector('input').value.trim();if(!name)return;
    b.disabled=true;
-   try{const r=await apiPost('/api/name',{macs:p.macs,name});
-    if(!r.ok){const e=await r.json().catch(()=>({}));alert('Link failed: '+(e.error||r.status));b.disabled=false;return}
-    await load();loadPairs()}catch(e){alert('Link failed: '+e);b.disabled=false}}})}
+   if(!await attempt('Link failed','/api/name',{macs:p.macs,name})){b.disabled=false;return}
+   await load();loadPairs()}})}
 function showDevice(mac){const d=D.find(x=>x.MAC==mac)||{};
  showHistory({title:d.home_name||d.Device||d.Hostname||mac,status:d.Status,device:d.Device||'',board:d.Device||'mac:'+mac,
   meta:[d.home_name&&d.Device&&d.home_name!=d.Device?'on the network: '+d.Device:'',d.room,d.MAC,d.IP,d.Vendor,d.category].filter(Boolean),macs:[mac]})}
@@ -7140,10 +7124,10 @@ function renderMap(){
   cells[i].tabIndex=-1;cells[j].tabIndex=0;cells[j].focus()};
  try{if(!el.dataset.init){el.dataset.init=1;el.open=localStorage.getItem('netinv.amap')=='1';
   el.addEventListener('toggle',()=>{try{localStorage.setItem('netinv.amap',el.open?'1':'0')}catch(e){}})}}catch(e){}}
-async function load(){D=await (await fetch('api/devices')).json();
- const s=await (await fetch('api/summary')).json();shownTotal=s;
- try{ALERTS=new Set((await (await fetch('api/alerts')).json()).map(a=>a.mac))}catch(e){}
- if(!ST.built){buildFilters();ST.built=true}render();renderFlaky();renderMap()}
+const load=live(async last=>{
+ const [d,t,al]=await Promise.all([getJSON('api/devices'),getJSON('api/summary'),getJSON('api/alerts').catch(()=>null)]);
+ if(!last())return;D=d;shownTotal=t;if(al)ALERTS=new Set(al.map(a=>a.mac));
+ if(!ST.built){buildFilters();ST.built=true}syncFilters();render();renderFlaky();renderMap()});
 load().then(()=>{const m=(new URLSearchParams(location.search).get('device')||'').toUpperCase();
  if(m&&D.some(x=>x.MAC==m))showDevice(m)});
 poll(load,15000);loadPairs()</script>"""
@@ -7184,11 +7168,8 @@ __THEME__</style>
 <dialog id=hv><div id=hvb></div></dialog>
 <script>
 const WRITABLE=__WRITABLE__;
-const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-__AUTHJS__
 __HISTJS__
 let P=[],DEV=[];
-const color=s=>s=='online'?'#34d399':(s=='offline'?'#fbbf24':'#64748b');
 function free(){const owned=new Set(P.flatMap(p=>p.devices.map(d=>d.device)));
  const named=[...new Set(DEV.filter(d=>d.Device).map(d=>d.Device))].filter(n=>!owned.has(n));
  const phone=n=>/phone|watch|pixel|galaxy|ipad/i.test(n)?0:1;
@@ -7199,7 +7180,7 @@ function card(p,i){
   `<span class="st ${p.home?'home':'away'}">${p.home?'Home':'Away'}</span>`;
  const since=!p.tracked?'Mark a phone or watch "counts" to see when they come and go.':
   p.since?(p.home?'arrived ':'left ')+seenAt(p.since):'not seen in the last '+p.days+' days';
- const devs=p.devices.map((d,j)=>`<li data-i=${i} data-j=${j}><span class=dot style=background:${color(d.status)}></span>`+
+ const devs=p.devices.map((d,j)=>`<li data-i=${i} data-j=${j}>${statusDot(d.status)}`+
   `<span class=n>${esc(d.device)}</span><span class=w>${d.status=='online'?'now':esc(seenAt(d.last_seen_at))}</span>`+
   (WRITABLE?`<label title="counts for home / away"><input type=checkbox data-act=presence ${d.presence?'checked':''}>counts</label>`+
    `<button class=x data-act=unassign title="not theirs">×</button>`:(d.presence?'<span class=w>· counts</span>':''))+`</li>`).join('');
@@ -7212,9 +7193,7 @@ function render(){
   :home.length?`Home now: ${home.join(', ')}`:`Nobody tracked is home`+(tracked.length?'':' (no phone or watch counts yet)');
  pp.innerHTML=P.map(card).join('')||'<div class=none>People appear here once their devices are assigned.</div>';
  if(WRITABLE){newp.hidden=false;nd.innerHTML=opts()}else ro.hidden=false}
-async function edit(body){try{const r=await apiPost('/api/person',body);
- if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status));return}
- await load()}catch(e){alert('Failed: '+e)}}
+async function edit(body){if(await attempt('Failed','/api/person',body))await load()}
 pp.addEventListener('click',e=>{const a=e.target.closest('[data-act]');
  if(a&&a.dataset.act=='assign'){const sel=pp.querySelector(`select[data-i="${a.dataset.i}"]`);
   if(sel.value)edit({action:'assign',person:P[+a.dataset.i].person,device:sel.value});return}
@@ -7228,7 +7207,8 @@ newp.addEventListener('submit',e=>{e.preventDefault();if(np.value.trim()&&nd.val
  edit({action:'assign',person:np.value.trim(),device:nd.value}).then(()=>{np.value=''})});
 hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 const onDeviceChange=()=>load();
-async function load(){[P,DEV]=await Promise.all([fetch('api/people').then(r=>r.json()),fetch('api/devices').then(r=>r.json())]);render()}
+const load=live(async last=>{const got=await Promise.all([getJSON('api/people'),getJSON('api/devices')]);
+ if(last()){[P,DEV]=got;render()}});
 load();poll(load,60000)</script>"""
 
 
@@ -7266,8 +7246,6 @@ __THEME__</style>
 <div class=grid id=grid></div>
 <script>
 const WRITABLE=__WRITABLE__;
-const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-__AUTHJS__
 let S=null,busy={};
 const GROUPS=[['network','Home network'],['cloud','Integrations'],['people','Presence (for People)'],['system','System']];
 const when=s=>s?seenAt(s):'never';
@@ -7327,13 +7305,11 @@ function render(){
  h+=`<div class=card><h2>Backups</h2>${backups()}</div>`;
  grid.innerHTML=h}
 async function check(src){busy[src]=1;render();
- try{const r=await apiPost('/api/refresh',{source:src});
-  if(!r.ok){const e=await r.json().catch(()=>({}));alert('Failed: '+(e.error||r.status))}}
- catch(e){alert('Failed: '+e)}
+ await attempt('Failed','/api/refresh',{source:src});
  delete busy[src];await load()}
 document.addEventListener('click',e=>{const b=e.target.closest('[data-src]');if(b){check(b.dataset.src);return}
  if(e.target.id=='all')check('*')});
-async function load(){S=await (await fetch('api/status')).json();render()}
+const load=live(async last=>{const got=await getJSON('api/status');if(last()){S=got;render()}});
 load();poll(load,30000)</script>"""
 
 
@@ -7405,8 +7381,6 @@ __THEME__</style>
 <button class="btn pri" id=dsave value=save>Save and test</button></div></form></dialog>
 <script>
 const WRITABLE=__WRITABLE__;
-const esc=s=>(''+(s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-__AUTHJS__
 let S=null,show='all',busy={},cur=null;
 const when=s=>s?seenAt(s):'never';
 const $=id=>document.getElementById(id);
@@ -7501,32 +7475,29 @@ function render(){
  const grp=(t,F)=>{const G=L.filter(F);return G.length?`<h2>${t}</h2><div class=grid>${G.map(card).join('')}</div>`:''};
  $('list').innerHTML=grp('Accounts',s=>s.account&&s.source!='gateway')+grp('Home network and devices',s=>!s.account||s.source=='gateway')||
   '<p class=ab>No source matches.</p>'}
-async function post(path,body){
- const r=await apiPost(path,body);const j=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error(j.error||r.status);return j}
 async function act(src,what,val){
  const s=S.sources.find(x=>x.source==src);
  try{
-  if(what=='on')await post('/api/source-set',{source:src,enabled:true});
-  else if(what=='off')await post('/api/source-set',{source:src,enabled:false});
-  else if(what=='resume')await post('/api/source-set',{source:src,pause:''});
-  else if(what=='pause'){if(!val)return;await post('/api/source-set',{source:src,pause:val})}
+  if(what=='on')await postJSON('/api/source-set',{source:src,enabled:true});
+  else if(what=='off')await postJSON('/api/source-set',{source:src,enabled:false});
+  else if(what=='resume')await postJSON('/api/source-set',{source:src,pause:''});
+  else if(what=='pause'){if(!val)return;await postJSON('/api/source-set',{source:src,pause:val})}
   else if(what=='runs'){if(val==s.runs_on)return;
    const w=s.where.find(x=>x.node==val);
    if(s.account&&w&&w.setup!='ready'&&!confirm(`${s.label} has no account on ${w.label} yet. Move it there anyway? It fails until its account is set up there`+(val=='hub'?' (Copy to the Pi, on the Mac’s own dashboard).':val=='web'?' (Set up here, on the website).':'.')))return render();
-   await post('/api/source-set',{source:src,runs_on:val})}
+   await postJSON('/api/source-set',{source:src,runs_on:val})}
   else if(what=='note'){const n=prompt('Note for '+s.label+' (why it is off, what to fix). Empty clears it.',s.note||'');
-   if(n===null)return;await post('/api/source-set',{source:src,note:n})}
-  else if(what=='check'){busy[src]=1;render();try{await post('/api/refresh',{source:src})}finally{delete busy[src]}}
+   if(n===null)return;await postJSON('/api/source-set',{source:src,note:n})}
+  else if(what=='check'){busy[src]=1;render();try{await postJSON('/api/refresh',{source:src})}finally{delete busy[src]}}
   else if(what=='edit')return openDlg(s);
   else if(what=='copy'){
    if(!confirm(`Store ${s.label}'s account on the Pi too? It goes over the sync's ssh link into the Pi's owner-only credential file.`))return;
-   await post('/api/source-copy',{source:src});
-   alert(`Copied. The Pi shows it as set up within about 10 minutes, once its sources service reports in.`)}
+   await postJSON('/api/source-copy',{source:src});
+   say(`Copied. The Pi shows it as set up within about 10 minutes, once its sources service reports in.`)}
   else if(what=='delete'){const tg=acctTarget(s);
    if(!confirm(`Delete ${s.label}'s account from ${SHORT[tg]}? The stored credentials are removed there and cannot be recovered; other copies keep theirs.`))return;
-   await post('/api/source-delete',{source:src,node:tg})}
- }catch(e){alert(s.label+': '+e.message)}
+   await postJSON('/api/source-delete',{source:src,node:tg})}
+ }catch(e){say(s.label+': '+e.message,true)}
  await load()}
 function openDlg(s){
  const tg=acctTarget(s);cur=Object.assign({},s,{tgt:tg});
@@ -7551,7 +7522,7 @@ $('frm').addEventListener('submit',async e=>{
  e.preventDefault();const fields={};
  for(const i of $('dfields').querySelectorAll('input'))if(i.value.trim())fields[i.name]=i.value;
  $('dsave').disabled=true;$('dmsg').className='';$('dmsg').textContent='Saving and testing…';
- try{const j=await post('/api/source-credentials',{source:cur.source,fields,node:cur.tgt});
+ try{const j=await postJSON('/api/source-credentials',{source:cur.source,fields,node:cur.tgt});
   for(const i of $('dfields').querySelectorAll('input[type=password]'))i.value='';
   if(j.relayed){$('dmsg').className='good';$('dmsg').textContent='Sent. The Pi collects it within about a minute and tries it; this card says when it has, and Status shows whether it works.';await load();return}
   const ok=j.state!='failing';$('dmsg').className=ok?'good':'bad';
@@ -7564,7 +7535,7 @@ document.addEventListener('click',e=>{const b=e.target.closest('button[data-act]
   for(const x of document.querySelectorAll('[data-show]'))x.classList.toggle('on',x==g);render()}});
 document.addEventListener('change',e=>{const s=e.target.closest('select[data-act]');if(s)act(s.dataset.src,s.dataset.act=='pause'?'pause':'runs',s.value)});
 $('q').addEventListener('input',render);
-async function load(){S=await (await fetch('api/sources')).json();if(!$('dlg').open)render()}
+const load=live(async last=>{const got=await getJSON('api/sources');if(last()){S=got;if(!$('dlg').open)render()}});
 load();poll(load,30000)</script>"""
 
 
@@ -7657,12 +7628,12 @@ function render(md){
  flush();return frag}
 async function load(){
  let idx=[];
- try{idx=await (await fetch('api/help')).json()}catch(e){}
+ try{idx=await getJSON('api/help')}catch(e){}
  if(!idx.length){$('doc').textContent='No help pages on this copy.';return}
  const want=new URLSearchParams(location.search).get('doc');
  const cur=idx.find(d=>d.id==want)||idx[0];
  $('docs').replaceChildren(...idx.map(d=>h('a',{href:'?doc='+d.id,class:d.id==cur.id?'on':null},d.title)));
- try{const d=await (await fetch('api/help/'+encodeURIComponent(cur.id))).json();
+ try{const d=await getJSON('api/help/'+encodeURIComponent(cur.id));
   $('doc').className='';$('doc').replaceChildren(render(d.markdown||''));
   if(location.hash){const el=document.getElementById(decodeURIComponent(location.hash.slice(1)));if(el)el.scrollIntoView()}}
  catch(e){$('doc').textContent='This help page could not be loaded.'}}
@@ -7691,9 +7662,7 @@ copy that holds each app's account. <b>Preview</b> first: it lists every change 
 <div class=card><b>Latest</b><div id=list class=mut>loading…</div></div>
 <script>
 const WRITABLE=__WRITABLE__;
-__AUTHJS__
 const $=id=>document.getElementById(id);
-const esc=s=>(''+(s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 let S=null,busy=false;
 function form(){
  const a=S.apps.find(x=>x.app==$('app')?.value)||S.apps[0];
@@ -7720,12 +7689,10 @@ async function ask(apply){
  const app=$('app').value,mode=$('mode').value,a=S.apps.find(x=>x.app==app);
  if(apply&&!confirm(`Apply to ${a.label} now? This changes the app: ${$('mode').selectedOptions[0].text.toLowerCase()}. Preview first if you haven't.`))return;
  busy=true;
- try{const r=await apiPost('/api/push',{app,mode,apply,device:$('dev').value,create_areas:!!$('ca')?.checked});
-  const j=await r.json().catch(()=>({}));if(!r.ok&&r.status!=202)alert('Not asked: '+(j.error||r.status))}
- catch(e){alert('Not asked: '+e.message)}
+ await attempt('Not asked','/api/push',{app,mode,apply,device:$('dev').value,create_areas:!!$('ca')?.checked});
  busy=false;load()}
 document.addEventListener('click',e=>{if(e.target.id=='pv')ask(false);if(e.target.id=='ap')ask(true)});
-async function load(){S=await (await fetch('api/push')).json();if(!$('app'))form();list()}
+const load=live(async last=>{const got=await getJSON('api/push');if(last()){S=got;if(!$('app'))form();list()}});
 load();poll(load,10000)</script>"""
 
 # Room board: drag a device onto a room (or right-click > Move to) to set its
@@ -7744,7 +7711,7 @@ h1{font-size:1.2rem;margin:.2rem 0}
 .spacer{flex:1}
 .btn{border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--surface);cursor:pointer;
  font:13px system-ui;color:inherit;text-decoration:none}
-.ro{background:var(--surface)4e5;border:1px solid var(--warn-line);border-radius:6px;padding:6px 10px;margin-bottom:.7rem}
+.ro{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:6px;padding:6px 10px;margin-bottom:.7rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;align-items:start}
 .room{border:1px solid var(--line);border-radius:8px;background:var(--surface);min-height:90px}
 .room h2{font-size:13px;margin:0;padding:6px 10px;background:var(--head);color:var(--text);
@@ -7767,7 +7734,7 @@ h1{font-size:1.2rem;margin:.2rem 0}
  white-space:normal}
 .dev .ty{font-size:11px;color:var(--muted);background:var(--surface-2);border-radius:8px;padding:0 6px;
  align-self:flex-start;white-space:nowrap}
-.dev .ty.todo{color:var(--fair);background:var(--surface)4e5;border:1px dashed var(--warn-line)}
+.dev .ty.todo{color:var(--fair);background:var(--warn-bg);border:1px dashed var(--warn-line)}
 .dev .ty[title]{cursor:pointer}.dev .ty[title]:hover{outline:1px solid var(--accent)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;flex:none}
 .empty{color:var(--faint);padding:4px 4px 8px}
@@ -7816,7 +7783,6 @@ __THEME__</style>
   <button class="btn pri" id=add type=submit>+ Room</button>
  </form>
 </div>
-<div id=msg class=ro style=display:none></div>
 <div class=grid id=g></div>
 <div id=menu></div>
 <dialog id=hv><div id=hvb></div></dialog>
@@ -7855,21 +7821,14 @@ const passF=d=>(F.room=='*'||(F.room?d.room==F.room:!B.rooms.includes(d.room)))
 const IP4=/^\\d{1,3}(\\.\\d{1,3}){3}$/;
 // A device managed on its own web page (portal "local") links to its IP.
 const localUrl=d=>{const a=appOf(d.app);return a&&a.portal=='local'&&IP4.test(d.ip||'')?'http://'+d.ip:''};
-function fillSelect(sel,key,opts){
- // Rebuild only when the choices change, so the 15 s refresh never closes an open list.
- const sig=JSON.stringify(opts);if(sel.dataset.sig!=sig){sel.dataset.sig=sig;
-  sel.innerHTML=opts.map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join('')}
- if(!opts.some(([v])=>v==F[key]))F[key]='*';
- sel.value=F[key];sel.classList.toggle('on',F[key]!='*')}
+function pick(sel,key,opts){F[key]=fillSelect(sel,opts,F[key]);sel.classList.toggle('on',F[key]!='*')}
 function syncFilters(){
- fillSelect(froom,'room',[['*','All rooms'],['','Unassigned'],...B.rooms.map(r=>[r,r])]);
- fillSelect(ftype,'type',[['*','All types'],['TODO','No type'],...B.types.map(t=>[t,tyLabel(t)])]);
- fillSelect(fapp,'app',[['*','All apps'],['','No app'],...B.apps.map(a=>[a.key,a.label])]);
+ pick(froom,'room',[['*','All rooms'],['','Unassigned'],...B.rooms.map(r=>[r,r])]);
+ pick(ftype,'type',[['*','All types'],['TODO','No type'],...B.types.map(t=>[t,tyLabel(t)])]);
+ pick(fapp,'app',[['*','All apps'],['','No app'],...B.apps.map(a=>[a.key,a.label])]);
  fclear.style.display=filtering()?'':'none'}
-const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const label=d=>d.name||d.device||d.seen_as||d.vendor||'Unknown device';
 const prLabel=k=>((B.protocols||[]).find(p=>p.key==k)||{}).label||k;
-const color=s=>s=='online'?'#34d399':(s=='offline'?'#fbbf24':'#64748b');
 function card(d,col){
  const todo=!d.type||d.type=='TODO';
  // The type badge is the type picker: click it to set the type.
@@ -7896,7 +7855,7 @@ function card(d,col){
  const an=Object.entries(d.apps||{}).filter(([p,n])=>n.toLowerCase()!=label(d).toLowerCase());
  const app=an.length?`<span class=app>${an.map(([p,n])=>`${esc(p)}: ${esc(n)}`).join(' · ')}</span>`:'';
  return `<div class="dev${d.unnamed?' unnamed':''}" draggable=${canDrag()} data-id="${esc(d.id)}" title="${esc(tip)}">`+
-  `<span class=dot style=background:${color(d.status)}></span>`+
+  `${statusDot(d.status)}`+
   `<span class=nm>${esc(label(d))}${guess}${sub}${app}${net}</span>${open}${ty}</div>`}
 // An app column's header links to the app's management portal.
 function portalLink(c){const a=mode()=='app'&&appOf(c);if(!a||!a.portal)return '';
@@ -7928,27 +7887,22 @@ function render(){
  byapp.classList.toggle('on',mode()=='app');
  addf.style.display=WRITABLE?'flex':'none';
  newroom.placeholder='new '+mode()+' name';add.textContent='+ '+{room:'Room',type:'Type',app:'App'}[mode()]}
-__AUTHJS__
 __HISTJS__
-async function post(path,body){
- const r=await apiPost(path,body);
- const j=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error(j.error||r.status);return j}
 async function move(id,room){
  const d=B.devices.find(x=>x.id==id);if(!d||d.room==room)return;
  if(d.unnamed){say('Name this device first; it moves to '+(room||'Unassigned')+' once named.');
   startRename(id,nid=>move(nid,room));return}
  const was=d.room;d.room=room;render();
- try{await post('/api/room',{id,room})}
- catch(e){d.room=was;render();say('Move failed: '+e.message)}}
+ try{await postJSON('/api/room',{id,room})}
+ catch(e){d.room=was;render();say('Move failed: '+e.message,true)}}
 async function retype(id,type){
  const d=B.devices.find(x=>x.id==id);if(!d)return;
  const t=type=='TODO'?'':type;if((d.type||'TODO')==(t||'TODO'))return;
  if(d.unnamed){say('Name this device first; its type is set once named.');
   startRename(id,nid=>retype(nid,type));return}
  const was=d.type;d.type=t||'TODO';render();
- try{await post('/api/type',{id,type:t})}
- catch(e){d.type=was;render();say('Type change failed: '+e.message)}}
+ try{await postJSON('/api/type',{id,type:t})}
+ catch(e){d.type=was;render();say('Type change failed: '+e.message,true)}}
 // Set the app a device belongs to ('' = No app, kept as "none" so nothing is guessed).
 async function reapp(id,app){
  const d=B.devices.find(x=>x.id==id);if(!d)return;if(d.app==app&&d.app_set)return;
@@ -7958,13 +7912,13 @@ async function reapp(id,app){
  // Columns from reporting apps stay; only its own app moves.
  const rep=d.in_apps.filter(k=>k!=d.app);
  Object.assign(d,{app,app_set:true,in_apps:[...new Set([app,...rep].filter(Boolean))]});render();
- try{await post('/api/app',{id,app:app||'none'})}
- catch(e){Object.assign(d,was);render();say('App change failed: '+e.message)}}
+ try{await postJSON('/api/app',{id,app:app||'none'})}
+ catch(e){Object.assign(d,was);render();say('App change failed: '+e.message,true)}}
 async function remove(id){
  const d=B.devices.find(x=>x.id==id);if(!d)return;
- try{await post('/api/delete',{id});B.devices=B.devices.filter(x=>x!==d);render();
+ try{await postJSON('/api/delete',{id});B.devices=B.devices.filter(x=>x!==d);render();
   say(`Deleted '${label(d)}'.`)}
- catch(e){say('Delete failed: '+e.message)}}
+ catch(e){say('Delete failed: '+e.message,true)}}
 let dragId=null;
 g.addEventListener('dragstart',e=>{const el=e.target.closest('.dev');if(!el)return;
  dragId=el.dataset.id;e.dataTransfer.setData('text/plain',dragId);e.dataTransfer.effectAllowed='move'});
@@ -7991,12 +7945,12 @@ const ownCount=(k,c)=>B.devices.filter(owns(k,c)).length;
 const n_=(n,w)=>`${n} ${w}${n==1?'':'s'}`;
 async function deleteCat(k,c,to){
  const name=k=='app'?appLabel(c):k=='type'?tyLabel(c):c;
- try{const j=k=='room'?await post('/api/room-delete',{room:c,to})
-   :k=='type'?await post('/api/type-delete',{type:c,to}):await post('/api/app-delete',{key:c});
+ try{const j=k=='room'?await postJSON('/api/room-delete',{room:c,to})
+   :k=='type'?await postJSON('/api/type-delete',{type:c,to}):await postJSON('/api/app-delete',{key:c});
   say(`Deleted ${k} '${name}'`+(!j.moved?'.':k=='app'?`; ${n_(j.moved,'device')} went back to a guess.`
    :`; ${n_(j.moved,'device')} moved to ${to?(k=='type'?tyLabel(to):to):(k=='type'?'TODO':'Unassigned')}.`));
   await load(true)}
- catch(e){say(`Delete ${k} failed: `+e.message)}}
+ catch(e){say(`Delete ${k} failed: `+e.message,true)}}
 // The edit form, for a new category (c '') or an existing one.
 function field(id,lbl,val,hint,max){return `<label for=${id}>${lbl}</label><input type=text id=${id} `+
  `value="${esc(val||'')}" maxlength=${max||40}>`+(hint?`<div class=hint>${hint}</div>`:'')}
@@ -8032,19 +7986,19 @@ edf.addEventListener('submit',async e=>{e.preventDefault();
  const name=v('e_name');if(!name){ede.textContent='A name is required.';return}
  try{let msg;
   if(k=='room'){let room=c,aliases=v('e_alias');
-   if(!c){room=(await post('/api/room-add',{room:name})).room;msg=`Added room '${room}'.`}
-   else if(name!=c){room=(await post('/api/room-rename',{room:c,name})).room;
+   if(!c){room=(await postJSON('/api/room-add',{room:name})).room;msg=`Added room '${room}'.`}
+   else if(name!=c){room=(await postJSON('/api/room-rename',{room:c,name})).room;
     // The rename keeps the old name as an alias; the form's list must too.
     if(room.toLowerCase()!=c.toLowerCase()&&!aliases.toLowerCase().split(',').map(x=>x.trim()).includes(c.toLowerCase()))
      aliases=aliases?aliases+', '+c:c;
     msg=`Renamed '${c}' to '${room}'; '${c}' is kept as an alias.`}
-   await post('/api/room-edit',{room,floor:v('e_floor'),aliases});msg=msg||`Saved room '${room}'.`}
+   await postJSON('/api/room-edit',{room,floor:v('e_floor'),aliases});msg=msg||`Saved room '${room}'.`}
   else if(k=='type'){const infra=document.getElementById('e_infra').checked;
-   const j=c?await post('/api/type-edit',{type:c,name,infra}):await post('/api/type-add',{name,infra});
+   const j=c?await postJSON('/api/type-edit',{type:c,name,infra}):await postJSON('/api/type-add',{name,infra});
    msg=c?`Saved type '${tyLabel(j.type)}'`+(j.moved&&j.type!=c?`; ${n_(j.moved,'device')} follow it.`:'.')
     :`Added type '${tyLabel(j.type)}'.`}
   else{const body={label:name,portal:v('e_portal'),match:v('e_match')};
-   const j=c?await post('/api/app-edit',{key:c,...body}):await post('/api/app-add',body);
+   const j=c?await postJSON('/api/app-edit',{key:c,...body}):await postJSON('/api/app-add',body);
    msg=c?`Saved app '${name}'.`:`Added app '${name}' (key ${j.key}).`}
   ed.style.display='none';editing=false;await load(true);say(msg)}
  catch(err){ede.textContent=err.message}});
@@ -8136,29 +8090,25 @@ function startRename(id,then){const d=B.devices.find(x=>x.id==id);
  const finish=async save=>{if(done)return;done=true;const name=inp.value.trim();
   if(!save||!name||name==label(d)&&!d.unnamed){editing=false;render();return}
   let ok=false;
-  try{const j=await post('/api/rename',{id,name});
+  try{const j=await postJSON('/api/rename',{id,name});
    Object.assign(d,{id:j.id,name:j.name,device:d.device||d.unnamed?j.name:d.device,unnamed:false});ok=true;
    if(j.warnings.length)say(`Renamed to '${j.name}'. Not to the naming standard yet: `+j.warnings.join('; '))}
-  catch(e){say('Rename failed: '+e.message)}
+  catch(e){say('Rename failed: '+e.message,true)}
   editing=false;render();if(ok&&then)then(d.id)};
  inp.addEventListener('keydown',e=>{if(e.key=='Enter')finish(true);if(e.key=='Escape')finish(false)});
  inp.addEventListener('blur',()=>finish(false))}
 document.addEventListener('click',e=>{if(!menu.contains(e.target))menu.style.display='none'});
 document.addEventListener('keydown',e=>{if(e.key=='Escape')menu.style.display='none'});
-// Inline input and message, not prompt()/alert(): embedded browsers (e.g. VS
-// Code's Simple Browser) silently block those dialogs.
-let msgT;function say(t){msg.textContent=t;msg.style.display='block';
- clearTimeout(msgT);msgT=setTimeout(()=>msg.style.display='none',6000)}
 // The bar's add box adds to the current tab: a room or a type straight away,
 // an app through the edit form (it wants a portal and a match too).
 addf.addEventListener('submit',async e=>{e.preventDefault();const name=newroom.value.trim(),k=mode();
  if(!name){newroom.focus();return}
  if(k=='app'){newroom.value='';openEditor('app','',name);return}
- try{if(k=='room'){const j=await post('/api/room-add',{room:name});
+ try{if(k=='room'){const j=await postJSON('/api/room-add',{room:name});
     say(B.rooms.includes(j.room)?`'${j.room}' already exists`:`Added room '${j.room}'.`)}
-  else{const j=await post('/api/type-add',{name});say(`Added type '${tyLabel(j.type)}'.`)}
+  else{const j=await postJSON('/api/type-add',{name});say(`Added type '${tyLabel(j.type)}'.`)}
   newroom.value='';await load(true)}
- catch(e){say(`Add ${k} failed: `+e.message)}});
+ catch(e){say(`Add ${k} failed: `+e.message,true)}});
 q.addEventListener('input',()=>{Q=q.value.toLowerCase();render()});
 [[froom,'room'],[ftype,'type'],[fapp,'app']].forEach(([s,k])=>s.addEventListener('change',()=>{
  F[k]=s.value;saveF();render()}));
@@ -8166,10 +8116,12 @@ fclear.addEventListener('click',()=>{F.room=F.type=F.app='*';saveF();Q='';q.valu
 if(!WRITABLE){ro.style.display='block';addf.style.display='none'}
 addEventListener('hashchange',render);
 // The 15 s refresh waits while something is being dragged, edited or picked;
-// load(true) is a save asking for the new state now.
+// load(true) is a save asking for the new state now. Asked again when the
+// answer is in: a rename may have begun meanwhile, and drawing would end it.
 const onDeviceChange=()=>load(true);
-async function load(force){if(!force&&(dragId!=null||editing||menu.style.display=='block'))return;
- B=await (await fetch('api/board')).json();render()}
+const inUse=()=>dragId!=null||editing||menu.style.display=='block';
+const fetchBoard=live(async last=>{const got=await getJSON('api/board');if(last()&&!inUse()){B=got;render()}});
+async function load(force){if(force||!inUse())await fetchBoard()}
 load();poll(load,15000)</script>"""
 
 
@@ -8388,7 +8340,7 @@ def _lan_ip():
 # also work under a reverse proxy's prefix (homehub serves them at /netinv/).
 # Who may edit is the server's call (can_edit): a refusal comes back as a 403
 # with its reason, which each page shows like any other error.
-# Shared by the pages (injected with __AUTHJS__): a last-seen timestamp
+# Shared by the pages (_SHARED_JS): a last-seen timestamp
 # ('YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM:SS') as "today 10:12", "yesterday 23:15"
 # or "Nov 27 23:15 (3d ago)".
 # Tree: the board's devices as a tree, branching by room, app, type or hub.
@@ -8546,9 +8498,7 @@ __THEME__</style>
 <dialog id=hv><div id=hvb></div></dialog>
 <script>
 const WRITABLE=__WRITABLE__;
-const esc=s=>(''+(s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const $=id=>document.getElementById(id);
-__AUTHJS__
 __HISTJS__
 __TREEJS__
 // ---- the view: its whole state is in the address, so any view can be
@@ -8574,9 +8524,7 @@ function isOpen(n,depth,few){if(n.kind=='root')return true;
  return n.kind=='dev'?n.kids.length<=12||few:depth>1||few}
 function pick(sel,key,opts){const cur=S.F[key];
  if(!opts.some(([v])=>v==cur))opts.push([cur,cur]);
- const sig=JSON.stringify(opts);if(sel.dataset.sig!=sig){sel.dataset.sig=sig;
-  sel.innerHTML=opts.map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join('')}
- sel.value=cur;sel.classList.toggle('on',cur!='*')}
+ fillSelect(sel,opts,cur);sel.classList.toggle('on',cur!='*')}
 function controls(){
  document.querySelectorAll('#by .btn').forEach(b=>{const on=b.dataset.by==S.by;
   b.classList.toggle('on',on);b.setAttribute('aria-pressed',on)});
@@ -8591,7 +8539,6 @@ function controls(){
  $('then').value=S.then==S.by?'':S.then;
  $('sl').hidden=!(board.sense||[]).length;$('sense').checked=S.sense;
  $('clr').hidden=!filtering()}
-const dotc=s=>s=='online'?'#34d399':s=='offline'?'#fbbf24':'#64748b';
 function devHtml(n,isO){const d=n.d;
  const shows=k=>n.key.includes('/'+k+':');          // already said by the branch it is on
  const tags=[];
@@ -8610,7 +8557,7 @@ function devHtml(n,isO){const d=n.d;
   tag('hub',d.via_id,'via '+nm,'','Click for everything through '+nm)}
  const car=n.kids.length?`<button class=car data-tg aria-expanded=${isO} aria-label="${n.kids.length} connected to ${esc(label(d))}">${isO?'▾':'▸'}</button>`:'<span class=car></span>';
  return `${car}${d.load?'<span class="dot load" title="found by Sense from its power use; not a networked device"></span>'
-   :`<span class=dot style="background:${dotc(d.status)}" title="${esc(d.status||'status unknown')}"></span>`}`+
+   :`${statusDot(d.status,d.status||'status unknown')}`}`+
   `<button class=nm data-dev title="${esc([label(d),d.seen_as,d.ip,...(d.macs||[])].filter(Boolean).join(' · '))}">${esc(label(d))}</button>`+
   (n.kids.length?`<span class=ct title="connected through it">⇄ ${n.kids.length}</span>`:'')+`<span class=tags>${tags.join('')}</span>`}
 function groupHtml(n,isO){
@@ -8691,13 +8638,64 @@ $('xall').onclick=()=>{open=new Map();all=true;render()};
 $('call').onclick=()=>{open=new Map();all=false;render()};
 let lastW=innerWidth;addEventListener('resize',()=>{if(innerWidth!=lastW){lastW=innerWidth;render()}});
 const onDeviceChange=()=>load();
-async function load(){
- try{const r=await fetch('api/board');if(!r.ok)throw r.status;const txt=await r.text();
-  if(txt!=raw){raw=txt;board=JSON.parse(txt);render()}}
- catch(e){if(!board)$('sum').textContent='The device list could not be loaded; retrying.'}}
+const load=live(async last=>{const txt=await getText('api/board');
+ if(last()&&txt!=raw){board=JSON.parse(txt);raw=txt;render()}});
 readUrl();load();poll(load,15000)</script>"""
 
-_SEEN_JS = """
+# On every page, before its own script (render_page puts it in): the helpers
+# the pages share, so that each says and shows the same thing.
+_SHARED_JS = r"""function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+// A device's status: online, offline, or grey for gone (defunct) and unknown.
+const statusColor=s=>s=='online'?'var(--good)':s=='offline'?'var(--fair)':'var(--faint)';
+const statusDot=(s,tip)=>`<span class=dot style="background:${statusColor(s)}"${tip?` title="${esc(tip)}"`:''}></span>`;
+// At or below its alert level, or silent for so long that it has likely run out.
+const batteryLow=s=>!!s.possibly_dead||(s.pct!=null&&s.pct<=(s.threshold||20));
+// Reads and writes of the API. Paths are relative, so the pages also work
+// under a reverse proxy's prefix. Both throw an Error that says why, in the
+// server's own words when it gave any (a 403's reason, for one).
+async function getText(path){let r;
+ try{r=await fetch(path)}catch(e){throw new Error('no answer: the server is away, or your sign-in has expired')}
+ if(!r.ok)throw new Error('the server answered '+r.status);return r.text()}
+async function getJSON(path){const t=await getText(path);
+ try{return JSON.parse(t)}catch(e){throw new Error('the answer made no sense; your sign-in may have expired')}}
+async function postJSON(path,body){let r;
+ try{r=await fetch(path.replace(/^\//,''),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
+ catch(e){throw new Error('no answer: the server is away, or your sign-in has expired')}
+ const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'the server answered '+r.status);return j}
+// A message over the page (or over the open dialog): news goes by itself, a
+// failure stays until it is clicked. Not alert(), which embedded browsers
+// block without a word.
+let sayT;function say(text,bad){let e=document.getElementById('toast');
+ if(!e){e=document.createElement('div');e.id='toast';e.title='click to close';e.onclick=()=>{e.hidden=true}}
+ (document.querySelector('dialog[open]')||document.body).append(e);
+ e.setAttribute('role',bad?'alert':'status');e.className=bad?'bad':'';e.textContent=text;e.hidden=!text;
+ clearTimeout(sayT);if(!bad)sayT=setTimeout(()=>{e.hidden=true},6000)}
+// A write that reports its own failure: its answer, or null.
+async function attempt(what,path,body){
+ try{return await postJSON(path,body)}catch(e){say(what+': '+e.message,true);return null}}
+// live(f): a page's refresh. f(last) fetches and draws; last() is false once
+// a newer refresh has begun, and then its answer is old news. A failure is a
+// line under the header that says since when the page is out of date.
+function live(f){let n=0,ok=null;
+ return async()=>{const me=++n,last=()=>me==n;
+  try{await f(last);if(last()){ok=new Date();stale('')}}
+  catch(e){console.error(e);if(last())stale("Couldn't refresh: "+e.message+'.'+
+   (ok?' Showing '+ok.toTimeString().slice(0,5)+'.':''))}}}
+function stale(text){let e=document.getElementById('stale');
+ if(!e){if(!text)return;e=document.createElement('div');e.id='stale';e.setAttribute('role','status');
+  document.querySelector('header.top').after(e)}
+ e.hidden=!text;if(text){e.textContent=text+' ';const a=document.createElement('a');
+  a.href=location.href;a.textContent='Reload the page';a.onclick=ev=>{ev.preventDefault();location.reload()};e.append(a)}}
+// poll(f, ms): refresh while somebody is looking. A tab that comes back into
+// view after missing some refreshes at once.
+function poll(f,ms){let at=Date.now();const go=()=>{at=Date.now();f()};
+ setInterval(()=>{if(!document.hidden)go()},ms);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-at>=ms)go()})}
+// A select's options ([value, label]), rebuilt only when they changed, with
+// the choice kept; one that is gone falls back to the first.
+function fillSelect(sel,opts,val){const html=opts.map(([v,t])=>`<option value="${esc(v)}">${esc(t)}</option>`).join('');
+ const was=val??sel.value;if(sel.dataset.h!==html){sel.innerHTML=html;sel.dataset.h=html}
+ sel.value=was;if(sel.selectedIndex<0)sel.selectedIndex=0;return sel.value}
 function seenAt(s){if(!s)return '';
  const t=new Date(s.length>10?s:s+'T00:00:00'),n=new Date();
  const day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()).getTime();
@@ -8796,13 +8794,12 @@ function eventsTable(h){
   return `<tr><td>${esc(t?dlabel(t)+' '+hm(t):e.Timestamp)}</td><td><span class="evk ${k}">${esc(l)}</span></td>`+
    `<td>${esc(e.IP||'')}</td><td style=color:var(--muted)>${esc(extra)}</td></tr>`}).join('');
  return `<div class=wrap><table><thead><tr><th>When</th><th>Event</th><th>IP</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`}
-const hvDot=s=>`<span class=dot style="background:${s=='online'?'#34d399':(s=='defunct'?'#64748b':'#fbbf24')}"></span>`;
 // One device in the #hv dialog: its details, then the online history of one
 // of its MACs (chips switch between a wired and a Wi-Fi MAC).
 // info: {title, status, meta:[..], facts:[[label, value]..], macs:[..], mac, nomac}
 async function showHistory(info,mac){
  const macs=info.macs||[];mac=mac||info.mac||macs[0]||'';
- const head=`<div class=hd><div class=t><b>${hvDot(info.status)}${esc(info.title)}</b>`+
+ const head=`<div class=hd><div class=t><b>${statusDot(info.status)}${esc(info.title)}</b>`+
   `<div class=meta>${esc((info.meta||[]).filter(Boolean).join(' · '))}</div></div>`+
   `<button class=x id=hvx aria-label=close>&times;</button></div>`;
  const facts=(info.facts||[]).filter(f=>f[1]).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
@@ -8817,12 +8814,14 @@ async function showHistory(info,mac){
  hvb.querySelectorAll('.macs .mc').forEach(c=>c.onclick=()=>showHistory(info,c.dataset.mac));
  if(info.board)deviceEditor(info);
  if(info.device)ownerPicker(info);
- if(!mac){if(info.title)fetch('api/ha-device?name='+encodeURIComponent(info.device||info.title))
-  .then(r=>r.ok?r.json():{}).then(j=>haBlock(j.ha)).catch(()=>{});return}
+ // this dialog's own place for it: another device may be open by the time it answers
+ const hbox=document.getElementById('hvha');
+ if(!mac){if(info.title)getJSON('api/ha-device?name='+encodeURIComponent(info.device||info.title))
+  .then(j=>haBlock(j.ha,hbox)).catch(()=>{});return}
  const box=document.getElementById('hvh');
- let h;try{const r=await fetch('api/history?mac='+encodeURIComponent(mac));if(!r.ok)throw r.status;h=await r.json()}
+ let h;try{h=await getJSON('api/history?mac='+encodeURIComponent(mac))}
  catch(e){box.innerHTML='<div class=none>History is kept on the home dashboard; it isn’t in this copy.</div>';return}
- haBlock(h.ha);
+ haBlock(h.ha,hbox);
  const st=h.stats;
  const tiles=[['Online, '+h.days+' days',st.online_pct+'%'],['Visits',st.visits],
   ['Typical visit',dur(st.median_visit_s==null?null:st.median_visit_s*1000)],
@@ -8836,7 +8835,7 @@ async function showHistory(info,mac){
 // What Home Assistant knows about it: maker, model, firmware, the hub it is
 // reached through, and whether HA can reach it now (the only online signal
 // for a Zigbee, Bluetooth or cloud device with no network address).
-function haBlock(d){const box=document.getElementById('hvha');if(!box||!d)return;
+function haBlock(d,box){if(!box||!d)return;
  const reach=d.available?'reachable':`<span class=haoff>unavailable</span>${d.changed?' since '+esc(seenAt(d.changed)||d.changed.slice(0,16)):''}`;
  const rows=[['Maker / model',[d.manufacturer,d.model].filter(Boolean).map(esc).join(' · ')],
   ['Firmware',esc([d.firmware,d.hardware&&'hw '+d.hardware].filter(Boolean).join(' · '))],
@@ -8862,8 +8861,8 @@ function viaOptions(G,d){const lbl=x=>x.name||x.device;
  if(net.length){out.push([null,null,'Other devices']);net.forEach(x=>out.push([x.device,name(x.id)]));out.push([null])}
  return out}
 // Its name, room, type and app (the Rooms board's own calls): editors change them here.
-async function deviceEditor(info){const box=document.getElementById('hved');if(!box)return;
- let G;try{const r=await fetch('api/board');if(!r.ok)throw r.status;G=await r.json()}catch(e){box.remove();return}
+async function deviceEditor(info,note){const box=document.getElementById('hved');if(!box)return;
+ let G;try{G=await getJSON('api/board')}catch(e){box.remove();return}
  const d=G.devices.find(x=>x.id==info.board);if(!d){box.remove();return}
  const tyl=t=>(!t||t=='TODO')?'TODO':t.replace(/_/g,' '),apps=G.apps||[];
  const appl=k=>k?((apps.find(a=>a.key==k)||{}).label||k):'No app';
@@ -8875,7 +8874,7 @@ async function deviceEditor(info){const box=document.getElementById('hved');if(!
  const devLink=(id,txt)=>`<a href=# data-open="${esc(id)}">${esc(txt)}</a>`;
  const viaTxt=d.via?(d.via_id?devLink(d.via_id,d.via):esc(d.via))+(d.protocol?' · '+esc(prl(d.protocol)):''):'';
  const isHub=(d.linked||[]).length||(G.hubs||[]).includes(d.id);
- const conn=(d.linked||[]).map(x=>`<div>${hvDot(x.status)}${devLink(x.id,x.name)}`+
+ const conn=(d.linked||[]).map(x=>`<div>${statusDot(x.status)}${devLink(x.id,x.name)}`+
   `<span class=dim>${[x.protocol?prl(x.protocol):'',x.own_mac?'own MAC':'no MAC'].filter(Boolean).map(t=>' · '+esc(t)).join('')}</span></div>`).join('');
  const addForm=WRITABLE&&d.device&&!d.unnamed?`<div class=lkadd><input data-f=lkname maxlength=30 placeholder="add a device with no MAC (name)"> `+
   `<select data-f=lkproto><option value="">protocol?</option>${(G.protocols||[]).map(p=>`<option value="${esc(p.key)}">${esc(p.label)}</option>`).join('')}</select> `+
@@ -8899,13 +8898,13 @@ async function deviceEditor(info){const box=document.getElementById('hved');if(!
   `${d.via&&!d.device?'<div class=dim>No MAC of its own: it shows its hub’s status.</div>':''}</dd>`+connRows)+
   `<dt></dt><dd class=dim id=hvsay></dd>`;
  wire();
- const say=t=>{const e=document.getElementById('hvsay');if(e)e.textContent=t};
- const send=async(path,body,done)=>{say('saving…');
-  try{const r=await apiPost(path,body),j=await r.json().catch(()=>({}));
-   if(!r.ok)throw new Error(j.error||r.status);
-   say(done+(j.warnings&&j.warnings.length?' · '+j.warnings.join('; '):''));
+ const tell=t=>{const e=document.getElementById('hvsay');if(e)e.textContent=t};
+ if(note)tell(note);
+ const send=async(path,body,done)=>{tell('saving…');
+  try{const j=await postJSON(path,body);
+   j.note=done+(j.warnings&&j.warnings.length?' · '+j.warnings.join('; '):'');tell(j.note);
    if(typeof onDeviceChange=='function')onDeviceChange();return j}
-  catch(e){say('Failed: '+e.message);return null}};
+  catch(e){tell('Failed: '+e.message);return null}};
  const on=(f,fn)=>{const el=box.querySelector(`[data-f=${f}]`);if(el)el.addEventListener('change',()=>fn(el.value))};
  on('room',v=>send('/api/room',{id:d.id,room:v},'Moved to '+(v||'Unassigned')));
  on('type',v=>send('/api/type',{id:d.id,type:v},'Type: '+tyl(v)));
@@ -8916,31 +8915,30 @@ async function deviceEditor(info){const box=document.getElementById('hved');if(!
  const lb=box.querySelector('[data-f=lkadd]');
  if(lb)lb.onclick=async()=>{const nm=box.querySelector('[data-f=lkname]').value.trim();if(!nm)return;
   const j=await send('/api/link-add',{name:nm,via:d.device,protocol:box.querySelector('[data-f=lkproto]').value,room:d.room||''},
-   `Added '${nm}', connected via ${d.device}`);if(j)setTimeout(()=>deviceEditor(info),300)};
+   `Added '${nm}', connected via ${d.device}`);if(j)setTimeout(()=>deviceEditor(info,j.note),300)};
  const inp=box.querySelector('[data-f=name]'),btn=box.querySelector('[data-f=save]');
  const rename=async()=>{const name=inp.value.trim();if(!name||name==cur)return;
   const j=await send('/api/rename',{id:d.id,name},'Renamed');if(!j)return;
   info.board=j.id;if(!j.id.startsWith('name:'))info.device=j.id;info.title=name;
-  const t=hvb.querySelector('.hd b');if(t)t.innerHTML=hvDot(info.status)+esc(name);
-  deviceEditor(info);if(info.device)ownerPicker(info)};
+  const t=hvb.querySelector('.hd b');if(t)t.innerHTML=statusDot(info.status)+esc(name);
+  deviceEditor(info,j.note);if(info.device)ownerPicker(info)};      // drawn anew: keep what was said
  btn.onclick=rename;inp.addEventListener('keydown',e=>{if(e.key=='Enter')rename()})}
 // Who the device belongs to (People): editors pick a person, nobody, or a new one.
 async function ownerPicker(info){const box=document.getElementById('hvown');if(!box)return;
- let P=[];try{const r=await fetch('api/people');if(r.ok)P=await r.json()}catch(e){}
+ let P=[];try{P=await getJSON('api/people')}catch(e){}
  const own=(P.find(p=>p.devices.some(d=>d.device==info.device))||{}).person||'';
  if(!WRITABLE){box.textContent=own||'nobody';return}
  box.innerHTML=`<select aria-label="owner of ${esc(info.device)}"><option value="">nobody</option>`+
   P.map(p=>`<option${p.person==own?' selected':''}>${esc(p.person)}</option>`).join('')+
   `<option value="+">New person…</option></select> <span class=dim id=hvowns></span>`;
- const sel=box.querySelector('select'),say=t=>{const e=document.getElementById('hvowns');if(e)e.textContent=t};
+ const sel=box.querySelector('select'),tell=t=>{const e=document.getElementById('hvowns');if(e)e.textContent=t};
  sel.onchange=async()=>{let who=sel.value;
   if(who=='+'){who=(prompt('Name of the new person:')||'').trim();if(!who){sel.value=own;return}}
   const body=who?{action:'assign',person:who,device:info.device}:{action:'unassign',device:info.device};
   if(!who&&!own)return;
-  try{const r=await apiPost('/api/person',body);
-   if(!r.ok){const e=await r.json().catch(()=>({}));say('');alert('Failed: '+(e.error||r.status));sel.value=own;return}
-   say(who?'saved: '+who:'saved');if(typeof onDeviceChange=='function')onDeviceChange();
-   ownerPicker(info)}catch(e){alert('Failed: '+e);sel.value=own}}}
+  try{await postJSON('/api/person',body)}catch(e){tell('Failed: '+e.message);sel.value=own;return}
+  tell(who?'saved: '+who:'saved');if(typeof onDeviceChange=='function')onDeviceChange();
+  ownerPicker(info)}}
 // Signal over time (gateway reads): a line, with bands for good / fair / weak.
 function signalChart(h){
  const pts=h.signal.map(([t,v])=>[pt(t),v]),t0=pt(h.start),t1=pt(h.now),W=600,H=110,pad=4;
@@ -8952,16 +8950,12 @@ function signalChart(h){
  const last=pts[pts.length-1];
  return `<svg viewBox="0 0 ${W} ${H}" width=100% height=${H} preserveAspectRatio=none role=img `+
   `aria-label="signal from ${Math.min(...vals)} to ${Math.max(...vals)} dBm">`+
-  band(hi,-67,'#34d399')+band(-67,-75,'#fbbf24')+band(-75,lo,'#f87171')+
+  band(hi,-67,'var(--good)')+band(-67,-75,'var(--fair)')+band(-75,lo,'var(--weak)')+
   `<path d="${line}" fill=none stroke="var(--accent)" stroke-width=1.6 vector-effect=non-scaling-stroke></path></svg>`+
   `<div class=meta>now ${last[1]} dBm · average ${avg} · worst ${Math.min(...vals)} · best ${Math.max(...vals)} `+
   `(${vals.length} readings; above −67 is good, below −75 weak)</div>`}
 hv.addEventListener('click',e=>{if(e.target===hv)hv.close()});
 """
-
-_AUTH_JS = """async function apiPost(path,body){
- return fetch(path.replace(/^\\//,''),{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify(body)})}"""
 
 
 # Battery changes and levels (battery.py). Same look as _DASHBOARD.
@@ -8994,7 +8988,6 @@ td.notes{white-space:normal;min-width:16rem}
 #form label,.dform label{display:flex;flex-direction:column;gap:2px;font-size:12px;color:var(--muted)}
 #form .row,.dform .row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
 #form .row>label,.dform .row>label{flex:1 1 9rem}
-#msg{margin:.4rem 0;color:var(--good)}
 .ro{color:var(--muted);font-size:12px}
 svg.spark{vertical-align:middle}
 .sub{color:var(--muted);font-size:11.5px;margin-top:1px}
@@ -9034,9 +9027,7 @@ __THEME__</style>
  <span class=spacer></span>
  <button class="btn pri" id=newb>+ Log battery change</button>
 </div>
-<div id=msg></div>
 <dialog id=fdlg><div class=hd><b id=fdt></b><button class=x id=fdx type=button aria-label=Close title=Close>&times;</button></div><div class=bd>
-<div id=fmsg role=alert style="margin:0 0 .5rem"></div>
 <form id=form>
  <div class=row>
   <label>Device<input id=f_dev list=devs required maxlength=80></label>
@@ -9077,12 +9068,10 @@ __THEME__</style>
 <dialog id=dv><div id=dvb></div></dialog>
 <script>
 const WRITABLE=__WRITABLE__;
-__AUTHJS__
 let B={devices:[],log:[],events:[]};
-const esc=s=>(''+ (s==null?'':s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const today=()=>new Date(Date.now()-new Date().getTimezoneOffset()*6e4).toISOString().slice(0,10);
-function color(p,lim){return p==null?'#64748b':p<=(lim||20)?'#f87171':p<=50?'#fbbf24':'#34d399'}
-const isLow=s=>s.possibly_dead||(s.pct!=null&&s.pct<=(s.threshold||20));
+function color(p,lim){return p==null?'var(--faint)':p<=(lim||20)?'var(--weak)':p<=50?'var(--fair)':'var(--good)'}
+const isLow=batteryLow;
 const cap=w=>w?w[0].toUpperCase()+w.slice(1):'';
 // '09:20' today, else the date
 const when=t=>seenAt(t);
@@ -9091,7 +9080,7 @@ function offline(s){return s.online===false?`<div class="sub low" title="did not
  (s.offline_since?' since '+esc(when(s.offline_since)):'')+'</div>':''}
 function lvl(s){if(s.pct==null)return '<span class=ro>no reading yet</span>'+offline(s);
  // offline for hours while its app still says 'ok': the battery has likely run out
- if(s.possibly_dead)return `<span class=low style="color:#f87171" title="${esc(s.app_label||'Its app')} last said `+
+ if(s.possibly_dead)return `<span class=low style="color:var(--weak)" title="${esc(s.app_label||'Its app')} last said `+
   `${esc(s.label)}, but it has stopped answering: its battery has likely run out">Possibly dead battery</span>`+offline(s);
  // Blink and Flume give a word, not a number: show the word, not a made-up 100%.
  if(s.coarse)return `<span class="${isLow(s)?'low':''}" style="color:${color(s.pct,s.threshold)}" `+
@@ -9177,7 +9166,7 @@ async function openDevice(dev){const s=B.devices.find(x=>x.device==dev);if(!s)re
    `<h3>Battery changes (${log.length})</h3>`+logRows(log)+`</div>`;
   dvx.onclick=()=>dv.close()};
  draw();if(!dv.open)dv.showModal();
- try{const r=await fetch('api/battery?device='+encodeURIComponent(dev));if(!r.ok)return;const j=await r.json();
+ try{const j=await getJSON('api/battery?device='+encodeURIComponent(dev));
   log=j.log||log;hist=(j.history||[]).map(h=>({t:h.Time,pct:+h.Pct,label:h.Level,by:h.Provider}));full=true;draw()}catch(e){}}
 dv.addEventListener('close',()=>{dvDev=null});
 function rowHtml(s){
@@ -9224,22 +9213,18 @@ function openForm(dev,e){form.style.display='block';dform.style.display='none';f
  f_bat.value=e?e.Battery:(s&&s.battery)||'';f_lvl.value=e?e.Level:'';f_note.value=e?e.Notes:'';
  f_save.textContent=e?'Save changes':'Save';
  fdt.textContent=e?'Edit battery change':'Log a battery change';if(!fdlg.open)fdlg.showModal();f_dev.focus()}
-// a failed save is said in the open dialog (the page's line is behind it)
-function say(m,bad){const t=fdlg.open?fmsg:msg;t.textContent=m;t.style.color=bad?'var(--weak)':'var(--good)'}
-async function send(path,body){const r=await apiPost(path,body);const j=await r.json().catch(()=>({}));
- if(!r.ok)throw new Error(j.error||r.status);return j}
 form.addEventListener('submit',async ev=>{ev.preventDefault();
  const body={device:f_dev.value,event:f_ev.value,date:f_date.value,battery:f_bat.value,level:f_lvl.value,notes:f_note.value};
- try{if(f_id.value)await send('/api/battery-edit',{id:f_id.value,...body});else await send('/api/battery-log',body);
+ try{if(f_id.value)await postJSON('/api/battery-edit',{id:f_id.value,...body});else await postJSON('/api/battery-log',body);
   form.style.display='none';fdlg.close();say((f_id.value?'Updated ':'Logged ')+body.event+' for '+body.device+'.');await load()}
  catch(e){say('Not saved: '+e.message,true)}});
 f_cancel.onclick=()=>fdlg.close();
 fdx.onclick=()=>fdlg.close();
-fdlg.addEventListener('close',()=>{form.style.display='none';dform.style.display='none';fmsg.textContent=''});
+fdlg.addEventListener('close',()=>{form.style.display='none';dform.style.display='none'});
 fdlg.addEventListener('click',ev=>{if(ev.target===fdlg)fdlg.close()});
 dform.addEventListener('submit',async ev=>{ev.preventDefault();
  const body={device:d_dev.value,name:d_name.value,room:d_room.value,type:d_type.value,tracked:d_track.checked};
- try{const j=await send('/api/battery-device',body);fdlg.close();
+ try{const j=await postJSON('/api/battery-device',body);fdlg.close();
   say((j.details&&j.details.linked?'Linked '+body.device+' to '+body.name:'Saved details for '+(body.name||body.device))+
    (body.tracked?'':' (battery no longer tracked)')+'.');await load()}
  catch(e){say('Not saved: '+e.message,true)}});
@@ -9255,12 +9240,12 @@ document.addEventListener('click',async ev=>{const el=ev.target;
  else if(el.dataset.edit)openForm('',B.log.find(e=>e.Id==el.dataset.edit));
  else if(el.dataset.del){const e=B.log.find(x=>x.Id==el.dataset.del);
   if(!e||!confirm(`Delete the ${e.Event} entry for ${e.Device} on ${e.Date}?`))return;
-  try{await send('/api/battery-delete',{id:e.Id});say('Deleted.');await load();if(dvDev)openDevice(dvDev)}catch(x){say('Not deleted: '+x.message,true)}}
+  try{await postJSON('/api/battery-delete',{id:e.Id});say('Deleted.');await load();if(dvDev)openDevice(dvDev)}catch(x){say('Not deleted: '+x.message,true)}}
  else if(!inDv&&!acts&&el.tagName!='BUTTON'){const row=el.closest&&el.closest('tr[data-dev]');if(row)openDevice(row.dataset.dev)}});
 dv.addEventListener('click',ev=>{if(ev.target===dv)dv.close()});
 q.addEventListener('input',render);
 gb.addEventListener('change',()=>{store('netinvBattGroup',gb.value);render()});
-async function load(){B=await (await fetch('api/batteries')).json();if(form.style.display!='block')render()}
+const load=live(async last=>{const got=await getJSON('api/batteries');if(last()){B=got;if(form.style.display!='block')render()}});
 load();poll(load,60000)</script>"""
 
 
@@ -9298,7 +9283,6 @@ tbody tr:hover{background:var(--hover)}
 .dev{display:inline-block;background:var(--surface-2);border-radius:8px;padding:1px 7px;margin:2px 4px 2px 0;font-size:12px}
 .meter{display:inline-block;height:9px;background:var(--head);border-radius:4px;vertical-align:middle;opacity:.8;min-width:2px}
 .ro{color:var(--muted);font-size:12px}
-#msg{margin:.4rem 0}#msg.err{color:var(--high)}#msg.ok{color:var(--good)}
 .empty{border:1px dashed var(--line);border-radius:8px;padding:14px;color:var(--muted);background:var(--surface)}
 .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(26rem,1fr));gap:0 18px}.cols>div{min-width:0}
 code{background:var(--surface-2);border-radius:4px;padding:0 4px}
@@ -9317,16 +9301,13 @@ __THEME__</style>
  <span id=state class=ro></span>
  <span class=spacer></span>
 </div>
-<div id=msg></div>
 <div id=body></div>
 <p class=ro>Broadcast and multicast reach every device, so those numbers cover the whole network.
 Ordinary traffic between one device and the internet (streaming, cloud uploads) only passes
 through the gateway, so the listening machine sees just its own; the gateway doesn't report the rest.</p>
 <script>
 const WRITABLE=__WRITABLE__;
-__AUTHJS__
 const $=id=>document.getElementById(id);
-function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 const SEV={high:'High',medium:'Medium',low:'Low',info:'Info'};
 const pill=s=>`<span class="sev ${esc(s)}">${SEV[s]||esc(s)}</span>`;
 // Every count from traffic.json goes through num(): the file is synced between
@@ -9363,9 +9344,7 @@ function whereBox(t){
 document.addEventListener('change',async e=>{if(e.target.id!='wsel')return;
  const v=e.target.value,w=(T.places||[]).find(x=>x.node==v)||{};
  if(!confirm(`Have ${SHORT[v]} take the traffic samples from now on?`+(w.capture?` It ${w.capture}.`:'')+(w.heard?'':` (${SHORT[v]} hasn't reported yet; it starts once it runs this version.)`))){render();return}
- try{const r=await apiPost('/api/source-set',{source:'traffic',runs_on:v});const j=await r.json().catch(()=>({}));
-  if(!r.ok)say('Not changed: '+(j.error||r.status),true);else say(`${SHORT[v]} takes the samples now.`)}
- catch(err){say('Not changed: '+err.message,true)}
+ if(await attempt('Not changed','/api/source-set',{source:'traffic',runs_on:v}))say(`${SHORT[v]} takes the samples now.`);
  load()});
 function render(){
  const t=T||{};
@@ -9419,16 +9398,14 @@ function render(){
  if((t.duplicates||{}).frames)h+=`<p class=ro>${num(t.duplicates.frames)} duplicate copies of the same packets (${kb(t.duplicates.bytes)}) are left out of every count.</p>`;
  $('body').innerHTML=h;
  if(location.hash){const el=document.getElementById(location.hash.slice(1));if(el)el.scrollIntoView()}}
-function say(m,err){const e=$('msg');e.textContent=m;e.className=err?'err':'ok';if(!err)setTimeout(()=>{if(e.textContent==m)e.textContent=''},6000)}
 function schedule(){clearTimeout(timer);if((T&&T.running)||Date.now()<pending)timer=setTimeout(load,4000)}
-async function load(){try{T=await (await fetch('api/traffic')).json()}catch(e){return}render();schedule()}
+const load=live(async last=>{const got=await getJSON('api/traffic');if(last()){T=got;render();schedule()}});
 $('run').addEventListener('click',async()=>{
  $('run').disabled=true;
- try{const r=await apiPost('/api/traffic-run',{});const j=await r.json().catch(()=>({}));
-  if(!r.ok){say('Not started: '+(j.error||r.status),true);$('run').disabled=false;return}
-  if(j.queued){say(`Asked ${j.on}, which runs the capture: it starts at its next check (within a few minutes).`);$('run').disabled=false;return}
-  pending=Date.now()+15000;say(`Listening for ${j.seconds} s…`);render();schedule()}
- catch(e){say('Not started: '+e.message,true);$('run').disabled=false}});
+ const j=await attempt('Not started','/api/traffic-run',{});
+ if(!j){$('run').disabled=false;return}
+ if(j.queued){say(`Asked ${j.on}, which runs the capture: it starts at its next check (within a few minutes).`);$('run').disabled=false;return}
+ pending=Date.now()+15000;say(`Listening for ${j.seconds} s…`);render();schedule()});
 load();poll(load,60000)</script>"""
 
 

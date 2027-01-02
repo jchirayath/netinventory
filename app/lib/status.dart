@@ -8,6 +8,7 @@ import 'api.dart';
 import 'edit.dart';
 import 'history.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure helpers (unit-tested) ----------------------------------------------
 
@@ -161,10 +162,7 @@ class _StatusTabState extends State<StatusTab> {
   @override
   Widget build(BuildContext context) {
     if (_error != null) {
-      return Center(
-          child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Text('Status unavailable: $_error', style: TextStyle(color: Brand.offline))));
+      return MessageView('Status unavailable: $_error', onRetry: _load);
     }
     if (_status == null || _sources == null) return const Center(child: CircularProgressIndicator());
     return RefreshIndicator(
@@ -224,13 +222,11 @@ class _StatusTabState extends State<StatusTab> {
     ];
   }
 
-  Widget _dot(String state) => Container(
-      width: 9,
-      height: 9,
-      margin: const EdgeInsets.only(top: 4),
-      decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: switch (state) {
+  Widget _dot(String state) => Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: StatusDot(
+          size: 9,
+          switch (state) {
             'ok' => Brand.good,
             'failing' => Brand.weak,
             'idle' => Brand.fair,
@@ -429,12 +425,8 @@ class _StatusTabState extends State<StatusTab> {
     ];
   }
 
-  Widget _pill(String text, Color c) => Container(
-        margin: const EdgeInsets.only(left: 6),
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
-        decoration: BoxDecoration(color: c.withValues(alpha: .15), borderRadius: BorderRadius.circular(10)),
-        child: Text(text, style: TextStyle(fontSize: 11, color: c, fontWeight: FontWeight.w600)),
-      );
+  Widget _pill(String text, Color c) =>
+      Padding(padding: const EdgeInsets.only(left: 6), child: Tag(text, c));
 
   Widget _sourceCard(BuildContext context, Map s, Map meta, DateTime now) {
     final src = '${s['source']}';

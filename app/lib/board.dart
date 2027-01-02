@@ -6,6 +6,7 @@ import 'api.dart';
 import 'edit.dart';
 import 'sync.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure view logic (unit-tested without a running app) -------------------
 
@@ -332,14 +333,7 @@ List<Widget> _connected(Map board, Map d, ValueChanged<Map> open) {
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 7),
           child: Row(children: [
-            Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: x['status'] == 'online' ? Brand.good : Brand.weak,
-              ),
-            ),
+            StatusDot.of(x['status'], size: 7),
             const SizedBox(width: 10),
             Expanded(child: Text('${x['name']}', overflow: TextOverflow.ellipsis)),
             Text(
@@ -494,21 +488,10 @@ class _RoomsTabState extends State<RoomsTab> {
   @override
   Widget build(BuildContext context) {
     if (widget.error != null) {
-      return Center(
-        child: Text(
-          'Could not load rooms: ${widget.error}',
-          style: TextStyle(color: Brand.offline),
-        ),
-      );
+      return MessageView('Could not load rooms: ${widget.error}', onRetry: widget.onChanged);
     }
     if (widget.board.isEmpty) {
-      return Center(
-        child: Text(
-          'This agent has no rooms board (update netinventory on it).',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: Brand.offline),
-        ),
-      );
+      return const MessageView('This agent has no rooms board (update netinventory on it).');
     }
     final sections = roomSections(widget.board, q: _q);
     final cs = Theme.of(context).colorScheme;
@@ -518,16 +501,9 @@ class _RoomsTabState extends State<RoomsTab> {
           padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
           child: Row(children: [
             Expanded(
-              child: TextField(
-                style: const TextStyle(fontSize: 13),
-                decoration: const InputDecoration(
-                  prefixIcon: Icon(Icons.search_rounded, size: 17),
-                  prefixIconConstraints: BoxConstraints(
-                    minWidth: 34,
-                    minHeight: 30,
-                  ),
-                  hintText: 'Search devices…',
-                ),
+              child: SearchField(
+                text: _q,
+                hint: 'Search devices…',
                 onChanged: (v) => setState(() => _q = v),
               ),
             ),
@@ -559,7 +535,7 @@ class _RoomsTabState extends State<RoomsTab> {
                     padding: const EdgeInsets.only(bottom: 16),
                     children: [
                       for (final s in sections) ...[
-                        _header(s.key, s.value, cs),
+                        _header(s.key, s.value),
                         if (!_collapsed.contains(s.key) || _q.isNotEmpty)
                           for (final d in s.value) _tile(d, cs),
                       ],
@@ -571,64 +547,24 @@ class _RoomsTabState extends State<RoomsTab> {
     );
   }
 
-  Widget _header(String room, List<Map> items, ColorScheme cs) {
+  Widget _header(String room, List<Map> items) {
     final floor = floorOf(widget.board, room);
     final online = items.where((d) => d['status'] == 'online').length;
     final collapsed = _collapsed.contains(room) && _q.isEmpty;
-    return InkWell(
+    return GroupHeader(
+      label: room,
+      note: floor,
+      count: '${items.length} · $online online',
+      collapsed: collapsed,
       onTap: () => setState(
         () => _collapsed.contains(room)
             ? _collapsed.remove(room)
             : _collapsed.add(room),
       ),
-      child: Container(
-        color: Brand.surfaceAlt,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-        child: Row(
-          children: [
-            Icon(
-              collapsed
-                  ? Icons.chevron_right_rounded
-                  : Icons.expand_more_rounded,
-              size: 18,
-              color: Brand.teal,
-            ),
-            const SizedBox(width: 6),
-            Text(
-              room,
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-            ),
-            if (floor.isNotEmpty) ...[
-              const SizedBox(width: 8),
-              Text(
-                floor,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: cs.onSurface.withValues(alpha: .45),
-                ),
-              ),
-            ],
-            const Spacer(),
-            Text(
-              '${items.length} · $online online',
-              style: TextStyle(
-                fontSize: 11.5,
-                color: cs.onSurface.withValues(alpha: .45),
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 
   Widget _tile(Map d, ColorScheme cs) {
-    final status = '${d['status'] ?? ''}';
-    final color = status == 'online'
-        ? Brand.good
-        : status.isEmpty
-        ? Brand.offline
-        : Brand.weak;
     final sub = [
       typeLabel('${d['type'] ?? ''}'),
       if ('${d['app'] ?? ''}'.isNotEmpty) appLabel(widget.board, '${d['app']}'),
@@ -652,11 +588,7 @@ class _RoomsTabState extends State<RoomsTab> {
         ),
         child: Row(
           children: [
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(shape: BoxShape.circle, color: color),
-            ),
+            StatusDot.of(d['status']),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
