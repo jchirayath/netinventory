@@ -711,6 +711,37 @@ def board(master_rows, rooms, home, types=None, catalog=None):
             "infra": sorted(infra_types(types))}
 
 
+# Sense's own totals, which Home Assistant lists like appliances.
+SENSE_TOTALS = {"always on", "other", "solar"}
+# Names Sense gives a load nobody has identified ("Heat 12", "Motor 4"), and
+# the "Mystery ..." ones are renamed to once a label proves wrong.
+_SENSE_UNKNOWN = re.compile(r"mystery\b|(heat|motor|device|ac) \d+$", re.I)
+
+
+def sense_loads(board, ha_devices):
+    """The appliances Sense picks out of the house's power use, for the Tree
+    page only: [{id, name, room, via_id, unidentified}]. They are not networked
+    devices, so they stay out of home.csv and every other page. ha_devices:
+    Home Assistant's device list (ha_presence.json). One the inventory already
+    has under Sense is left out."""
+    low = lambda s: same_name(s).lower()   # noqa: E731
+    names = lambda d: {low(x) for x in (d["name"], d["device"], *d["apps"].values()) if x}  # noqa: E731
+    mine = [(d, names(d)) for d in board["devices"] if "sense" in d["in_apps"]]
+    rooms = {r.lower(): r for r in board["rooms"]}
+    out = []
+    for h in ha_devices or []:
+        name, via = same_name(h.get("name")), low(h.get("via"))
+        if h.get("integration") != "sense" or not name or not via or low(name) in SENSE_TOTALS \
+                or any(low(name) in n for _, n in mine):
+            continue
+        hub = next((d["id"] for d, n in mine if via in n),
+                   next((d["id"] for d, _ in mine if d["type"] == "energy"), ""))
+        out.append({"id": "sense:" + (h.get("id") or name), "name": name,
+                    "room": rooms.get((h.get("area") or "").strip().lower(), ""),
+                    "via_id": hub, "unidentified": bool(_SENSE_UNKNOWN.match(name))})
+    return sorted(out, key=lambda x: x["name"].lower())
+
+
 def set_room(home, master_rows, key, room):
     """Move one device to `room` ('' = unassigned). A device not yet in
     home.csv gets a drafted row. Returns the row, or None if key is unknown."""

@@ -94,6 +94,60 @@ console.log(JSON.stringify(buildTree(B,S).kids.map(out)))"""
             self.assertIn("Plug", json.dumps(self.tree(by, board=b)))
 
 
+def _ha(name, area="", via="Power Monitor", integration="sense"):
+    return {"id": name.lower().replace(" ", "-"), "name": name, "area": area, "via": via,
+            "integration": integration}
+
+
+class TestSenseLoads(unittest.TestCase):
+    HA = [_ha("Power Monitor", "Office", via=""), _ha("Microwave", "den"), _ha("Heat 12"),
+          _ha("Dryer", "Attic"), _ha("Always On"), _ha("Other"), _ha("Solar"), _ha("Salt Cell"),
+          _ha("Plug", via="Somewhere", integration="kasa")]
+
+    def board(self):
+        b = _board()
+        for d in b["devices"]:
+            if d["id"] == "Thing":      # the monitor, which Home Assistant calls something else
+                d.update(app="sense", in_apps=["sense"], apps={"ha": "Power Monitor"})
+            if d["id"] == "Plug":       # a load the inventory has already
+                d.update(name="Salt Cell", in_apps=["sense"])
+        b["sense"] = home.sense_loads(b, self.HA)
+        return b
+
+    def test_loads_from_home_assistant(self):
+        got = {x["name"]: (x["room"], x["via_id"], x["unidentified"]) for x in self.board()["sense"]}
+        self.assertEqual(got, {"Microwave": ("Den", "Thing", False), "Dryer": ("", "Thing", False),
+                               "Heat 12": ("", "Thing", True)})
+        self.assertEqual(home.sense_loads(_board(), None), [])
+
+    def test_names_sense_gives_what_it_cannot_identify(self):
+        names = ["Heat 1", "Motor 4", "AC 3", "Device 3", "Mystery 550W (not printer)", "Mystery Heat",
+                 "Heat Pump", "AC UP", "Oven 4", "Laser Printer 2", "Motorbike"]
+        got = [x["name"] for x in home.sense_loads(self.board(), [_ha(n) for n in names])
+               if x["unidentified"]]
+        self.assertEqual(sorted(got), sorted(names[:6]))
+
+    def test_they_join_the_tree_under_the_monitor_and_in_their_room(self):
+        b = self.board()
+        n = len(b["devices"])
+        js = netinv._TREE_JS + "const T=(B,S)=>buildTree(withSense(B),S);"
+        js += """
+const B=JSON.parse(require('fs').readFileSync(0,'utf8')),F={room:'*',app:'*',type:'*',hub:'*'};
+const out=n=>{const t=n.kind=='dev'?(n.ctx?'~':'')+label(n.d):`${n.name} (${n.n})`;return n.kids.length?[t,n.kids.map(out)]:t};
+console.log(JSON.stringify([T(B,{by:'app',then:'',q:'',F:{...F,app:'sense'}}).kids.map(out),
+ T(B,{by:'room',then:'',q:'',F:{...F,room:'Den'}}).kids.map(out),B.devices.length]))"""
+        try:
+            r = subprocess.run(["node", "-e", js], capture_output=True, text=True, input=json.dumps(b))
+        except FileNotFoundError:
+            self.skipTest("node not installed")
+        self.assertEqual(r.returncode, 0, r.stderr[:600])
+        app, room, left = json.loads(r.stdout)
+        # unidentified ones last
+        self.assertEqual(app, [["Sense (5)", ["Salt Cell", ["Thing", ["Dryer", "Microwave", "Heat 12"]]]]])
+        self.assertEqual(room, [["Den (3)", ["Den Bulb", "Microwave", "Salt Cell"]]])
+        self.assertEqual(left, n)       # the board itself is not changed
+
+
 class TestTreePage(_ServerCase):
     def test_served_with_its_tab(self):
         self.start(allow_write=False)
@@ -101,6 +155,18 @@ class TestTreePage(_ServerCase):
         self.assertIn('<a href="tree" class=on aria-current=page>Tree</a>', page)
         self.assertIn("const WRITABLE=false;", page)
         self.assertNotIn("__TREEJS__", page)
+
+    def test_the_board_lists_sense_appliances_apart_from_devices(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ha.json")
+            with open(p, "w") as f:
+                json.dump({"devices": [_ha("Microwave")]}, f)
+            with mock.patch.object(netinv, "HA_PRESENCE", p), \
+                    mock.patch.object(netinv, "load_master", lambda: {}):
+                self.start()
+                b = json.loads(self.get("/api/board"))
+        self.assertEqual([x["name"] for x in b["sense"]], ["Microwave"])
+        self.assertNotIn("Microwave", [d["name"] for d in b["devices"]])
 
     def test_exported(self):
         with tempfile.TemporaryDirectory() as d, \

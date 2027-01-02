@@ -8220,7 +8220,7 @@ def _lan_ip():
 _TREE_JS = r"""// ---- the tree's model: /api/board in, nodes out ----
 const label=d=>d.name||d.device||d.seen_as||d.vendor||'Unknown device';
 const nice=t=>(t||'').replace(/_/g,' ');
-const byLabel=(a,b)=>label(a).localeCompare(label(b));
+const byLabel=(a,b)=>!!a.unidentified-!!b.unidentified||label(a).localeCompare(label(b));
 // The branches a device sits on, per dimension ('' = none). Several for apps:
 // its own app, then every app that also reports it.
 const DIMS={
@@ -8232,6 +8232,16 @@ const DIMS={
  type:{one:'type',none:'No type',of:(B,d)=>[B.types.includes(d.type)?d.type:''],
   order:B=>B.types,name:(B,k)=>nice(k)}};
 const dimName=(B,dim,k)=>k?DIMS[dim].name(B,k):DIMS[dim].none;
+// The board with the appliances Sense detects (B.sense) as devices, connected
+// through the Sense monitor. They exist only here, marked load.
+function withSense(B){
+ if(!(B.sense||[]).length)return B;
+ const hub=id=>B.devices.find(d=>d.id==id);
+ const loads=B.sense.map(s=>({id:s.id,name:s.name,device:'',room:s.room,type:'appliance',status:'',ip:'',macs:[],
+  app:'sense',app_set:true,in_apps:['sense'],apps:{},via:hub(s.via_id)?label(hub(s.via_id)):'',via_id:s.via_id,
+  protocol:'',linked:[],load:true,unidentified:s.unidentified}));
+ return {...B,devices:[...B.devices.map(d=>{const l=loads.filter(x=>x.via_id==d.id);
+  return l.length?{...d,linked:[...d.linked,...l.map(x=>({id:x.id,name:x.name}))]}:d}),...loads]}}
 // F: {room, app, type, hub}, each '*' for all or '' for none; q: search text.
 function matches(B,d,F,q){
  for(const k in DIMS)if(F[k]!='*'&&!DIMS[k].of(B,d).includes(F[k]))return false;
@@ -8329,6 +8339,7 @@ _TREE_PAGE = r"""<!doctype html><meta charset=utf-8><title>netinventory tree</ti
 .n button.tag:hover{color:var(--text);border-color:var(--accent)}
 .n button.tag.own{color:var(--accent)}
 .n button.tag.guess{border-style:dashed}
+.n.dev .dot.load{background:none;border:1.5px solid var(--faint)}
 .n .tag.proto{border:0;padding:0 2px}
 #t.narrow .n.dev{flex-wrap:wrap;gap:0 6px;align-content:center}
 #t.narrow .n.dev .nm{flex:1}
@@ -8350,9 +8361,10 @@ __THEME__</style>
  <input id=q type=search placeholder="Search name, app, IP, hub…" aria-label="Search devices">
  <select id=fapp aria-label="filter by app"></select><select id=ftype aria-label="filter by type"></select>
  <select id=froom aria-label="filter by room"></select><select id=fhub aria-label="filter by hub"></select>
+ <label id=sl hidden><input type=checkbox id=sense> Appliances Sense detects</label>
  <button class=btn id=clr type=button hidden>Clear filters</button>
 </div>
-<div class=key><span><span class="tag own">app</span> its own app</span><span><span class="tag own guess">app</span> a guess</span><span><span class=tag>app</span> also in this app</span><span><i>italic</i> on another branch, shown here under its hub</span></div>
+<div class=key><span><span class="tag own">app</span> its own app</span><span><span class="tag own guess">app</span> a guess</span><span><span class=tag>app</span> also in this app</span><span><i>italic</i> on another branch, shown here under its hub</span><span>○ found by Sense, not a networked device</span></div>
 <div id=t></div>
 <dialog id=hv><div id=hvb></div></dialog>
 <script>
@@ -8364,15 +8376,15 @@ __HISTJS__
 __TREEJS__
 // ---- the view: its whole state is in the address, so any view can be
 // bookmarked (tree?by=type&type=light&then=app) and Back undoes a jump ----
-let B=null,raw='',S,open=new Map(),all=null,nodes=[];
+let B=null,board=null,raw='',S,open=new Map(),all=null,nodes=[];
 const FK=['app','type','room','hub'];
 function readUrl(){const p=new URLSearchParams(location.search),f=FK.find(k=>p.has(k));
  const by=p.get('by');
- S={by:DIMS[by]||by=='hub'?by:f||'room',then:DIMS[p.get('then')]?p.get('then'):'',q:p.get('q')||'',F:{}};
+ S={sense:p.get('sense')!='0',by:DIMS[by]||by=='hub'?by:f||'room',then:DIMS[p.get('then')]?p.get('then'):'',q:p.get('q')||'',F:{}};
  FK.forEach(k=>S.F[k]=p.has(k)?p.get(k):'*');$('q').value=S.q}
 function go(ch,replace){Object.assign(S,ch);
  const p=new URLSearchParams({by:S.by});if(S.then)p.set('then',S.then);
- FK.forEach(k=>{if(S.F[k]!='*')p.set(k,S.F[k])});if(S.q)p.set('q',S.q);
+ FK.forEach(k=>{if(S.F[k]!='*')p.set(k,S.F[k])});if(S.q)p.set('q',S.q);if(!S.sense)p.set('sense','0');
  history[replace?'replaceState':'pushState'](null,'',location.pathname+'?'+p);render()}
 const reset=()=>{open=new Map();all=null};
 addEventListener('popstate',()=>{readUrl();reset();render()});
@@ -8381,7 +8393,8 @@ const filtering=()=>S.q||FK.some(k=>S.F[k]!='*');
 // and second-level branches always do.
 function isOpen(n,depth,few){if(n.kind=='root')return true;
  if(open.has(n.key))return open.get(n.key);if(all!=null)return all;
- return n.kind=='dev'||depth>1||few}
+ // a hub with a lot connected (the Sense monitor) waits for a click
+ return n.kind=='dev'?n.kids.length<=12||few:depth>1||few}
 function pick(sel,key,opts){const cur=S.F[key];
  if(!opts.some(([v])=>v==cur))opts.push([cur,cur]);
  const sig=JSON.stringify(opts);if(sel.dataset.sig!=sig){sel.dataset.sig=sig;
@@ -8399,11 +8412,13 @@ function controls(){
  $('then').innerHTML='<option value="">nothing</option>'+Object.keys(DIMS).filter(k=>k!=S.by)
   .map(k=>`<option value=${k}>${k}</option>`).join('');
  $('then').value=S.then==S.by?'':S.then;
+ $('sl').hidden=!(board.sense||[]).length;$('sense').checked=S.sense;
  $('clr').hidden=!filtering()}
 const dotc=s=>s=='online'?'#34d399':s=='offline'?'#fbbf24':'#64748b';
 function devHtml(n,isO){const d=n.d;
  const shows=k=>n.key.includes('/'+k+':');          // already said by the branch it is on
  const tags=[];
+ if(d.unidentified)tags.push('<span class="tag proto">not identified yet</span>');
  if(n.under&&d.protocol)tags.push(`<span class="tag proto">${esc(((B.protocols||[]).find(p=>p.key==d.protocol)||{}).label||d.protocol)}</span>`);
  const tag=(dim,v,txt,cls,tip)=>tags.push(`<button class="tag ${cls||''}" data-dim=${dim} data-val="${esc(v)}" title="${esc(tip)}">${esc(txt)}</button>`);
  d.in_apps.forEach(k=>{const nm=dimName(B,'app',k),as=(d.apps||{})[k]||Object.entries(d.apps||{})
@@ -8417,7 +8432,8 @@ function devHtml(n,isO){const d=n.d;
  if(d.via_id&&!n.under){const u=B.devices.find(x=>x.id==d.via_id),nm=u?label(u):d.via;
   tag('hub',d.via_id,'via '+nm,'','Click for everything through '+nm)}
  const car=n.kids.length?`<button class=car data-tg aria-expanded=${isO} aria-label="${n.kids.length} connected to ${esc(label(d))}">${isO?'▾':'▸'}</button>`:'<span class=car></span>';
- return `${car}<span class=dot style="background:${dotc(d.status)}" title="${esc(d.status||'status unknown')}"></span>`+
+ return `${car}${d.load?'<span class="dot load" title="found by Sense from its power use; not a networked device"></span>'
+   :`<span class=dot style="background:${dotc(d.status)}" title="${esc(d.status||'status unknown')}"></span>`}`+
   `<button class=nm data-dev title="${esc([label(d),d.seen_as,d.ip,...(d.macs||[])].filter(Boolean).join(' · '))}">${esc(label(d))}</button>`+
   (n.kids.length?`<span class=ct title="connected through it">⇄ ${n.kids.length}</span>`:'')+`<span class=tags>${tags.join('')}</span>`}
 function groupHtml(n,isO){
@@ -8429,10 +8445,10 @@ function groupHtml(n,isO){
 // Narrow (a phone): everything is indented under its parent. What connects
 // through a hub is always indented under the hub.
 function render(){
- if(!B)return;controls();
+ if(!board)return;B=S.sense?withSense(board):board;controls();
  const tree=buildTree(B,S),W=$('t').clientWidth,narrow=W<760;
  const groups=tree.kids.filter(k=>k.kind=='group');
- const few=groups.length<=2&&S.by!='hub'||tree.n<=40;
+ const few=groups.length<=2&&S.by!='hub'||tree.n<=40||S.F.hub&&S.F.hub!='*';
  const GW=Math.min(narrow?W-20:256,W-20),GAP=34,H=30,DH=narrow?50:30,MIN=narrow?250:440;
  nodes=[];const paths=[];let y=4,maxW=W;
  const place=(n,x,depth,parent)=>{
@@ -8462,9 +8478,10 @@ function render(){
   :'<div class=none>No devices match.</div>';
  if(fk!=null&&fs){const el=[...$('t').querySelectorAll('.n')].find(e=>nodesKey(e)==fk);
   const b=el&&el.querySelector(fs);if(b)b.focus({preventScroll:true})}
- const hubs=B.devices.filter(d=>d.linked.length).length,ln=B.devices.filter(d=>d.via_id).length;
- $('sum').textContent=(filtering()?`${tree.n} of ${B.devices.length} devices`:`${B.devices.length} devices`)+
-  ` · ${ln} linked through ${hubs} hubs`+(S.by=='app'?' · a device shows under every app that has it':'')}
+ const hubs=board.devices.filter(d=>d.linked.length).length,ln=board.devices.filter(d=>d.via_id).length;
+ const nl=B.devices.length-board.devices.length;
+ $('sum').textContent=(filtering()?`${tree.n} of ${B.devices.length} shown · `:'')+`${board.devices.length} devices`+
+  (nl?` + ${nl} appliances Sense detects`:'')+` · ${ln} linked through ${hubs} hubs`+(S.by=='app'?' · a device shows under every app that has it':'')}
 const nodesKey=el=>el.dataset.key;
 // Point at a device: light the way back to Home, its hub, and its other places.
 function hot(el){$('t').querySelectorAll('.hot').forEach(x=>x.classList.remove('hot'));
@@ -8480,7 +8497,10 @@ $('t').addEventListener('click',e=>{const el=e.target.closest('.n');if(!el)retur
  if(tag){const k=tag.dataset.dim,F={app:'*',type:'*',room:'*',hub:'*',[k]:tag.dataset.val};
   reset();$('q').value='';go({by:k,then:S.then==k?'':S.then,q:'',F});scrollTo(0,0);return}
  if(e.target.closest('[data-tg]')){open.set(n.key,!n.o);render();return}
- if(e.target.closest('[data-dev]'))showHistory(boardInfo(n.d,B))});
+ if(e.target.closest('[data-dev]')){const i=boardInfo(n.d,B);
+  if(n.d.load){i.board='';i.status='defunct';   // a grey dot: no online status
+   i.nomac='Sense found this appliance from its power use. It is not a networked device, so it has no online history and is not in the inventory. Its name comes from the Sense app and its room from Home Assistant.'}
+  showHistory(i)}});
 $('by').addEventListener('click',e=>{const b=e.target.closest('[data-by]');if(!b||b.dataset.by==S.by)return;
  reset();go({by:b.dataset.by,then:S.then==b.dataset.by?'':S.then})});
 $('then').onchange=e=>{reset();go({then:e.target.value})};
@@ -8488,6 +8508,7 @@ $('then').onchange=e=>{reset();go({then:e.target.value})};
 for(const k of FK)$('f'+k).onchange=e=>{const v=e.target.value;reset();
  go({F:{...S.F,[k]:v},...(v!='*'?{by:k,then:S.then==k?'':S.then}:{})})};
 let qt;$('q').addEventListener('input',()=>{clearTimeout(qt);qt=setTimeout(()=>{reset();go({q:$('q').value.trim()},true)},150)});
+$('sense').onchange=e=>{reset();go({sense:e.target.checked})};
 $('clr').onclick=()=>{reset();$('q').value='';go({q:'',F:{app:'*',type:'*',room:'*',hub:'*'}})};
 $('xall').onclick=()=>{open=new Map();all=true;render()};
 $('call').onclick=()=>{open=new Map();all=false;render()};
@@ -8495,8 +8516,8 @@ let lastW=innerWidth;addEventListener('resize',()=>{if(innerWidth!=lastW){lastW=
 const onDeviceChange=()=>load();
 async function load(){
  try{const r=await fetch('api/board');if(!r.ok)throw r.status;const txt=await r.text();
-  if(txt!=raw){raw=txt;B=JSON.parse(txt);render()}}
- catch(e){if(!B)$('sum').textContent='The device list could not be loaded; retrying.'}}
+  if(txt!=raw){raw=txt;board=JSON.parse(txt);render()}}
+ catch(e){if(!board)$('sum').textContent='The device list could not be loaded; retrying.'}}
 readUrl();load();setInterval(load,15000)</script>"""
 
 _SEEN_JS = """
@@ -9295,10 +9316,14 @@ def api_payload(path):
         return api_traffic()
     if path == "/api/board":
         import home
-        return board_last_seen(
+        import status
+        b = board_last_seen(
             home.board(list(master.values()), home.load_rooms(ROOMS_CSV),
                        home.load_home(HOME_CSV), home.load_types(TYPES_CSV),
                        home.load_apps(APPS_CSV)), master)
+        # a list of its own: only the Tree page shows these
+        b["sense"] = home.sense_loads(b, status.load_json(HA_PRESENCE).get("devices"))
+        return b
     return None
 
 
