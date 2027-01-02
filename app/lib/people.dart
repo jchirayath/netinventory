@@ -6,6 +6,7 @@ import 'api.dart';
 import 'edit.dart';
 import 'history.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure helpers (unit-tested) ----------------------------------------------
 
@@ -73,7 +74,7 @@ class PeopleTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (error != null) {
-      return Center(child: Text('People unavailable: $error', style: TextStyle(color: Brand.offline)));
+      return MessageView('People unavailable: $error', onRetry: onChanged);
     }
     final now = DateTime.now();
     return RefreshIndicator(
@@ -113,13 +114,7 @@ class PeopleTab extends StatelessWidget {
         Row(children: [
           Text('${p['person']}', style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700)),
           const SizedBox(width: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
-            decoration: BoxDecoration(
-                color: chip.$2.withValues(alpha: .16), borderRadius: BorderRadius.circular(10)),
-            child: Text(chip.$1,
-                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: chip.$2)),
-          ),
+          Tag(chip.$1, chip.$2),
         ]),
         const SizedBox(height: 3),
         Text(personSince(p, pnow), style: TextStyle(fontSize: 12, color: Brand.offline)),
@@ -160,12 +155,7 @@ class PeopleTab extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
         child: Row(children: [
-          Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: online ? Brand.good : (d['status'] == 'offline' ? Brand.fair : Brand.offline))),
+          StatusDot.of(d['status']),
           const SizedBox(width: 8),
           Expanded(child: Text('${d['device']}', style: const TextStyle(fontSize: 13))),
           Text(online ? 'now' : seenText('${d['last_seen_at'] ?? ''}', now),

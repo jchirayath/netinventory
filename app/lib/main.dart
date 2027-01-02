@@ -689,13 +689,7 @@ class _HomePageState extends State<HomePage> {
           border: Border.all(color: Brand.line),
         ),
         child: Row(mainAxisSize: MainAxisSize.min, children: [
-          Container(
-            width: 6,
-            height: 6,
-            decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: _error == null ? Brand.good : Brand.weak),
-          ),
+          StatusDot(_error == null ? Brand.good : Brand.weak, size: 6),
           const SizedBox(width: 7),
           Text(host,
               style: TextStyle(
@@ -871,24 +865,12 @@ class _HomePageState extends State<HomePage> {
         ),
       );
 
-  Widget _errorView() => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            Icon(Icons.cloud_off_rounded, size: 36, color: Brand.offline),
-            const SizedBox(height: 12),
-            Text('Cannot reach the agent\n$_error',
-                textAlign: TextAlign.center),
-            const SizedBox(height: 8),
-            Text(
-                'Check the agent is running (netinv serve --lan) and this device is '
-                'on the same network, or tap the host above to change it.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12, color: Brand.offline)),
-            const SizedBox(height: 14),
-            FilledButton(onPressed: _refresh, child: const Text('Retry')),
-          ]),
-        ),
+  Widget _errorView() => MessageView(
+        'Cannot reach the agent\n$_error',
+        detail: 'Check the agent is running (netinv serve --lan) and this device is '
+            'on the same network, or tap the host above to change it.',
+        icon: Icons.cloud_off_rounded,
+        onRetry: _refresh,
       );
 
   // ── signal helpers ────────────────────────────────────────────────────────
@@ -929,17 +911,17 @@ class _HomePageState extends State<HomePage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _kv('IP', '${d['IP']}'),
-              _kv('MAC', '${d['MAC']}'),
-              _kv('Vendor', '${d['Vendor']}'),
-              _kv('Category', '${d['category']}'),
-              _kv('Link', '${d['band']}'),
-              _kv('Status', '${d['Status']}'),
-              _kv('Last seen', deviceSeen(d, DateTime.now())),
+              KeyValue('IP', '${d['IP']}'),
+              KeyValue('MAC', '${d['MAC']}'),
+              KeyValue('Vendor', '${d['Vendor']}'),
+              KeyValue('Category', '${d['category']}'),
+              KeyValue('Link', '${d['band']}'),
+              KeyValue('Status', '${d['Status']}'),
+              KeyValue('Last seen', deviceSeen(d, DateTime.now())),
               if (b != null) ...[
-                _kv('Room', '${b['room'] ?? ''}'),
-                _kv('Type', typeLabel('${b['type'] ?? ''}')),
-                _kv('App', appLabel(_board, '${b['app'] ?? ''}')),
+                KeyValue('Room', '${b['room'] ?? ''}'),
+                KeyValue('Type', typeLabel('${b['type'] ?? ''}')),
+                KeyValue('App', appLabel(_board, '${b['app'] ?? ''}')),
               ],
               const Divider(height: 20),
               if (rssi != null) ...[
@@ -1019,18 +1001,6 @@ class _HomePageState extends State<HomePage> {
                 : 'Renamed to "${name.trim()}"')
             : 'Rename failed: ${explainWrite(r)}');
   }
-
-  Widget _kv(String k, String v) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SizedBox(
-              width: 76,
-              child: Text(k,
-                  style: TextStyle(color: Brand.offline, fontSize: 12.5))),
-          Expanded(child: Text(v.isEmpty ? '—' : v,
-              style: const TextStyle(fontSize: 13))),
-        ]),
-      );
 
   // ── devices tab ───────────────────────────────────────────────────────────
 
@@ -1117,14 +1087,14 @@ class _HomePageState extends State<HomePage> {
                   ),
                   if (d['guest'] == true) ...[
                     const SizedBox(width: 6),
-                    _tag('guest', Brand.teal),
+                    Tag('guest', Brand.teal),
                   ] else if (unnamed) ...[
                     const SizedBox(width: 6),
-                    _tag('unnamed', Brand.fair),
+                    Tag('unnamed', Brand.fair),
                   ],
                   if (offline) ...[
                     const SizedBox(width: 6),
-                    _tag('${d['Status']}', Brand.offline),
+                    Tag('${d['Status']}', Brand.offline),
                   ],
                 ]),
                 const SizedBox(height: 2),
@@ -1171,16 +1141,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _tag(String text, Color color) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-        decoration: BoxDecoration(
-            color: color.withValues(alpha: .16),
-            borderRadius: BorderRadius.circular(4)),
-        child: Text(text,
-            style: TextStyle(
-                fontSize: 9.5, color: color, fontWeight: FontWeight.w600)),
-      );
-
   Widget _groupHeader(String label, List<Map> items) {
     final key = '$_groupBy:$label';
     final collapsed = _collapsed.contains(key);
@@ -1190,31 +1150,13 @@ class _HomePageState extends State<HomePage> {
     final avg = rssis.isEmpty
         ? null
         : (rssis.reduce((a, b) => a + b) / rssis.length).round();
-    final cs = Theme.of(context).colorScheme;
-    return InkWell(
+    return GroupHeader(
+      label: label,
+      count: '${items.length} device${items.length == 1 ? '' : 's'} · $online online'
+          '${avg != null ? ' · avg $avg dBm' : ''}',
+      collapsed: collapsed,
       onTap: () => setState(() =>
           collapsed ? _collapsed.remove(key) : _collapsed.add(key)),
-      child: Container(
-        color: Brand.surfaceAlt,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-        child: Row(children: [
-          Icon(collapsed ? Icons.chevron_right_rounded : Icons.expand_more_rounded,
-              size: 17, color: Brand.teal),
-          const SizedBox(width: 5),
-          Text(label,
-              style: const TextStyle(
-                  fontSize: 12, fontWeight: FontWeight.w700, letterSpacing: .2)),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Text(
-              '${items.length} device${items.length == 1 ? '' : 's'} · $online online'
-              '${avg != null ? ' · avg $avg dBm' : ''}',
-              style: TextStyle(
-                  fontSize: 11, color: cs.onSurface.withValues(alpha: .45)),
-            ),
-          ),
-        ]),
-      ),
     );
   }
 
@@ -1227,13 +1169,9 @@ class _HomePageState extends State<HomePage> {
           visualDensity: VisualDensity.compact,
           materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
         );
-    final search = TextField(
-      style: const TextStyle(fontSize: 13),
-      decoration: const InputDecoration(
-        prefixIcon: Icon(Icons.search_rounded, size: 17),
-        prefixIconConstraints: BoxConstraints(minWidth: 34, minHeight: 30),
-        hintText: 'Search devices…',
-      ),
+    final search = SearchField(
+      text: _filter,
+      hint: 'Search devices…',
       onChanged: (v) => setState(() => _filter = v),
     );
     final group = _dropdown('Group', _groupBy, const {

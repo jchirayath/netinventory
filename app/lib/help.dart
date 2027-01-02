@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'api.dart';
 import 'theme.dart';
+import 'widgets.dart';
 
 // --- Pure helpers (unit-tested) ----------------------------------------------
 
@@ -113,13 +114,18 @@ class _HelpScreenState extends State<HelpScreen> {
   @override
   void initState() {
     super.initState();
-    widget.api.helpIndex().then((d) {
-      if (mounted) setState(() => _docs = d);
-    }).catchError((Object e) {
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final d = await widget.api.helpIndex();
+      if (mounted) setState(() { _docs = d; _error = null; });
+    } catch (e) {
       if (mounted) {
         setState(() => _error = e is ApiError && e.notFound ? 'This copy has no Help yet (update netinventory on it).' : '$e');
       }
-    });
+    }
   }
 
   @override
@@ -127,7 +133,7 @@ class _HelpScreenState extends State<HelpScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Help')),
       body: _error != null
-          ? Padding(padding: const EdgeInsets.all(20), child: Text(_error!, style: TextStyle(color: Brand.weak)))
+          ? MessageView(_error!, onRetry: _load)
           : _docs == null
               ? const Center(child: CircularProgressIndicator())
               : ListView(children: [
