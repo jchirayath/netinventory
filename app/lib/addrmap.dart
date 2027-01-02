@@ -66,10 +66,13 @@ class AddressMap extends StatelessWidget {
     final by = devicesByHost(devices, prefix);
     final used = by.keys.where((n) => n > 0 && n < 255).length;
     final now = DateTime.now();
-    return Container(
+    return Card(
       margin: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-      decoration: BoxDecoration(
-          color: Brand.surface, borderRadius: BorderRadius.circular(10), border: Border.all(color: Brand.line)),
+      elevation: 0,
+      color: Brand.surface,
+      clipBehavior: Clip.antiAlias, // a Material, so the tap highlight shows
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10), side: BorderSide(color: Brand.line)),
       child: Theme(
         data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
