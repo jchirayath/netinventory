@@ -894,6 +894,14 @@ or listed as a reference. Bluetooth-only models are reference only.
 only. Map each once by reading the device's Wi-Fi Address (iOS: Settings → Wi-Fi → ⓘ);
 the private MAC is stable per network, so the label sticks.
 
+Apple needs a person to sign in (password and a code), so its list isn't
+fetched on a schedule. To refresh it, sign in to account.apple.com (Devices)
+and icloud.com/find (which also lists Family Sharing devices), put both lists
+in one `Name;Model;Owner` CSV, and run `netinv apple-import FILE`: it shows what was
+added and removed and which inventory device has the same name. `--apply` saves
+it to `cloud_devices.csv`, replacing the earlier Apple list; the inventory
+itself isn't changed.
+
 ## Configuration
 
 Settings resolve **env var → config file → default**. The config file is an INI

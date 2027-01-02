@@ -6345,6 +6345,78 @@ def _adjacent_mac(mac, master):
     return hits[0] if len(hits) == 1 else ""
 
 
+CLOUD_REF_FIELDS = ("Provider", "Name", "Model", "MAC", "IP", "Owner")
+
+
+def load_cloud_ref():
+    """The reference list of name-only cloud devices."""
+    if not os.path.exists(CLOUD_REF):
+        return []
+    with open(CLOUD_REF, newline="", encoding="utf-8-sig") as f:
+        return list(csv.DictReader(f, delimiter=";"))
+
+
+def write_cloud_ref(ran, items):
+    """Replace the rows of the providers in `ran` with `items`; providers not
+    in this run (e.g. `netinv cloud govee` alone) keep their earlier rows."""
+    import io
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=";")
+    w.writerow(CLOUD_REF_FIELDS)
+    for r in load_cloud_ref():
+        if r.get("Provider") not in ran:
+            w.writerow([r.get(k, "") for k in CLOUD_REF_FIELDS])
+    for it in items:
+        w.writerow([it["provider"], it["name"], it["model"], it["mac"], it["ip"], it.get("owner", "")])
+    store.write_text(CLOUD_REF, out.getvalue())
+
+
+def read_apple_list(path):
+    """[(name, model, owner)] from a `Name;Model;Owner` CSV of an Apple device
+    list (Owner, a Family Sharing member, may be left out).
+    Exits on a file that isn't one, so a bad read can't empty the list."""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rd = csv.DictReader(f, delimiter=";")
+        if not {"Name", "Model"} <= set(rd.fieldnames or ()):
+            sys.exit("  ! not an Apple device list: the first line must be Name;Model")
+        rows = [tuple((r.get(k) or "").strip() for k in ("Name", "Model", "Owner")) for r in rd]
+    rows = [r for r in rows if r[0]]
+    if not rows:
+        sys.exit("  ! the list has no devices; nothing changed")
+    return rows
+
+
+def cmd_apple_import(args):
+    """Update the saved Apple devices (cloud_devices.csv) from a list read off
+    Apple's own pages. A preview unless --apply; the inventory is never
+    changed, only compared."""
+    import collections
+    import connectors
+    new = read_apple_list(args.file)
+    old = [tuple(r.get(k) or "" for k in ("Name", "Model", "Owner")) for r in load_cloud_ref()
+           if r.get("Provider") == "apple"]
+    was, now = collections.Counter(old), collections.Counter(new)
+    key = lambda n: re.sub(r"[^a-z0-9]", "", (n or "").lower())  # noqa: E731
+    known = collections.defaultdict(list)
+    for mac, row in load_master().items():
+        for k in {key(row["Device"]), key(row["Hostname"])} - {""}:
+            known[k].append(f"{row['Device'] or '(unnamed)'} [{row['Status']}]")
+    print(f"  {len(new)} Apple device(s) in the list, {len(old)} saved before")
+    line = lambda d: f"{d[2][:9]:9} {d[0][:28]:28} {d[1][:22]:22}"  # noqa: E731
+    for d, n in sorted(now.items(), key=lambda x: (x[0][2], x[0])):
+        print(f"  {'+' if n > was[d] else ' '} {line(d)} {', '.join(known.get(key(d[0]), [])) or '-'}"
+              + (f" (x{n})" if n > 1 else ""))
+    for d, n in sorted((was - now).items()):
+        print(f"  - {line(d)} no longer listed" + (f" (x{n})" if n > 1 else ""))
+    print(f"  {sum((now - was).values())} added, {sum((was - now).values())} removed "
+          "(a renamed device counts as both)")
+    if not args.apply:
+        print("  preview only: add --apply to save it")
+        return
+    write_cloud_ref({"apple"}, [dict(connectors._item("apple", n, model=m), owner=o) for n, m, o in new])
+    print(f"  saved to {CLOUD_REF}")
+
+
 def cloud_merge(master, items):
     """Merge cloud connector results into the inventory. Cloud names are the
     user's own app names, so they fill a blank Device and update Hostname.
@@ -6389,19 +6461,7 @@ def cloud_merge(master, items):
     for mac, row in master.items():
         row["AppNames"] = home.format_app_names(apps.get(mac, {}))
 
-    # write the reference list of name-only devices; providers not in this run
-    # (e.g. `netinv cloud govee` alone) keep their earlier rows
-    kept = []
-    if os.path.exists(CLOUD_REF):
-        with open(CLOUD_REF, newline="") as f:
-            kept = [r for r in csv.DictReader(f, delimiter=";") if r.get("Provider") not in ran]
-    with open(CLOUD_REF, "w", newline="") as f:
-        w = csv.writer(f, delimiter=";")
-        w.writerow(["Provider", "Name", "Model", "MAC", "IP"])
-        for r in kept:
-            w.writerow([r.get(k, "") for k in ("Provider", "Name", "Model", "MAC", "IP")])
-        for it in ref:
-            w.writerow([it["provider"], it["name"], it["model"], it["mac"], it["ip"]])
+    write_cloud_ref(ran, ref)
     print(f"  cloud: matched {matched} to MACs; {len(ref)} name-only -> {CLOUD_REF}")
     return matched
 
@@ -10983,6 +11043,12 @@ def main():
     sr.add_argument("--once", action="store_true", help="one round, then exit")
     sr.add_argument("--force", action="store_true", help="even on the scanner")
     sr.set_defaults(func=cmd_sources_run)
+
+    ai = sub.add_parser("apple-import", help="update the saved Apple devices from a Name;Model;Owner CSV "
+                                             "read off Apple's device pages")
+    ai.add_argument("file", help="the CSV")
+    ai.add_argument("--apply", action="store_true", help="save it (default: preview)")
+    ai.set_defaults(func=cmd_apple_import)
 
     h = sub.add_parser("history", help="join history + current record for a device")
     h.add_argument("query", help="MAC or name substring")
