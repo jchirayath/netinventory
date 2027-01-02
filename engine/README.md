@@ -442,7 +442,7 @@ with battery changes marked, every level reading, and every logged change
 |---|---|
 | `/` | every device: search, group, sort, rename (with `--allow-write`) |
 | `/rooms` | a board of devices by room, type or app. Drag a device to move it, filter by room/type/app, and add, rename or delete rooms, types and apps. Writes `home.csv`, `rooms.csv`, `types.csv`, `apps.csv` |
-| `/tree` | the same devices as a tree: branch by room, app, type or hub, and again by a second one (lights, then by app). What connects through a hub sits under it; each device's chips (apps, type, room, hub) jump to that branch. The address holds the view: `/tree?app=smartlife`, `/tree?type=light&then=app` |
+| `/tree` | the same devices as a tree: branch by room, app, type or hub, and again by a second one (lights, then by app). What connects through a hub sits under it; each device's chips (apps, type, room, hub) jump to that branch. It also shows the appliances Sense detects (from Home Assistant), which appear on no other page and never enter `home.csv`; a checkbox hides them. The address holds the view: `/tree?app=smartlife`, `/tree?type=light&then=app` |
 | `/batteries` | battery levels, change log and details (see above) |
 
 | Read (GET) | Write (POST, needs `--allow-write`) |
