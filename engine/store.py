@@ -9,14 +9,29 @@ this side and delete them on the other copies too.
 
 The CSVs are ';'-separated UTF-8 with a header row. Standard library only."""
 import csv
+import functools
 import io
 import os
+import threading
+
+# Held around a read-change-write of a data file that more than one thread of
+# a process does (the watch syncs while it scans), so neither undoes the other.
+LOCK = threading.RLock()
+
+
+def locked(fn):
+    """A function that holds LOCK: only for quick ones (no network in it)."""
+    @functools.wraps(fn)
+    def run(*a, **kw):
+        with LOCK:
+            return fn(*a, **kw)
+    return run
 
 
 def write_text(path, text, mode=None):
     """Replace path with text atomically; mode (e.g. 0o600) for secrets.
     Without one, the file keeps the permissions it had."""
-    tmp = f"{path}.tmp{os.getpid()}"
+    tmp = f"{path}.tmp{os.getpid()}-{threading.get_ident()}"
     if mode is None:
         try:
             mode = os.stat(path).st_mode & 0o777

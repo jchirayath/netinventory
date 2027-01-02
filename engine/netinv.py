@@ -364,19 +364,20 @@ def save_master(rows, base=None):
     this run loaded the file), first take every Device/Notes value that
     changed on disk since then, and every MAC added there, so a slow scan
     cannot undo a rename made meanwhile."""
-    if base is not None:
-        for mac, d in load_master().items():
-            if mac not in rows:
-                if mac not in base:              # added while we ran (e.g. `name`)
-                    rows[mac] = d
-                continue
-            was = base.get(mac, ("",) * len(USER_FIELDS))
-            for i, f in enumerate(USER_FIELDS):
-                if d[f] != was[i]:               # someone else changed it: theirs wins
-                    rows[mac][f] = d[f]
-    # sorted by IP address (devices with no current IP sort last)
-    ordered = sorted(rows.values(), key=lambda r: ip_key(r["IP"]))
-    store.write_rows(MASTER, FIELDS, ordered)    # atomic: readers never see half a file
+    with store.LOCK:                     # a sync in this process may be writing it too
+        if base is not None:
+            for mac, d in load_master().items():
+                if mac not in rows:
+                    if mac not in base:              # added while we ran (e.g. `name`)
+                        rows[mac] = d
+                    continue
+                was = base.get(mac, ("",) * len(USER_FIELDS))
+                for i, f in enumerate(USER_FIELDS):
+                    if d[f] != was[i]:               # someone else changed it: theirs wins
+                        rows[mac][f] = d[f]
+        # sorted by IP address (devices with no current IP sort last)
+        ordered = sorted(rows.values(), key=lambda r: ip_key(r["IP"]))
+        store.write_rows(MASTER, FIELDS, ordered)    # atomic: readers never see half a file
 
 
 # --------------------------------------------------------------------------- #
@@ -1727,6 +1728,7 @@ def can_send_email():
     return mode == "queue" or (mode in ("direct", "send") and email_ready())
 
 
+@store.locked
 def queue_mail(subject, body):
     """Leave one message in outbox.csv (synced) for the copy that sends."""
     import secrets
@@ -1784,9 +1786,10 @@ def outbox_pass():
             last_err = msg
             changed[r["Id"]] = dict(r, Tries=str(int(r["Tries"] or 0) + 1), Error=msg[:200])
     # re-read: mail queued meanwhile stays
-    now_rows = store.read_rows(OUTBOX, OUTBOX_FIELDS)
-    store.write_rows(OUTBOX, OUTBOX_FIELDS, [changed.get(r["Id"], r) for r in now_rows
-                                             if r["Id"] not in gone])
+    with store.LOCK:
+        now_rows = store.read_rows(OUTBOX, OUTBOX_FIELDS)
+        store.write_rows(OUTBOX, OUTBOX_FIELDS, [changed.get(r["Id"], r) for r in now_rows
+                                                 if r["Id"] not in gone])
     sent = len(gone) - sum(1 for i in gone if i in changed)
     source_ok("email", not last_err, count=sent,
               message=last_err[:200] if last_err else f"{sent} sent from the outbox")
@@ -3398,9 +3401,13 @@ def cmd_watch(args):
         # mail queued for the website goes on its way within the minute
         if sync_target and (time.time() - last_sync >= sync_every
                             or (_MAIL_QUEUED[0] and time.time() - last_sync >= 60)):
-            _MAIL_QUEUED[0] = False
-            last_sync = time.time()
-            run_sync(sync_target)
+            mail, _MAIL_QUEUED[0] = _MAIL_QUEUED[0], False
+            if args.once:                # the process ends here: see it through
+                run_sync(sync_target)
+            elif start_sync(sync_target):
+                last_sync = time.time()
+            else:                        # still at the last one: ask again next poll
+                _MAIL_QUEUED[0] = mail or _MAIL_QUEUED[0]
         if not blind:                    # a blind watch shouldn't look healthy outside
             heartbeat()
         if args.once:
@@ -3913,8 +3920,8 @@ def refresh_source(src, master=None):
         elif not traffic_running():
             threading.Thread(target=traffic_refresh, daemon=True).start()
     elif src == "sync":
-        if SYNC_TARGET:
-            run_sync(SYNC_TARGET)
+        if SYNC_TARGET:                  # only the watch has other work meanwhile
+            start_sync(SYNC_TARGET) if logs.in_service() else run_sync(SYNC_TARGET)
         else:
             source_ok("sync", False, message="no sync_target in this copy's config")
     elif src == "code":
@@ -4428,6 +4435,7 @@ def push_argv(app, mode, apply, device="", create_areas=False):
     return argv
 
 
+@store.locked
 def request_push(app, mode, apply=False, device="", create_areas=False, who=""):
     """Ask the copy that runs app to preview (or apply) a push. Returns its id."""
     import secrets
@@ -4444,6 +4452,7 @@ def request_push(app, mode, apply=False, device="", create_areas=False, who=""):
     return rid
 
 
+@store.locked
 def _put_push_result(rid, entry):
     import sources
     d = sources._load_json(PUSH_RESULTS)
@@ -4474,8 +4483,9 @@ def push_requests_pass():
     if not mine:
         return 0
     ids = {r["Id"] for r in mine}
-    store.write_rows(PUSH_REQUESTS, PUSH_FIELDS,
-                     [r for r in store.read_rows(PUSH_REQUESTS, PUSH_FIELDS) if r["Id"] not in ids])
+    with store.LOCK:
+        store.write_rows(PUSH_REQUESTS, PUSH_FIELDS, [
+            r for r in store.read_rows(PUSH_REQUESTS, PUSH_FIELDS) if r["Id"] not in ids])
     for r in mine:
         apply = r["Apply"] == "yes"
         base = {"app": r["App"], "mode": r["Mode"], "device": r["Device"], "apply": apply,
@@ -4538,6 +4548,7 @@ def runs_checks_here():
     return NODE == "scanner"
 
 
+@store.locked
 def request_refresh(src, who=""):
     """Leave a request for the copy that runs src (refresh_requests.csv,
     which syncs everywhere); '*' asks every copy to read all its sources."""
@@ -4563,11 +4574,12 @@ def refresh_requests_pass(master=None):
     clear those rows (the others wait for their copy). Returns None when
     nothing was asked here, else whether every source should be read now."""
     import store
-    rows = store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS)
-    mine = [r for r in rows if _request_mine(r["Source"])]
-    if not mine:
-        return None
-    store.write_rows(REFRESH_REQUESTS, REFRESH_FIELDS, [r for r in rows if r not in mine])
+    with store.LOCK:
+        rows = store.read_rows(REFRESH_REQUESTS, REFRESH_FIELDS)
+        mine = [r for r in rows if _request_mine(r["Source"])]
+        if not mine:
+            return None
+        store.write_rows(REFRESH_REQUESTS, REFRESH_FIELDS, [r for r in rows if r not in mine])
     everything = any(r["Source"].startswith("*") for r in mine)
     todo = {r["Source"] for r in mine if not r["Source"].startswith("*")}
     if everything:
@@ -4717,6 +4729,7 @@ def monitor_pass(master, seen_online=None, *, do_email=False, do_notify=False,
     return alerts
 
 
+@store.locked
 def auto_track_batteries(master, readings, home_rows, meta, now):
     """Every smart-home battery device gets tracked: a cloud pass that hears
     a battery no monitor names (a new Zigbee sensor in Home Assistant, an
@@ -4742,6 +4755,7 @@ def auto_track_batteries(master, readings, home_rows, meta, now):
     return [m["Device"] for m, _ in rows]
 
 
+@store.locked
 def record_battery_levels(before, after):
     """Append changed battery levels to battery_history.csv, and log a
     detected replacement when a level jumps from low to high."""
@@ -5239,13 +5253,34 @@ def _redact(text, spec):
     return text[:200]
 
 
+_SYNCING = threading.Lock()              # one sync at a time in this process
+
+
+def start_sync(spec):
+    """run_sync beside the scanning, which it would hold up for a minute or
+    two when the other copy's connection is slow. False, and nothing started,
+    while the last one is still at it."""
+    if _SYNCING.locked():
+        return False
+    threading.Thread(target=run_sync, args=(spec,), daemon=True, name="sync").start()
+    return True
+
+
 def run_sync(spec, dry_run=False, scanner=None):
     """Sync with another copy; a failure is printed, never raised, so a
-    Pi that's down can't stop the watch. Returns the changed files or None."""
+    Pi that's down can't stop the watch. Waits for one that is running.
+    Returns the changed files or None."""
+    with _SYNCING:
+        return _run_sync(spec, dry_run, scanner)
+
+
+def _run_sync(spec, dry_run, scanner):
     import sync
+    began = time.monotonic()
     for attempt in range(3):
         try:
             changed = sync.sync(DATA_DIR, sync.target(spec, SYNC_KEY), dry_run=dry_run,
+                                log=lambda m: (logs.problem if "skipped" in m else logs.note)(m.strip()),
                                 scanner=SYNC_SCANNER if scanner is None else scanner)
             break
         except sync.Conflict as e:       # an edit landed mid-sync; merge again
@@ -5266,7 +5301,9 @@ def run_sync(spec, dry_run=False, scanner=None):
         log(f"sync with {spec} (dry run, nothing written): "
             + (f"{len(changed)} file(s) would merge" if changed else "in step"))
     else:
-        log(f"sync with {spec}: " + (f"{len(changed)} file(s) merged" if changed else "in step"))
+        log(f"sync with {spec}: "
+            + (f"{len(changed)} file(s) merged ({', '.join(sorted(changed))})" if changed else "in step")
+            + f", {time.monotonic() - began:.0f} s")
     return changed
 
 

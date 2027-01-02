@@ -300,7 +300,9 @@ class SshTarget:
         cmd = (f"cd {engine} && P=.venv/bin/python; [ -x $P ] || P=python3; "
                f"$P netinv.py {sub}")
         key = ["-i", self.key, "-o", "IdentitiesOnly=yes"] if self.key else []
-        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *key, "--",
+        # -C: the files are text, megabytes of it each way; packed, a slow
+        # Wi-Fi link carries them in a sixth of the time
+        r = subprocess.run(["ssh", "-C", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", *key, "--",
                             self.host, cmd], input=stdin, capture_output=True, text=True,
                            timeout=120)
         if r.returncode != 0:
@@ -364,7 +366,8 @@ def agent_import(data_dir, files, expect):
     for name in files:
         if name not in FILES or not isinstance(files[name], str):
             raise ValueError(f"refusing to write {name!r}")
-    import_dir(data_dir, _reconcile(data_dir, files, expect))
+    with store.LOCK:                     # nothing changes between the look and the write
+        import_dir(data_dir, _reconcile(data_dir, files, expect))
 
 
 # Files this copy itself rewrites every few minutes (a source's status and

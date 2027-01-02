@@ -167,6 +167,7 @@ def inactive(path=None, now=None):
     return out
 
 
+@store.locked
 def update(path, src, *, enabled=None, pause=None, note=None, runs_on=None, who="",
            now=None):
     """Change one source's row; returns it. enabled: True/False; pause: a
@@ -211,6 +212,7 @@ def update(path, src, *, enabled=None, pause=None, note=None, runs_on=None, who=
     return row
 
 
+@store.locked
 def forget(path, src):
     """Remove src's row (the source is deleted)."""
     rows = load(path)
@@ -230,6 +232,7 @@ def _load_json(path):
         return {}
 
 
+@store.locked
 def _save_entry(path, key, entry):
     d = _load_json(path)
     d[key] = entry
