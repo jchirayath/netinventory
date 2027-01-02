@@ -120,7 +120,7 @@ class TestHealth(unittest.TestCase):
         with mock.patch.dict(connectors.BATTERY_READERS, {"smartthings": boom,
                                                           "tuya": lambda c: [{"x": 1}]}, clear=True), \
                 mock.patch.object(connectors, "creds", return_value={"token": "t"}):
-            connectors.batteries(log=lambda *a: None, ble=False,
+            connectors.batteries(ble=False,
                                  report=lambda *a: seen.append(a))
         self.assertEqual(sorted(seen), [("smartthings", False, None, "401 Unauthorized"),
                                         ("tuya", True, 1, "")])

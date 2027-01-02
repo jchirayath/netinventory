@@ -145,7 +145,8 @@ class TestKeychainAskedOnce(unittest.TestCase):
         self.assertEqual(len(self.asked), 1)
         self.mtime = 2                                # another program changed the Keychain
         self.ask()
-        with mock.patch.object(connectors.subprocess, "run"):
+        with mock.patch.object(connectors.subprocess, "run",
+                               return_value=types.SimpleNamespace(returncode=0)):
             connectors.kc_set("x", "user", "v")       # this one did
         self.ask()
         self.assertEqual(len(self.asked), 3)

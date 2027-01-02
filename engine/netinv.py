@@ -42,8 +42,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
+import logs
 import store
 
 HERE = os.path.dirname(os.path.abspath(__file__))     # code + read-only assets
@@ -221,7 +222,7 @@ def now_stamp():
 # and a buffered warning would arrive hours late or die with the process.
 # One-off commands keep plain print(): that output is for the person typing.
 def log(msg, level="INFO"):
-    print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {level:<5} {msg.strip()}", flush=True)
+    logs.line(msg, level)
     trim_log()
 
 
@@ -406,21 +407,25 @@ def import_csv(path):
 def local_scan(do_sweep=True):
     """nmap ping-sweep (populates ARP) then read the system ARP table."""
     if do_sweep:
-        print(f"  ping-sweeping {SUBNET} (nmap -sn)...")
+        logs.note(f"ping-sweeping {SUBNET} (nmap -sn)...")
         try:
-            subprocess.run(["nmap", "-sn", "-n", SUBNET],
+            # -T4: on a LAN it finds the same hosts in less time, and slow_sweep
+            # asks the ones it missed again
+            subprocess.run(["nmap", "-sn", "-n", "-T4", SUBNET],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=180)
         except FileNotFoundError:
-            print("  ! nmap not found - relying on existing ARP cache")
+            logs.problem("nmap not found - relying on existing ARP cache")
         except subprocess.TimeoutExpired:
-            print("  ! nmap sweep timed out - using whatever ARP learned so far")
+            logs.problem("nmap sweep timed out - using whatever ARP learned so far")
         slow_sweep(set(arp_table()))
 
-    out = [{"mac": mac, "ip": ip, "vendor": "", "hostname": reverse_name(ip),
+    hosts = arp_table()
+    names = reverse_names(hosts)
+    out = [{"mac": mac, "ip": ip, "vendor": "", "hostname": names.get(ip, ""),
             "source": "scan", "online": True}
-           for ip, mac in arp_table().items()]
-    print(f"  local scan found {len(out)} hosts on {SUBNET}")
+           for ip, mac in hosts.items()]
+    logs.note(f"local scan found {len(out)} hosts on {SUBNET}")
     return out
 
 
@@ -495,12 +500,12 @@ def arp_table():
         (p for p in ("/usr/sbin/arp", "/sbin/arp", "/usr/bin/arp") if os.path.exists(p)), None
     )
     if not arp_bin:
-        print("  ! arp not found (looked on PATH, /usr/sbin, /sbin, /usr/bin)")
+        logs.problem("arp not found (looked on PATH, /usr/sbin, /sbin, /usr/bin)")
         return table
     try:
         arp = subprocess.run([arp_bin, "-an"], capture_output=True, text=True, timeout=15).stdout
     except Exception as e:  # noqa: BLE001
-        print(f"  ! arp failed: {e}")
+        logs.problem(f"arp failed: {e}")
         return table
     for line in arp.splitlines():
         # Two output formats, and they differ in a way that matters:
@@ -526,15 +531,49 @@ def arp_table():
 
 
 def reverse_name(ip):
+    """The name server's name for ip, without its domain, or ''. Can block for
+    as long as the system's resolver likes: use reverse_names."""
     try:
-        socket.setdefaulttimeout(1.0)
-        name = socket.gethostbyaddr(ip)[0]
-        # strip trailing .local / .lan / domain for readability
-        return name.split(".")[0] if name else ""
-    except (socket.herror, socket.gaierror, OSError):
+        return socket.gethostbyaddr(ip)[0].split(".")[0]
+    except (OSError, UnicodeError):
         return ""
-    finally:
-        socket.setdefaulttimeout(None)
+
+
+def reverse_names(ips, wait=5.0, workers=16):
+    """{ip: name} for those with one, asked side by side and given up on after
+    `wait` seconds in all. The name server may be the internet provider's: with
+    the connection down each question takes many seconds to fail, which one
+    after another held a scan up for minutes. Python can't time out a lookup
+    (socket.setdefaulttimeout doesn't apply), so a stuck one is left behind in
+    a daemon thread, which takes no more work after the deadline."""
+    import queue
+    todo, done = queue.SimpleQueue(), queue.SimpleQueue()
+    ips = list(dict.fromkeys(ips))
+    for ip in ips:
+        todo.put(ip)
+    end = time.monotonic() + wait
+
+    def work():
+        while time.monotonic() < end:
+            try:
+                ip = todo.get_nowait()
+            except queue.Empty:
+                return
+            done.put((ip, reverse_name(ip)))
+
+    for _ in range(min(workers, len(ips))):
+        threading.Thread(target=work, daemon=True, name="name lookup").start()
+    out = {}
+    for n in range(len(ips)):
+        try:
+            ip, name = done.get(timeout=max(0, end - time.monotonic()))
+        except queue.Empty:
+            logs.problem(f"name lookups: no answer for {len(ips) - n} of {len(ips)} addresses "
+                         f"in {wait:g} s (name server slow, or the internet down?)")
+            break
+        if name:
+            out[ip] = name
+    return out
 
 
 def ssdp_discover(timeout=3):
@@ -561,7 +600,7 @@ def ssdp_discover(timeout=3):
             if m and is_lan_ip(addr[0]):
                 locs.setdefault(addr[0], m.group(1).decode("ascii", "replace"))
     except OSError as e:
-        print(f"  ! SSDP failed: {e}")
+        logs.problem(f"SSDP failed: {e}")
         return []
     finally:
         try:
@@ -596,7 +635,7 @@ def ssdp_discover(timeout=3):
         if mac and name:
             out.append({"mac": mac, "ip": ip, "vendor": vendor, "hostname": name,
                         "source": "ssdp", "online": True})
-    print(f"  SSDP discovered {len(out)} named devices")
+    logs.note(f"SSDP discovered {len(out)} named devices")
     return out
 
 
@@ -736,7 +775,7 @@ def mdns_discover(timeout=3):
                 except (struct.error, IndexError, ValueError):
                     pass                     # one malformed packet must not end the scan
     except OSError as e:
-        print(f"  ! mDNS failed: {e}")
+        logs.problem(f"mDNS failed: {e}")
         return []
     finally:
         try:
@@ -780,7 +819,7 @@ def mdns_discover(timeout=3):
             out.append({"mac": mac, "ip": ip, "vendor": "", "hostname": name,
                         "source": "mdns", "online": True})
             seen_ip.add(ip)
-    print(f"  mDNS discovered {len(out)} named devices")
+    logs.note(f"mDNS discovered {len(out)} named devices")
     return out
 
 
@@ -887,7 +926,7 @@ def _router_read(user, password):
     """
     cd = _router_cooldown_remaining()
     if cd > 0:
-        print(f"  ! router in lockout cooldown (~{cd} min left); skipping login")
+        logs.problem(f"router in lockout cooldown (~{cd} min left); skipping login")
         _ROUTER_WHY[0] = f"login failed recently; waiting {cd} min before retrying"
         return []
 
@@ -914,7 +953,7 @@ def _router_read(user, password):
     else:
         # 2) Session missing/expired -> log in once.
         if not password:
-            print("  ! router: no password available; skipping")
+            logs.problem("router: no password available; skipping")
             _ROUTER_WHY[0] = "no gateway password stored (netinv set-router-password)"
             return []
         try:
@@ -925,7 +964,7 @@ def _router_read(user, password):
             html = opener.open(f"{base}/connected_devices_computers.jst",
                                timeout=15).read().decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
-            print(f"  ! router login/scrape failed: {e}")
+            logs.problem(f"router login/scrape failed: {e}")
             _ROUTER_WHY[0] = f"couldn't reach the gateway: {e}"
             return []
         if not _router_valid(html):
@@ -935,7 +974,7 @@ def _router_read(user, password):
             # retrying a bad password each run is what trips the real lockout.
             with open(ROUTER_COOLDOWN_FILE, "w") as f:
                 f.write(now_stamp())
-            print(f"  ! router login failed (no device data): wrong password, or the "
+            logs.problem(f"router login failed (no device data): wrong password, or the "
                   f"gateway locked the account.\n    Not retrying for {ROUTER_COOLDOWN_MIN} "
                   f"min. Check the password at http://{ROUTER_HOST}, then run "
                   f"./netinv.py set-router-password (clears the wait).")
@@ -2864,7 +2903,7 @@ def write_xlsx(master):
     try:
         import xlsxwriter
     except ImportError:
-        print("  ! xlsx skipped (`pip install xlsxwriter`)")
+        logs.problem("xlsx skipped (`pip install xlsxwriter`)")
         return
 
     rows = sorted(master.values(), key=lambda r: ip_key(r["IP"]))
@@ -2983,7 +3022,7 @@ def write_xlsx(master):
         ws4.freeze_panes(1, 0)
 
     wb.close()
-    print(f"  wrote {REPORT_XLSX}")
+    logs.note(f"wrote {REPORT_XLSX}")
 
 
 def write_reports(master):
@@ -3055,7 +3094,7 @@ def _write_reports(master):
             r = rows[0]
             f.write(f"| {r['Status']} | {rssi_label(rssi_of(r)) or '—'} | {r['IP']} "
                     f"| {r['MAC']} | {r['Vendor']} | {r['Hostname']} |\n")
-    print(f"  wrote {REPORT_MD}\n  wrote {REPORT_BY_DEVICE}")
+    logs.note(f"wrote {REPORT_MD}\n  wrote {REPORT_BY_DEVICE}")
     write_xlsx(master)
 
 
@@ -3235,6 +3274,7 @@ def cmd_update(args):
 
 def cmd_watch(args):
     """Poll the network on an interval and alert when a new device joins."""
+    logs.service()
     import time
     use_router = not args.no_router
     print(f"  watching {SUBNET} every {args.interval}s "
@@ -3278,7 +3318,7 @@ def cmd_watch(args):
         before_status = {m: r["Status"] for m, r in master.items()}
         before_detail = detail_snapshot(master)
         before_seen = {m: r["LastSeen"] for m, r in master.items()}
-        sightings = []
+        sightings, scan_began = [], time.monotonic()
         if use_router and creds[1] and src_here("gateway"):
             sightings += router_scan(*creds)
         # Only hosts answering now count, so leave/back times are this poll's,
@@ -3295,6 +3335,9 @@ def cmd_watch(args):
         # every status as it is instead of marking the house offline, logging
         # a 'leave' per device and alerting on each monitor half an hour on.
         blind = poll_is_blind(sightings)
+        heard = Counter(s["source"] for s in sightings)
+        took = (f"scan {time.monotonic() - scan_began:.0f} s: "
+                + ", ".join(f"{k} {v}" for k, v in heard.items()))
         source_ok("scan", not blind, count=len({s["mac"] for s in sightings}) or None,
                   message=f"the scan heard nothing on {SUBNET}" if blind else "")
         if blind:
@@ -3320,7 +3363,7 @@ def cmd_watch(args):
             left, back = report_presence(master, before_status)
             changes = report_changes(master, before_detail)
             log(f"poll #{n}: {len(seen)} online, {len(new)} new, "
-                f"{len(changes)} changed, {len(left)} left, {len(back)} back")
+                f"{len(changes)} changed, {len(left)} left, {len(back)} back ({took})")
             if args.email:
                 email_events(master, new, changes, long_absent(back, before_seen))
             write_reports(master)
@@ -3628,6 +3671,7 @@ def node_pass(clocks, on_change=None):
 def cmd_sources_run(args):
     """Run the sources assigned to this copy (the Pi: netinventory-sources
     service). The scanner runs its own from watch; the website from serve."""
+    logs.service()
     if NODE == "scanner" and not args.force:
         sys.exit("  this copy is the scanner: watch runs its sources (--force to run anyway)")
     clocks = {}
@@ -4206,7 +4250,10 @@ def set_credentials(src, values):
     else:
         for k in names:                 # in field order
             if k in vals:
-                connectors.kc_set(src, k, vals[k])
+                try:
+                    connectors.kc_set(src, k, vals[k])
+                except OSError as e:
+                    raise ValueError(f"not stored: {e}") from e
     write_node_info()
     return [k for k in names if k in vals]
 
@@ -5274,6 +5321,7 @@ def cmd_agent(args):
     when the server says something changed, and every AGENT_EVERY regardless.
     This copy's scan data, levels and events replace the server's (it doesn't
     scan); edits merge both ways (sync.py). Prints only changes and errors."""
+    logs.service()
     import sync
     import monitor
     try:
@@ -8655,13 +8703,13 @@ const batteryLow=s=>!!s.possibly_dead||(s.pct!=null&&s.pct<=(s.threshold||20));
 // server's own words when it gave any (a 403's reason, for one).
 async function getText(path){let r;
  try{r=await fetch(path)}catch(e){throw new Error('no answer: the server is away, or your sign-in has expired')}
- if(!r.ok)throw new Error('the server answered '+r.status);return r.text()}
+ if(!r.ok)throw new Error('the server answered '+r.status+' to '+path.split('?')[0]);return r.text()}
 async function getJSON(path){const t=await getText(path);
  try{return JSON.parse(t)}catch(e){throw new Error('the answer made no sense; your sign-in may have expired')}}
 async function postJSON(path,body){let r;
  try{r=await fetch(path.replace(/^\//,''),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
  catch(e){throw new Error('no answer: the server is away, or your sign-in has expired')}
- const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'the server answered '+r.status);return j}
+ const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'the server answered '+r.status+' to '+path);return j}
 // A message over the page (or over the open dialog): news goes by itself, a
 // failure stays until it is clicked. Not alert(), which embedded browsers
 // block without a word.
@@ -9552,6 +9600,7 @@ def cmd_export_site(args):
 
 
 def cmd_serve(args):
+    logs.service()
     srv = make_server(args)
     try:
         srv.serve_forever()
@@ -9694,7 +9743,33 @@ def make_server(args):
                   "application/json")
             return False
 
+        def send_response(self, *a, **kw):
+            self._begun = True
+            super().send_response(*a, **kw)
+
+        def _answer(self, handle):
+            """Run one request. A bug in it is logged, with where, and answered
+            with a 500; before, the client just saw the connection close."""
+            self._begun = False
+            try:
+                handle()
+            except Exception as e:  # noqa: BLE001
+                self.close_connection = True
+                if self._begun and isinstance(e, (ConnectionError, TimeoutError)):
+                    return                   # the client left during the reply
+                path = self.path.split("?")[0]
+                error(f"serve: {self.command} {path} failed: {logs.why(e)}")
+                if not self._begun:
+                    try:
+                        _send(self, 500, b'{"error":"something went wrong on the server; '
+                                         b'its log says what"}', "application/json")
+                    except OSError:
+                        pass                 # gone as well
+
         def do_GET(self):
+            self._answer(self._do_get)
+
+        def _do_get(self):
             if not self._host_ok():
                 return
             path = self.path.split("?")[0]
@@ -9788,10 +9863,8 @@ def make_server(args):
             """Every edit, and every refused one, leaves a line in audit.csv:
             who (this machine, a LAN address, the agent), what, and the answer."""
             self._status, self._raw, self._audit_detail = None, b"", ""
-            try:
-                self._do_post()
-            finally:
-                self._audit_post()
+            self._answer(self._do_post)
+            self._audit_post()
 
         def _audit_post(self):
             path = self.path.split("?")[0]
@@ -9841,7 +9914,11 @@ def make_server(args):
                 self.close_connection = True
                 _send(self, 413, b'{"error":"body too large"}', "application/json")
                 return
-            raw = self.rfile.read(n) if n else b""
+            try:
+                raw = self.rfile.read(n) if n else b""
+            except OSError:                  # it left, or stopped sending
+                self.close_connection = True
+                return
             if not agent_call:
                 self._raw = raw          # for the audit line (agent bodies are big)
             if not self._host_ok():
@@ -10511,7 +10588,13 @@ def make_server(args):
             code, body = forget_device(req.get("mac", ""))
             _send(self, code, _json.dumps(body).encode(), "application/json")
 
-    srv = http.server.ThreadingHTTPServer((args.host, args.port), Handler)
+    class Server(http.server.ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            e = sys.exc_info()[1]
+            if not isinstance(e, (ConnectionError, TimeoutError)):
+                error(f"serve: a connection failed: {logs.why(e)}")
+
+    srv = Server((args.host, args.port), Handler)
     hosts = HostCheck(args.host)
     print(f"  netinventory API on http://{args.host}:{args.port}  "
           f"(/, /rooms, /batteries, /api/devices, /api/summary, /api/alerts, /api/events, "
