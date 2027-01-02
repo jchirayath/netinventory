@@ -330,7 +330,7 @@ journald, `docker logs` or the Mac's log file as they happen.
 
 | Copy | Where the log goes |
 |---|---|
-| Mac | `engine/netinv-watch.log`, `engine/netinv-serve.log` |
+| Mac | `engine/netinv-watch.log`, `engine/netinv-serve.log` (each trims itself to its newest 5 MB once past 10 MB) |
 | Pi | `journalctl -u netinventory`, `-u netinventory-agent`, `-t netinventory-update` |
 | betty | `sudo docker logs podcast-netinventory-1` |
 
