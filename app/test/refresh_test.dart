@@ -7,23 +7,26 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:netinventory/api.dart';
 import 'package:netinventory/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class Agent {
   bool down = false, boardDown = false, signedOut = false;
   Completer<void>? hold; // answers wait for it
-  final posts = <String>[];
+  final posts = <String>[], gets = <String>[];
+  String deviceName = 'Desk Lamp';
 
   Future<http.Response> call(http.Request r) async {
     if (r.method == 'POST') {
       posts.add('${r.url.host} ${r.url.path} ${r.body}');
       return http.Response('{"ok": true}', 200);
     }
+    gets.add(r.url.path);
+    final name = r.url.host == '192.0.2.99' ? 'Other Lamp' : deviceName;
     await hold?.future;
     if (down) throw http.ClientException('no route to host');
     if (signedOut) return http.Response('{"error": "sign in again"}', 401);
-    final name = r.url.host == '192.0.2.99' ? 'Other Lamp' : 'Desk Lamp';
     final body = switch (r.url.path) {
       '/api/summary' => {'total': 1, 'online': 1},
       '/api/devices' => [
@@ -128,6 +131,80 @@ void main() {
     await settle(t);
     expect(find.text('Other Lamp'), findsWidgets);
     expect(find.text('Desk Lamp'), findsNothing);
+  });
+
+  home('an older answer never replaces a newer one', (t, a) async {
+    final slow = a.hold = Completer();
+    await t.tap(find.byTooltip('Refresh'));
+    await t.pump(); // asked while the lamp still had its old name
+    a.hold = null;
+    a.deviceName = 'New Lamp';
+    final list = t.widget<RefreshIndicator>(find.byType(RefreshIndicator));
+    unawaited(list.onRefresh());
+    await settle(t);
+    expect(find.text('New Lamp'), findsWidgets);
+    slow.complete();
+    await settle(t);
+    expect(find.text('New Lamp'), findsWidgets);
+    expect(find.text('Desk Lamp'), findsNothing);
+  });
+
+  home('no polling while hidden, and fresh data on coming back', (t, a) async {
+    Future<int> during(Duration d) async {
+      a.gets.clear();
+      await t.pump(d);
+      await settle(t);
+      return a.gets.where((p) => p == '/api/devices').length;
+    }
+
+    expect(await during(const Duration(seconds: 15)), 1);
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]) {
+      t.binding.handleAppLifecycleStateChanged(s);
+    }
+    expect(await during(const Duration(seconds: 60)), 0);
+    for (final s in [AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+      t.binding.handleAppLifecycleStateChanged(s);
+    }
+    expect(await during(Duration.zero), 1);
+    expect(await during(const Duration(seconds: 15)), 1);
+  });
+
+  home('a slow refresh is not piled onto', (t, a) async {
+    a.gets.clear();
+    final slow = a.hold = Completer();
+    await t.pump(const Duration(seconds: 15));
+    await t.pump(const Duration(seconds: 1));
+    expect(a.gets.where((p) => p == '/api/devices'), hasLength(1));
+    slow.complete();
+    a.hold = null;
+    await settle(t);
+  });
+
+  test('an unchanged answer is not sent again, a dropped connection is retried', () async {
+    final tags = <String?>[];
+    var drop = true, clients = 0;
+    await http.runWithClient(() async {
+      final api = Api('http://192.0.2.1:8787');
+      expect(await api.devices(), [1]);
+      expect(await api.devices(), [1]);
+      expect(await api.devices(), [1]);
+      expect(tags, [null, null, 'W/"a"', 'W/"a"']); // the first was dropped
+      expect(clients, 1);
+      drop = true;
+      expect((await api.setName('m', 'n')).status, 0); // an edit is not repeated
+    }, () {
+      clients++;
+      return MockClient((r) async {
+        if (r.method == 'GET') tags.add(r.headers['If-None-Match']);
+        if (drop) {
+          drop = false;
+          throw http.ClientException('connection closed');
+        }
+        return r.headers['If-None-Match'] == 'W/"a"'
+            ? http.Response('', 304)
+            : http.Response('[1]', 200, headers: {'etag': 'W/"a"'});
+      });
+    });
   });
 }
 

@@ -4,6 +4,7 @@ The standard is docs/home-standard.md. Two semicolon CSVs live next to
 devices.csv: rooms.csv (Room;Floor;Aliases) and home.csv (one row per device a
 person controls). `draft` seeds home.csv from devices.csv; `check` validates
 both files against the standard. Standard library only."""
+import functools
 import os
 import re
 
@@ -416,6 +417,7 @@ def starter_rooms():
 _read = store.read_rows
 
 
+@functools.lru_cache(maxsize=8192)        # every battery is compared with every device
 def name_key(s):
     """The one way device names are compared, when a name is checked for
     uniqueness and when a monitor, battery or reading is matched to it: case,

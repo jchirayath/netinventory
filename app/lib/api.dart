@@ -1,6 +1,9 @@
 // Client for the JSON API served by `netinv serve`.
 import 'dart:convert';
+import 'dart:io' show HttpClient;
+
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
 /// Result of a write: the HTTP status (0 = the agent was unreachable) and the
 /// decoded body, so callers can show the agent's own error message.
@@ -68,20 +71,52 @@ class Api {
     return {'Authorization': 'Bearer $t'};
   }
 
+  // Reads share their connections: a new one for each of the 11 requests of a
+  // refresh means 11 TLS handshakes every 15 seconds. They are kept a little
+  // longer than that gap (the default is exactly as long).
+  late final http.Client _reads = () {
+    final c = http.Client();
+    return c is IOClient
+        ? IOClient(HttpClient()..idleTimeout = const Duration(seconds: 45))
+        : c;
+  }();
+
+  /// What each path answered last, with its tag: sent back, an unchanged
+  /// answer comes as an empty 304. An older agent sends no tag.
+  final Map<String, (String tag, String body)> _had = {};
+
+  Future<http.Response> _read(String path) async {
+    final had = _had[path];
+    final uri = Uri.parse('$base$path');
+    final headers = {
+      ...await _auth(),
+      if (had != null) 'If-None-Match': had.$1,
+    };
+    try {
+      return await _reads.get(uri, headers: headers);
+    } on http.ClientException {
+      // A kept connection may have died unnoticed (the phone slept, the agent
+      // restarted). Reading twice is harmless; an edit is never repeated.
+      return await _reads.get(uri, headers: headers);
+    }
+  }
+
   static bool _refused(http.Response r) =>
       r.statusCode == 401 && r.body.contains('"$signInAgain"');
 
   Future<dynamic> _get(String path) async {
-    final r = await http
-        .get(Uri.parse('$base$path'), headers: await _auth())
-        .timeout(const Duration(seconds: 6));
+    final r = await _read(path).timeout(const Duration(seconds: 6));
     if (_refused(r)) {
       await onSignInRefused?.call();
       throw const SignInRequired();
     }
+    final had = _had[path];
+    if (r.statusCode == 304 && had != null) return jsonDecode(had.$2);
     if (r.statusCode != 200) {
       throw ApiError(r.statusCode);
     }
+    final tag = r.headers['etag'];
+    if (tag != null && !path.contains('?')) _had[path] = (tag, r.body);
     return jsonDecode(r.body);
   }
 

@@ -277,7 +277,11 @@ def save_token(provider, text):
     return path
 
 
+KC_CHANGES = [0]        # goes up when this process stores or deletes a credential
+
+
 def kc_set(provider, account, secret):
+    KC_CHANGES[0] += 1
     if not _keychain():
         d = _cred_load(to_change=True)
         d.setdefault(provider, {})[account] = secret
@@ -291,6 +295,7 @@ def kc_set(provider, account, secret):
 
 
 def kc_delete(provider, account):
+    KC_CHANGES[0] += 1
     if not _keychain():
         d = _cred_load(to_change=True)
         if account in d.get(provider, {}):

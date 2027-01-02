@@ -312,7 +312,7 @@ class TestSnapshot(unittest.TestCase):
             for rel in ("index.html", "rooms/index.html", "batteries/index.html"):
                 html = _text(os.path.join(d, rel))
                 self.assertIn("snapshot taken", html, rel)
-                self.assertNotIn("setInterval(load", html, rel)
+                self.assertNotIn("poll(load", html, rel)
 
 
 if __name__ == "__main__":
