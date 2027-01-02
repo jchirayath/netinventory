@@ -80,31 +80,33 @@ def forget(path, source, now=None):
     """Forget source's status (its account was deleted). The entry becomes a
     stamped tombstone, so the sync (newest entry wins) carries the deletion
     to the other copies instead of bringing the old entry back."""
-    d = load(path)
-    if source in d:
-        d[source] = {"deleted": True, "last_try": _iso(_now(now))}
-        store.write_text(path, json.dumps(d, indent=1, sort_keys=True))
+    with store.LOCK:
+        d = load(path)
+        if source in d:
+            d[source] = {"deleted": True, "last_try": _iso(_now(now))}
+            store.write_text(path, json.dumps(d, indent=1, sort_keys=True))
 
 
 def record(path, source, ok, *, count=None, message="", now=None):
     """One read of `source`: ok, or failed with `message`. Returns its entry."""
     t = _iso(_now(now))
-    d = load(path)
-    s = d.setdefault(source, {})
-    if s.get("deleted"):
-        s.clear()
-    s.update(last_try=t, message=str(message or "")[:300])
-    if count is not None:
-        s["count"] = count
-    if ok:
-        s.update(state="ok", last_ok=t)
-        s.pop("failing_since", None)
-        s.pop("alerted", None)
-    else:
-        s["state"] = "failing"
-        s.setdefault("failing_since", t)
-    store.write_text(path, json.dumps(d, indent=1, sort_keys=True))
-    return s
+    with store.LOCK:                     # the watch syncs this file while it scans
+        d = load(path)
+        s = d.setdefault(source, {})
+        if s.get("deleted"):
+            s.clear()
+        s.update(last_try=t, message=str(message or "")[:300])
+        if count is not None:
+            s["count"] = count
+        if ok:
+            s.update(state="ok", last_ok=t)
+            s.pop("failing_since", None)
+            s.pop("alerted", None)
+        else:
+            s["state"] = "failing"
+            s.setdefault("failing_since", t)
+        store.write_text(path, json.dumps(d, indent=1, sort_keys=True))
+        return s
 
 
 def summary(path, now=None, off=None):
@@ -135,6 +137,7 @@ def summary(path, now=None, off=None):
     return sorted(out, key=lambda x: (rank.get(x["state"], 3), x["label"]))
 
 
+@store.locked
 def due_alerts(path, now=None, after_h=None, off=()):
     """Sources failing for after_h hours that haven't been alerted on; marks
     them alerted (until they recover), so each outage alerts once. Sources

@@ -22,6 +22,10 @@ def service(on=True):
     threading.excepthook = _thread_died if on else threading.__excepthook__
 
 
+def in_service():
+    return _SERVICE[0]
+
+
 def line(msg, level="INFO"):
     print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {level:<5} {msg.strip()}", flush=True)
 
