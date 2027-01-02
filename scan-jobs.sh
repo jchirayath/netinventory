@@ -62,6 +62,9 @@ start() {
 
 # write_agent LABEL PLIST LOG PROGRAM ARGS...: a LaunchAgent that starts at
 # login and is restarted if it dies.
+# ProcessType Standard, not Background: macOS runs background jobs and all they
+# start at the lowest priority, which doubled the time of the scan's nmap sweep
+# (30 s instead of 14).
 write_agent() {
   local label="$1" plist="$2" log="$3"; shift 3
   local argxml="" a
@@ -87,7 +90,7 @@ $argxml  </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>60</integer>
-  <key>ProcessType</key><string>Background</string>
+  <key>ProcessType</key><string>Standard</string>
   <key>StandardOutPath</key><string>$log</string>
   <key>StandardErrorPath</key><string>$log</string>
 </dict>
